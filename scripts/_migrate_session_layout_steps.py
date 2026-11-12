@@ -31,6 +31,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from scarecrow.atomic_io import atomic_write_text, fsync_directory, rename_noreplace
+from scarecrow.recording_document import DocumentNotFoundError
 from scarecrow.recording_root_summary import is_owned_copy, reconcile_root_summary
 from scarecrow.session_layout import (
     ARCHIVE_TURN_SPANS_INCOMPLETE,
@@ -366,6 +367,10 @@ def _to_hidden(recording: Path, insp: Inspection) -> None:
         fsync_directory(recording)
     try:
         reconcile_root_summary(recording)
+    except DocumentNotFoundError:
+        # No recording document (an old recording without transcript.jsonl):
+        # there is no selected summary, so there is no copy to write.
+        logger.info("%s has no recording document; nothing to publish", recording.name)
     except Exception as exc:
         raise PublishFailedError(type(exc).__name__) from exc
     remove_direction(hidden)

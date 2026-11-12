@@ -41,6 +41,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT))
 
 from scarecrow.native_bridge.framing import default_socket_path  # noqa: E402
+from scarecrow.recording_document import DocumentNotFoundError  # noqa: E402
 from scarecrow.session_layout import LAYOUT_CLIENT_MARKER_NAME  # noqa: E402
 from scripts._migrate_session_layout_steps import (  # noqa: E402
     FLAT,
@@ -208,15 +209,18 @@ def _convert(recording: Path, root: Path, args: argparse.Namespace) -> bool:
         )
         logger.error("%s: root summary publish failed: %s", name, exc)
         return False
+    unverified = ""
     try:
         _verify(recording)
+    except DocumentNotFoundError:
+        unverified = "; no recording document to verify"
     except Exception as exc:
         _say(f"{name}: moved but verification failed ({type(exc).__name__})")
         logger.error("%s: verification failed: %s", name, type(exc).__name__)
         return False
     _say(
         f"{name}: converted to {args.to} ({len(insp.entries)} entries)"
-        f"{_kept_note(insp)}"
+        f"{unverified}{_kept_note(insp)}"
     )
     return True
 

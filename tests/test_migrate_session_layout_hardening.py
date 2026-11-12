@@ -336,3 +336,28 @@ def test_include_pending_relaxes_nothing_else(tmp_path, capsys, blocker):
     code, lines = run(tmp_path, capsys, recording, "--include-pending", "--apply")
     assert code == 1 and "refused" in line_for(lines, "rec")
     assert_same(snapshot(root), before)
+
+
+def test_a_recording_without_a_document_converts_and_keeps_its_summary(
+    tmp_path, capsys, monkeypatch
+):
+    """An old recording with no transcript.jsonl has nothing to publish or verify."""
+    monkeypatch.undo()  # real publisher and real verification
+    monkeypatch.setattr(mig, "PROJECT_ROOT", tmp_path / "project")
+    root = make_root(tmp_path)
+    recording = root / "old"
+    recording.mkdir()
+    (recording / "audio.flac").write_bytes(b"flac")
+    (recording / "transcript.txt").write_bytes(b"legacy text")
+    (recording / "summary.md").write_bytes(b"legacy original")
+    (recording / "audio_compaction.json").write_bytes(b"{}")
+    code, lines = run(tmp_path, capsys, recording, "--apply")
+    assert code == 0, lines
+    assert "converted to hidden (1 entries); no recording document" in line_for(
+        lines, "old"
+    )
+    state = recording / STATE_DIR_NAME
+    assert sorted(p.name for p in state.iterdir()) == ["audio_compaction.json"]
+    assert (recording / "summary.md").read_bytes() == b"legacy original"
+    code, lines = run(tmp_path, capsys, recording, "--apply")
+    assert code == 0 and "already hidden" in line_for(lines, "old")
