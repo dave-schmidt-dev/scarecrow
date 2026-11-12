@@ -37,6 +37,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 - New recordings keep only audio, the transcript and the selected summary at the top of their folder, with working files in a hidden `.scarecrow` folder; existing recordings are unchanged until converted with the migration command.
 
 ### Added
+- `scripts/debug_retention.py` dry-runs and optionally removes aged allowlisted legacy audio copies under `legacy_derivatives/legacy-*` and the live transcript display cache; it never writes the audio registry. Quit the app before `--apply`.
 - `--tuck-legacy` on the session-layout migration command moves allowlisted leftover root outputs into `.scarecrow/legacy_outputs/`; the Mac catalog and summary review still find them there.
 - Saved transcript entries can be split between two named people, with Undo and automatic summary refresh. Mixed speech remains excluded from voiceprint enrollment, including after Undo.
 - Speaker assignment offers clickable saved voice names and qualified matches for the selected turn. Changed voice evidence requires a refresh before assignment.

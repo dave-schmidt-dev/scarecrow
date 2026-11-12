@@ -163,6 +163,12 @@ gate_test: tests/test_session_layout_guard.py; tests/test_session_layout_hidden.
 threshold: 1
 rationale: Every per-recording state file's name and location (flat in the recording root, or inside the hidden `.scarecrow` state directory) is owned by `scarecrow/session_layout.py`; callers ask the module for a path instead of hardcoding a layout, and `scripts/check_session_layout.py` fails when code builds a per-recording state path outside it. The Swift mirror `ScarecrowSessionLayout` is held equal to the Python name table by contract test. A recording is hidden exactly when it has a real `.scarecrow` directory; a `.scarecrow.moving` sibling means a conversion is in progress, and layout questions about that recording raise instead of guessing a location, so the app lists it with no actions until the conversion finishes. Tucked legacy outputs resolve through `legacy_output_path` / `legacyOutputURL` (root first, then `.scarecrow/legacy_outputs/`). Added 2026-11-11 (hidden session layout).
 
+### INV-18 — Debug retention removes only legacy audio copies and the display cache, and never writes the audio registry.
+area: ["scripts/_debug_retention.py", "scripts/debug_retention.py"]
+gate_test: tests/test_debug_retention.py; tests/test_debug_retention_script.py
+threshold: 1
+rationale: Opt-in retention may unlink only the two categories `legacy_audio` (allowlisted regular files inside `legacy_derivatives/legacy-*`) and `display_cache` (`live_transcript_format.json`). It never rewrites `archive_spans.json` or any other audio registry, never recursively deletes, and refuses live, unfinished, pending, phone-import and compaction-in-progress recordings. Added 2026-11-12 (debug retention).
+
 ### Component observation interface (provisional Task 11.2)
 
 The coordinator uses the injected Task 11.1 ReadinessService and original four-role
