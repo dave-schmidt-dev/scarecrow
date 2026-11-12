@@ -209,6 +209,8 @@ def _apply_one(
     if not _manifest_ok(before_manifest, after_manifest, plan, result):
         logger.error("%s: tree manifest changed beyond the plan", recording.name)
         return f"{recording.name}: tree manifest changed beyond the plan"
+    if str(before_reader.get("registry_digest", "")).startswith("error"):
+        _say("  note: no readable audio registry; reader check covered the rest")
     logger.info(
         "%s: removed %s",
         recording.name,

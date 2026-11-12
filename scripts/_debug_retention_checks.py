@@ -96,7 +96,11 @@ def reader_snapshot(recording: Path) -> dict:
         }
     try:
         store = RecordingDocumentStore(recording.parent)
-        if store.trash_fence.read(recording.name) is None:
+        fence = store.trash_fence
+        # A load takes a reader permit, which creates the ledger entry or its
+        # lock file when either is missing; skip rather than write.
+        lock = fence.root / fence.directory / (fence._key(recording.name) + ".lock")
+        if fence.read(recording.name) is None or not lock.is_file():
             snapshot["membership_proven_count"] = "skipped: no ledger entry"
             return snapshot
         doc = store.load_document(recording.name, _resolve_summary=False)

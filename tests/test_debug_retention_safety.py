@@ -213,3 +213,38 @@ def test_reader_snapshot_creates_nothing_under_the_recordings_root(tmp_path):
     snapshot = checks.reader_snapshot(recording)
     assert snapshot["membership_proven_count"] == "skipped: no ledger entry"
     assert _byte_snapshot(root) == before
+
+
+def test_file_replaced_after_planning_is_not_removed(tmp_path, monkeypatch):
+    recording = _make_settled(tmp_path)
+    child = _add_child(recording, "legacy-a", {PROVENANCE: b"{}"})
+    plan = _plan(recording)
+    assert len(plan.removals) == 1
+    (child / PROVENANCE).write_bytes(b"a different and newer file")
+    monkeypatch.setattr(retention, "plan_retention", lambda *_args, **_kwargs: plan)
+
+    with pytest.raises(retention.RetentionApplyError, match="changed after planning"):
+        retention.apply_retention(recording, plan)
+    assert (child / PROVENANCE).read_bytes() == b"a different and newer file"
+
+
+def test_unexpected_rmdir_failure_is_an_apply_error(tmp_path, monkeypatch):
+    recording = _make_settled(tmp_path)
+    _add_child(recording, "legacy-a", {PROVENANCE: b"{}"})
+    plan = _plan(recording)
+
+    def denied(*_args, **_kwargs):
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(retention.os, "rmdir", denied)
+    with pytest.raises(retention.RetentionApplyError, match="cannot remove directory"):
+        retention.apply_retention(recording, plan)
+
+
+def test_folder_stamp_in_a_repeated_clock_hour_counts_as_the_later_instant():
+    stamped = "2026-11-01_01-30-00_meeting"
+    first = datetime(2026, 11, 1, 1, 30, 0)
+    later = first.replace(fold=1)
+    now = datetime.fromtimestamp(later.timestamp() + DAYS * 86_400 - 60)
+
+    assert retention._folder_stamp_reason(stamped, now, DAYS) is not None

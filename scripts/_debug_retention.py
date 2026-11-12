@@ -11,6 +11,7 @@ no-follow directory descriptors, and ``rmdir``s emptied directories only.
 from __future__ import annotations
 
 import contextlib
+import errno
 import filecmp
 import os
 import re
@@ -145,7 +146,8 @@ def _folder_stamp_reason(name: str, now: datetime, days: int) -> str | None:
     if match is None:
         return "folder name has no YYYY-MM-DD_HH-MM-SS stamp"
     try:
-        stamp = datetime.strptime(match.group(1), _STAMP_FORMAT)
+        # fold=1: in a repeated clock hour, take the later instant (younger).
+        stamp = datetime.strptime(match.group(1), _STAMP_FORMAT).replace(fold=1)
     except ValueError:
         return "folder name has no YYYY-MM-DD_HH-MM-SS stamp"
     if now.tzinfo is not None:
@@ -415,6 +417,7 @@ def apply_retention(recording: Path, plan: RetentionPlan) -> RetentionResult:
         return RetentionResult()
     removed: list[str] = []
     kept_dirs: list[KeptCandidate] = []
+    cutoff = _cutoff(plan.now, plan.days)
     try:
         root_fd = os.open(recording, _DIR_FLAGS)
     except OSError as exc:
@@ -427,6 +430,8 @@ def apply_retention(recording: Path, plan: RetentionPlan) -> RetentionResult:
                     found = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
                     if not stat.S_ISREG(found.st_mode):
                         raise RetentionApplyError(f"not a regular file ({rel})")
+                    if found.st_size != item.size or found.st_mtime >= cutoff:
+                        raise RetentionApplyError(f"changed after planning ({rel})")
                     os.unlink(name, dir_fd=parent_fd)
                     os.fsync(parent_fd)
             except OSError as exc:
@@ -439,7 +444,11 @@ def apply_retention(recording: Path, plan: RetentionPlan) -> RetentionResult:
                 with _pinned_parent(root_fd, rel) as (parent_fd, name):
                     os.rmdir(name, dir_fd=parent_fd)
                     os.fsync(parent_fd)
-            except OSError:
+            except OSError as exc:
+                if exc.errno not in (errno.ENOTEMPTY, errno.EEXIST):
+                    raise RetentionApplyError(
+                        f"cannot remove directory ({rel}): {exc.strerror}"
+                    ) from exc
                 kept_dirs.append(KeptCandidate(rel, "directory not removed"))
         os.fsync(root_fd)
     finally:
