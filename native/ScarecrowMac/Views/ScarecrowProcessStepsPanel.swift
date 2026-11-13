@@ -33,6 +33,8 @@ struct ScarecrowProcessStepsOverlay: View {
             && !model.processingSteps.contains { [.pending, .running, .waiting].contains($0.state) }
     }
 
+    private var hasFailure: Bool { model.processingSteps.contains { $0.state == .failed } }
+
     /// A stale waiting step can outlive the decision acknowledgement. Keep
     /// activity visible through that gap until the next runtime stage arrives.
     private var isWorking: Bool {
@@ -77,11 +79,14 @@ struct ScarecrowProcessStepsOverlay: View {
                 .scarecrowFont(.caption)
             }
             .accessibilityIdentifier("scarecrow.processing.panel")
-            .onAppear { expanded = model.processingSteps.contains { $0.state == .failed } }
-            .onChange(of: model.processingSteps.contains { $0.state == .failed }) { _, failed in
+            // Steps are open while work runs so activity stays visible; a
+            // pending decision collapses them to keep review clear, and they
+            // reopen once it is answered.
+            .onAppear { expanded = model.pendingDecision == nil || hasFailure }
+            .onChange(of: hasFailure) { _, failed in
                 if failed { expanded = true }
             }
-            .onChange(of: model.pendingDecision?.id) { _, _ in expanded = false }
+            .onChange(of: model.pendingDecision?.id) { _, id in expanded = id == nil || hasFailure }
 
         }
     }

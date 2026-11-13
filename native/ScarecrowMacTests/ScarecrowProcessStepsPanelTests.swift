@@ -234,6 +234,28 @@ final class ScarecrowProcessStepsPanelTests: XCTestCase {
 
     // MARK: Harness
 
+    func testStepsAreOpenWhileWorkRunsAndCollapseForADecision() async throws {
+        enableAccessibility()
+        let mounted = try mount()
+        mounted.model.runtimeState = .processing
+        mounted.model.processingSteps = [Self.step(.diarize, .running, elapsed: 3)]
+        await drain(mounted.host)
+        let open = await element(["scarecrow.processing.details"], in: mounted.host)
+        XCTAssertNotNil(open, "Running work shows the step list without a click")
+
+        mounted.model.processingSteps = [Self.step(.speakerReview, .waiting, elapsed: 1)]
+        mounted.model.pendingDecision = .init(id: "synthetic-speaker", kind: "speaker",
+            prompt: "Name the synthetic speaker", options: ["skip"])
+        await drain(mounted.host)
+        let collapsed = await element(["scarecrow.processing.details"], in: mounted.host, timeout: 0.5)
+        XCTAssertNil(collapsed, "A pending decision collapses the steps so review stays clear")
+
+        mounted.model.pendingDecision = nil
+        await drain(mounted.host)
+        let reopened = await element(["scarecrow.processing.details"], in: mounted.host)
+        XCTAssertNotNil(reopened, "Answering the decision reopens the steps")
+    }
+
     func testCollapsedHeaderKeepsActivityAfterSpeakerAnswerThroughNextStage() async throws {
         enableAccessibility()
         let mounted = try mount()

@@ -8,7 +8,8 @@ from tests.mac_source import capture_section, mac_source
 def test_process_step_list_replaces_the_single_caption() -> None:
     """The Process steps sit inline above the review branches; nothing floats.
 
-    The status is a collapsed DisclosureGroup in the workspace VStack, after
+    The status is a DisclosureGroup, open while work runs, in the workspace
+    VStack, after
     the control card and before every decision/transcript branch, so it
     reserves space instead of covering the transcript or review controls.
     No floating overlay or GeometryReader sizing path remains; the expanded
@@ -104,14 +105,17 @@ def test_process_step_list_replaces_the_single_caption() -> None:
     # The panel is shown while processing and retained only for a failure.
     assert "model.runtimeState == .processing" in panel
     assert "$0.state == .failed" in panel
-    # The disclosure stays collapsed and bounded: it opens only on demand,
-    # the expanded detail never grows past its cap, and a new pending
-    # decision collapses it again.
+    # The disclosure is open while work runs, bounded by its height cap, and
+    # collapses while a decision is pending (owner request 2026-11-12).
     assert "@State private var expanded = false" in panel
     assert "DisclosureGroup(isExpanded: $expanded)" in panel
     assert ".frame(maxHeight: 160)" in panel
     assert (
-        ".onChange(of: model.pendingDecision?.id) { _, _ in expanded = false }" in panel
+        ".onAppear { expanded = model.pendingDecision == nil || hasFailure }" in panel
+    )
+    assert (
+        ".onChange(of: model.pendingDecision?.id) { _, id in "
+        "expanded = id == nil || hasFailure }" in panel
     )
     # Speaker review scrolls in its Review view owner, not the capture layout.
     review = (
