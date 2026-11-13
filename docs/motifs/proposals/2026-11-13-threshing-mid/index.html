@@ -1,0 +1,212 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Scarecrow threshing activity indicator (middle ground)</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#101010;color:#e9e3d8;font:13px/1.45 -apple-system,BlinkMacSystemFont,"SF Pro Text",system-ui,sans-serif;padding:24px;max-width:980px;margin-inline:auto}
+h1{font-size:15px;font-weight:600;margin:0 0 4px}
+p.sub{margin:0 0 18px;color:#9b9283}
+h2{font-size:11px;text-transform:uppercase;letter-spacing:.8px;font-weight:600;margin:0 0 10px;color:var(--dim)}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+.surf{border-radius:12px;padding:16px 18px;border:1px solid #2e2820}
+/* three tones per theme: hat/ears (main), body/shade, head/straw (light) */
+.dark,.d{--hat:#daa520;--ear:#daa520;--body:#8c6414;--head:#f0d27a;--straw:#e8c84a;--fg:#e9e3d8;--dim:#9b9283;background:#181512;color:var(--fg)}
+.light,.l{--hat:#6f4c06;--ear:#a87408;--body:#a87408;--head:#c08f1f;--straw:#b98a1c;--fg:#2a241b;--dim:#7a6f5f;background:#f3ebdd;color:var(--fg)}
+.light{border-color:#ddd2bd}
+.ic{display:inline-block;line-height:0;flex:none}
+.ic svg{display:block;overflow:visible}
+.row{display:flex;align-items:center;gap:8px;margin:0 0 10px}
+.row .m{color:var(--dim)}
+.steps{list-style:none;margin:14px 0 0;padding:0}
+.steps li{display:flex;gap:12px;align-items:center}
+.steps small{display:block;color:var(--dim);font-size:12px}
+.cmp{display:flex;gap:24px;align-items:flex-end;margin-top:12px;color:var(--dim);font-size:11px}
+.cmp div{display:grid;gap:6px;justify-items:center}
+.ctl{display:flex;gap:10px;align-items:center;margin:0 0 18px;flex-wrap:wrap}
+button{background:#25211b;color:#e9e3d8;border:1px solid #3a3228;border-radius:7px;padding:5px 11px;font:inherit;cursor:pointer}
+button[aria-pressed=true]{background:#3a2f17;border-color:#daa520;color:#e8c84a}
+input[type=range]{flex:1;min-width:200px;accent-color:#daa520}
+.t{font-variant-numeric:tabular-nums;color:#9b9283;min-width:80px;text-align:right}
+.rmnote{display:none;color:#e8c84a;margin:0 0 12px}
+body.reduced .rmnote{display:block}
+.note{color:#9b9283;font-size:12px;margin:12px 0 0}
+.sheet{display:grid;grid-template-columns:repeat(8,1fr);gap:8px}
+.sheet .c{border:1px solid #2e2820;border-radius:8px;overflow:hidden;font-size:10px;color:#9b9283;text-align:center}
+.sheet .c>div{padding:6px 0;display:flex;justify-content:center;align-items:center;gap:8px;min-height:34px}
+.sheet .c .big{padding:8px 0}
+</style>
+</head>
+<body>
+<h1>Scarecrow threshing activity indicator (middle ground)</h1>
+<p class="sub">1.4 s seamless loop, one stroke per loop, two stalks threshed per stroke. Three flat tones, transparent, inline SVG with three size tiers. <code>render(timeMs)</code> is deterministic.</p>
+<div id="app">
+ <div class="ctl">
+  <button id="pp">Pause</button>
+  <input id="scrub" type="range" min="0" max="1399" step="1" value="0" aria-label="Scrub loop time">
+  <span class="t" id="tl">0 ms</span>
+  <span id="spd"><button data-s="0.25">0.25x</button> <button data-s="0.5">0.5x</button> <button data-s="1" aria-pressed="true">1x</button></span>
+ </div>
+ <div class="rmnote">Reduced motion is on: showing one still frame (flail on the wheat, grain leaving). The scrubber still works.</div>
+ <div class="grid" id="ctx"></div>
+ <p class="note">Tiers: up to 26 px bold silhouette (hat, head, body, flail, wheat heads); 27 to 55 px adds straw tufts, sprig, grains; 56 px and up full detail (face stitch, patch, belt, awns). The spinner is a drawn 12-spoke approximation of the AppKit indicator, for size and weight comparison only.</p>
+</div>
+<script>
+(function(){
+"use strict";
+const L=1400,UI=.30,TIMP=L*UI,XS=10,SPC=7,GY=45,C0=((XS-7-14*UI)%14+14)%14,VEL=14/L;
+const rad=Math.PI/180,mod=(a,n)=>((a%n)+n)%n,cl=(x,a=0,b=1)=>Math.min(b,Math.max(a,x)),lerp=(a,b,t)=>a+(b-a)*t;
+const f=n=>Math.round(n*100)/100;
+const E={io:t=>t<.5?4*t*t*t:1-Math.pow(-2*t+2,3)/2,in:t=>Math.pow(t,2.1),out:t=>1-Math.pow(1-t,3)};
+const hs=n=>{const s=Math.sin(n*127.1+311.7)*43758.5453;return s-Math.floor(s)};
+const V={hat:'var(--hat)',ear:'var(--ear)',body:'var(--body)',head:'var(--head)',straw:'var(--straw)'};
+/* pose: [lean deg, hand x, hand y, handle angle deg] */
+const R=[-5,26,17,55],R2=[-9,27,15,66],S=[13,21,31,-35],B=[7,23,26,-8],S3=[10,22,29,-22];
+const KEYS=[{u:0,p:R},{u:.12,p:R2,e:'io'},{u:UI,p:S,e:'in'},{u:.42,p:B,e:'out'},{u:.54,p:S3,e:'io'},{u:1,p:R,e:'io'}];
+function pose(u){u=mod(u,1);let i=1;while(i<KEYS.length-1&&u>KEYS[i].u)i++;
+ const a=KEYS[i-1],b=KEYS[i],k=E[b.e](cl((u-a.u)/(b.u-a.u)));return a.p.map((v,j)=>lerp(v,b.p[j],k));}
+const HL=9,BL=7,FLOOR=36.8;
+/* spring tables: beater hinge, hat, straw (periodic after warm-up) */
+const TB=new Float64Array(L),TH=new Float64Array(L);
+(function(){let be=pose(0)[3]*rad,bv=0,hx=pose(0)[0],hv=0;const dt=.001;
+ for(let pass=0;pass<6;pass++)for(let ms=0;ms<L;ms++){const P=pose(ms/L),a=P[3]*rad;
+  bv+=(-900*(be-a)-18*bv)*dt;be+=bv*dt;
+  const tipy=P[2]-HL*Math.sin(a);
+  if(tipy-BL*Math.sin(be)>FLOOR){be=Math.asin(cl((tipy-FLOOR)/BL,-1,1));if(bv<0)bv=-bv*.15;}
+  hv+=(-300*(hx-P[0])-8*hv)*dt;hx+=hv*dt;
+  TB[ms]=be/rad;TH[ms]=hx-P[0];}})();
+function tab(T,ms){ms=mod(ms,L);const i=Math.floor(ms),j=(i+1)%L;return lerp(T[i],T[j],ms-i);}
+function state(t){
+ const P=pose(mod(t,L)/L),a=P[3],d=[-Math.cos(a*rad),-Math.sin(a*rad)];
+ const H=[P[1],P[2]],tip=[H[0]+d[0]*HL,H[1]+d[1]*HL],be=tab(TB,t),bd=[-Math.cos(be*rad),-Math.sin(be*rad)];
+ const b0=[tip[0]+bd[0]*1.6,tip[1]+bd[1]*1.6];
+ return {lean:P[0],dip:1.5*cl(P[0]/13),H,d,tip,b0,end:[tip[0]+bd[0]*(BL+1.6),tip[1]+bd[1]*(BL+1.6)],hat:tab(TH,t)};}
+function bodyPt(s,x,y){const th=-s.lean*rad,dx=x-30,dy=y-34;return [30+dx*Math.cos(th)-dy*Math.sin(th),34+dx*Math.sin(th)+dy*Math.cos(th)+s.dip];}
+function arm(S,Hp,l1,l2){const dx=Hp[0]-S[0],dy=Hp[1]-S[1],d=Math.hypot(dx,dy)||1,ux=dx/d,uy=dy/d,dd=Math.min(d,l1+l2-.05);
+ const a=(l1*l1-l2*l2+dd*dd)/(2*dd),hh=Math.sqrt(Math.max(0,l1*l1-a*a));
+ return {e:[S[0]+ux*a+uy*hh,S[1]+uy*a-ux*hh],h:[S[0]+ux*dd,S[1]+uy*dd]};}
+const st=(d,w,c,o)=>`<path d="${d}" fill="none" stroke="${c}" stroke-width="${w}" stroke-linecap="round" stroke-linejoin="round"${o?` opacity="${o}"`:''}/>`;
+function fan(x,y,ang,len,n,spread,t,w,c){let d='';for(let j=0;j<n;j++){const a=(ang+(j-(n-1)/2)*spread+Math.sin(t*.005+j*1.9)*4)*rad,l=len*(.8+.2*hs(j+x));d+=`M${f(x)} ${f(y)}L${f(x+Math.cos(a)*l)} ${f(y+Math.sin(a)*l)}`;}return st(d,w,c);}
+
+/* wheat ear, pointing up from (0,0); lod picks the grain detail that survives the size */
+function ear(lod,sc,col){col=col||V.ear;
+ if(lod===0)return `<path d="M0 1.4Q2.5 -2.4 0 -7Q-2.5 -2.4 0 1.4Z" fill="${col}" transform="scale(${f(sc)})"/>`;
+ let g='';const pairs=lod===1?3:4;
+ for(let j=0;j<pairs;j++){const y=-j*2.1;
+  g+=`<ellipse cx="-1.25" cy="${f(y)}" rx="1.05" ry="1.9" transform="rotate(-24 -1.25 ${f(y)})" fill="${col}"/><ellipse cx="1.25" cy="${f(y-.8)}" rx="1.05" ry="1.9" transform="rotate(24 1.25 ${f(y-.8)})" fill="${col}"/>`;}
+ g+=`<ellipse cx="0" cy="${f(-pairs*2.1-.4)}" rx=".95" ry="1.9" fill="${col}"/>`;
+ if(lod===2)g+=st(`M-1 ${f(-pairs*2.1)}L-2.2 ${f(-pairs*2.1-4.5)}M0 ${f(-pairs*2.1)}L0 ${f(-pairs*2.1-5.4)}M1 ${f(-pairs*2.1)}L2.2 ${f(-pairs*2.1-4.5)}`,.45,V.straw,.9);
+ return `<g transform="scale(${f(sc)})">${g}</g>`;}
+
+function stalk(x,h,ang,lod,sc,col,alpha,isEar,sw,ec){
+ const a=ang*rad,tx=x+Math.sin(a)*h,ty=GY-Math.cos(a)*h,ca=a*.4,cx=x+Math.sin(ca)*h*.55,cy=GY-Math.cos(ca)*h*.55;
+ let s=`<g opacity="${f(alpha)}">`+st(`M${f(x)} ${GY}Q${f(cx)} ${f(cy)} ${f(tx)} ${f(ty)}`,sw,col);
+ if(isEar)s+=`<g transform="translate(${f(tx)} ${f(ty+1.2)}) rotate(${f(ang*1.1)})">${ear(lod,sc,ec)}</g>`;
+ return s+'</g>';}
+
+function wheat(t,lod){
+ let back='',front='';const sc=14*t/L;
+ for(let k=-6;k<=8;k++)for(const rank of (lod?[1,0]:[0])){
+  const u=k*SPC+(rank?3.5:0),g=Math.floor(u/14),xg=g*14+7+C0+sc,x=u+C0+sc;
+  if(x<-5||x>32)continue;
+  const m=mod(k,2),tau=(xg-XS)/VEL-hs(k*3+rank)*45,fadeIn=cl((x+3)/8);
+  const h=(rank?7.2:9.2)+hs(k+rank*7)*1.4,sway=1.7*Math.sin(2*Math.PI*(t/L+k/6+rank*.2));
+  const col=lod?V.straw:V.ear,es=lod?(rank?.82:1):1.2;
+  let s;
+  if(tau<0){const near=Math.exp(-Math.pow((x-XS)/8,2));
+   s=stalk(x,h,sway*(1-near*.7)-near*2,lod,es,col,fadeIn,true,lod?1.2:1.9,rank?V.straw:V.ear);}
+  else{const k1=E.out(cl(tau/120)),fo=cl(1-(x-XS-1)/15),hh=lerp(h,3.2,k1);
+   s=stalk(x,hh,(26+hs(k)*10)*k1,lod,es,col,Math.max(0,fo)*.9,false,lod?1.2:1.9);}
+  if(rank)back+=s;else front+=s;}
+ return back+front;}
+
+function frame(t,lod){
+ t=mod(t,L);const s=state(t);let o='';
+ o+=wheat(t,lod);
+ /* grain + chaff */
+ const tau=mod(t-TIMP,L);
+ if(tau<440){const ts=tau/1000,n=[3,5,8][lod];
+  for(let i=0;i<n;i++){const vx=-10+hs(i+3)*32,vy=-(17+hs(i+8)*21),x=XS+(i-n/2)*.9+vx*ts,y=GY-9+vy*ts+65*ts*ts*2;
+   o+=`<ellipse cx="${f(x)}" cy="${f(y)}" rx="${lod?1.25:1.5}" ry="${lod?.8:1.5}" transform="rotate(${f(hs(i)*80-40)} ${f(x)} ${f(y)})" fill="${V.ear}" opacity="${f(1-cl((tau-250)/190))}"/>`;}
+  if(lod===2)for(let i=0;i<4;i++){const vx=-14+hs(i+30)*40,vy=-(10+hs(i+40)*16),x=XS+vx*ts*.9,y=GY-10+vy*ts+30*ts*ts;
+   o+=st(`M${f(x-1.2)} ${f(y)}h2.4`,.7,V.straw,f(.9*(1-cl((tau-200)/240))));}}
+ /* legs with knee, front leg bends on the strike */
+ const hy=34+s.dip,kb=cl(s.lean/13,0,1.2),w=lod?3.2:3.7;
+ const fk=[28.4-1.6-kb*3.2,(hy+45)/2+.4],bk=[32+.8+kb*.8,(hy+45)/2];
+ o+=st(`M31 ${f(hy)}L${f(bk[0])} ${f(bk[1])}L34.2 ${GY-.6}`,w,V.body);
+ o+=st(`M29 ${f(hy)}L${f(fk[0])} ${f(fk[1])}L${f(25.6-kb*.8)} ${GY-.6}`,w,V.body);
+ if(lod){o+=st(`M${f(25.6-kb*.8)} ${GY-.2}H${f(22.8-kb*.8)}M34.2 ${GY-.2}H31.6`,w-.3,V.body);}
+ if(lod===2)o+=fan(34.2,GY-2,70,3,3,26,t,.8,V.straw)+fan(25.6-kb*.8,GY-2,110,3,3,26,t,.8,V.straw);
+ /* body group */
+ const sh=bodyPt(s,29,26),far=bodyPt(s,31.5,26);
+ const a1=arm(sh,s.H,5.6,5.6),a2=arm(far,[s.H[0]+s.d[0]*-3,s.H[1]+s.d[1]*-3],5.4,5.4);
+ if(lod){o+=st(`M${f(far[0])} ${f(far[1])}L${f(a2.e[0])} ${f(a2.e[1])}L${f(a2.h[0])} ${f(a2.h[1])}`,3.6,V.body,.55);}
+ o+=`<g transform="translate(0 ${f(s.dip)}) rotate(${f(-s.lean)} 30 34)">`;
+ /* jacket */
+ o+=`<path d="M26.4 24.4Q26.4 22.4 28.6 22.4H31.4Q33.6 22.4 33.6 24.4L35 35.8Q30 37.4 25 35.8Z" fill="${V.body}"/>`;
+ if(lod){o+=fan(30,22.6,-90,3.4,5,26,t,1.1,V.straw)+fan(26.8,36,95,2.8,3,28,t,1,V.straw)+fan(33.2,36,85,2.8,3,28,t,1,V.straw)+fan(30,36.6,90,2.6,3,26,t,1,V.straw);}
+ if(lod===2){o+=`<rect x="27.4" y="27.4" width="3.4" height="3.4" fill="${V.hat}" transform="rotate(-6 29 29)"/>`+st(`M28 28L30.2 30.2M30.2 28L28 30.2`,.4,V.body,.9)+st(`M26.2 33Q30 34.2 34 33`,1,V.straw);}
+ /* head + face */
+ o+=`<circle cx="30" cy="17.2" r="3.4" fill="${V.head}"/>`;
+ if(lod===2)o+=`<circle cx="28.6" cy="16.7" r=".55" fill="${V.body}"/><circle cx="31.1" cy="16.7" r=".55" fill="${V.body}"/>`+st(`M28.6 18.9Q29.9 19.8 31.4 18.8`,.45,V.body);
+ if(lod)o+=fan(26.8,14.6,200,3,3,18,t,1,V.straw)+fan(33.4,14.6,-20,3,3,18,t,1,V.straw);
+ /* hat, trails the body slightly */
+ o+=`<g transform="rotate(${f(-s.hat*.9)} 30 13)">`;
+ o+=`<path d="M25.4 11.8Q25.2 4.4 30 4.4Q34.8 4.4 34.6 11.8Z" fill="${V.hat}"/>`;
+ o+=st(`M22.4 12.4H37.6`,lod?2.3:2.7,V.hat);
+ if(lod)o+=st(`M25.6 10.2H34.4`,1.3,V.body);
+ if(lod){const sw=s.hat*1.5;o+=st(`M33.4 9.6Q${f(36+sw*.3)} 6.5 ${f(36.6+sw*.5)} 3.4`,.9,V.straw)+`<g transform="translate(${f(36.7+sw*.5)} 3.6) rotate(${f(8+sw)}) scale(.38)">${ear(1,1)}</g>`;}
+ o+=`</g></g>`;
+ /* arm (front) */
+ o+=st(`M${f(sh[0])} ${f(sh[1])}L${f(a1.e[0])} ${f(a1.e[1])}L${f(a1.h[0])} ${f(a1.h[1])}`,lod?3.6:4.2,V.body);
+ /* flail */
+ const P0=[s.H[0]-s.d[0]*3,s.H[1]-s.d[1]*3];
+ o+=st(`M${f(P0[0])} ${f(P0[1])}L${f(s.tip[0])} ${f(s.tip[1])}`,lod?1.9:2.3,V.body);
+ o+=st(`M${f(s.b0[0])} ${f(s.b0[1])}L${f(s.end[0])} ${f(s.end[1])}`,lod?3.6:4.2,V.hat);
+ o+=`<circle cx="${f(s.tip[0])}" cy="${f(s.tip[1])}" r="${lod?1.1:1.3}" fill="${V.hat}"/>`;
+ o+=`<circle cx="${f(a1.h[0])}" cy="${f(a1.h[1])}" r="${lod?2:2.2}" fill="${V.head}"/>`;
+ if(lod)o+=fan(a1.h[0]+(a1.e[0]-a1.h[0])*.25,a1.h[1]+(a1.e[1]-a1.h[1])*.25,Math.atan2(a1.e[1]-a1.h[1],a1.e[0]-a1.h[0])/rad,3,3,34,t,.9,V.straw);
+ return o;}
+
+const lodFor=px=>px<=26?0:px<=55?1:2;
+function icon(px,t){return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="${px}" height="${px}" role="img" aria-label="Processing">${frame(t,lodFor(px))}</svg>`;}
+function spinner(px,t){let s='';const head=Math.floor(mod(t,1000)/1000*12);
+ for(let i=0;i<12;i++){const op=Math.max(.18,1-mod(head-i,12)*.08);s+=`<rect x="22.5" y="3" width="3" height="11" rx="1.5" fill="currentColor" opacity="${f(op)}" transform="rotate(${i*30} 24 24)"/>`;}
+ return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="${px}" height="${px}" aria-hidden="true">${s}</svg>`;}
+
+const q=new URLSearchParams(location.search);
+const rm=q.has('rm')||(window.matchMedia&&matchMedia('(prefers-reduced-motion: reduce)').matches);
+const STILL=TIMP+40;
+function render(t){t=mod(+t||0,L);
+ document.querySelectorAll('.ic[data-px]').forEach(e=>{e.innerHTML=icon(+e.dataset.px,t);});
+ document.querySelectorAll('.spin[data-px]').forEach(e=>{e.innerHTML=spinner(+e.dataset.px,t);});}
+window.render=render;window.LOOP_MS=L;window.STILL_MS=STILL;
+
+function ctxHTML(cls,title,spinColor){
+ const ic=px=>`<span class="ic" data-px="${px}"></span>`,txt='<span>Processing <span class="m">&middot; Find speakers 25 s</span></span>';
+ return `<div class="surf ${cls}"><h2>${title}</h2><div class="row">${ic(20)}${txt}</div><div class="row">${ic(24)}${txt}</div>
+ <ul class="steps"><li>${ic(64)}<span>Find speakers<small>25 s elapsed</small></span></li></ul>
+ <div class="cmp"><div>${ic(96)}96</div><div>${ic(48)}48</div><div>${ic(32)}32</div><div>${ic(24)}24</div><div>${ic(20)}20</div><div><span class="spin" data-px="20" style="color:${spinColor}"></span>spinner</div></div></div>`;}
+if(q.has('sheet')){
+ const TS=q.get('ts')?q.get('ts').split(',').map(Number):null,n=TS?TS.length:(+q.get('sheet')||16),app=document.getElementById('app');
+ app.innerHTML='<div class="sheet" id="sh"></div>';const sh=document.getElementById('sh');
+ for(let i=0;i<n;i++){const t=TS?TS[i]:i*L/n,c=document.createElement('div');c.className='c';
+  c.innerHTML=`<div class="d big"><span class="ic">${icon(96,t)}</span></div><div class="d"><span class="ic">${icon(48,t)}</span><span class="ic">${icon(24,t)}</span><span class="ic">${icon(20,t)}</span></div><div class="l"><span class="ic">${icon(48,t)}</span><span class="ic">${icon(24,t)}</span><span class="ic">${icon(20,t)}</span></div><div style="background:#101010">${Math.round(t)} ms</div>`;sh.appendChild(c);}
+}else{
+ document.getElementById('ctx').innerHTML=ctxHTML('dark','Dark surface #181512','#e9e3d8')+ctxHTML('light','Light surface #f3ebdd','#2a241b');
+ let playing=!rm,speed=1,t=rm?STILL:0,last=0;const pp=document.getElementById('pp'),sc=document.getElementById('scrub'),tl=document.getElementById('tl');
+ function show(){render(t);sc.value=Math.floor(mod(t,L));tl.textContent=Math.round(mod(t,L))+' ms';pp.textContent=playing?'Pause':'Play';}
+ function tick(now){if(playing){t+=(now-last)*speed;show();}last=now;requestAnimationFrame(tick);}
+ pp.onclick=()=>{playing=!playing;show();};
+ sc.oninput=()=>{playing=false;t=+sc.value;show();};
+ document.querySelectorAll('#spd button').forEach(b=>b.onclick=()=>{speed=+b.dataset.s;document.querySelectorAll('#spd button').forEach(x=>x.setAttribute('aria-pressed',x===b));});
+ if(q.has('t')){playing=false;t=+q.get('t');}
+ if(rm)document.body.classList.add('reduced');
+ show();requestAnimationFrame(n=>{last=n;tick(n);});
+}
+})();
+</script>
+</body>
+</html>
