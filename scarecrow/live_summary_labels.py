@@ -279,7 +279,10 @@ def _name_later_markers(text: str, speaker_names: Mapping[str, str]) -> str:
 
 
 def _canonicalize_pass_a_text(
-    text: str, speaker_ids: set[str], speaker_names: Mapping[str, str] | None
+    text: str,
+    speaker_ids: set[str],
+    speaker_names: Mapping[str, str] | None,
+    decorative_names: Mapping[str, str] | None = None,
 ) -> str:
     """Degrade one item's speaker labels instead of rejecting the whole batch.
 
@@ -288,6 +291,11 @@ def _canonicalize_pass_a_text(
     becomes the display name. A unique explicit name label becomes its marker,
     while an ambiguous, unmapped or unsupported label is removed and the body
     kept. An item with no text left after cleanup becomes ``""``.
+
+    ``decorative_names`` covers an unattributed request (one named speaker):
+    the model is given no names, yet can still copy one onto an item
+    ("DrBoateng Week 8 begins"). A leading known name before a capitalized
+    sentence or a colon is then removed and the body kept.
     """
     speaker_names = speaker_names or {}
     if any(identity not in speaker_ids for identity in _PLACEHOLDER.findall(text)):
@@ -324,6 +332,10 @@ def _canonicalize_pass_a_text(
                 return repeated if repeated.strip() != f"[S:{identity}]" else ""
             return f"[S:{identity}]: {label[1]}"
         return label[1].strip()
+    if not speaker_names and decorative_names:
+        decorative = _leading_display_label(text, decorative_names, plain_sentence=True)
+        if decorative is not None and not _QUOTED_BODY.search(decorative[1]):
+            return decorative[1].strip()
     unsupported = _UNSUPPORTED_SPEAKER_LABEL.match(text)
     if unsupported is not None:
         return text[unsupported.end() :].strip()

@@ -89,3 +89,61 @@ def test_pass_prompts_forbid_repeating_the_speaker_after_a_marker(prompt):
         'An item starting with a [S:id] marker must not also say "the speaker" '
         'or "this speaker".' in prompt
     )
+
+
+def test_unattributed_items_drop_a_copied_speaker_name_prefix():
+    """One named speaker: the model gets no names but may still copy one.
+
+    Owner report 2026-11-12 (class recording): "DrBoateng Week 8 begins..."
+    reached the live summary because the name cleanup had an empty name list.
+    """
+    names = {"sys:1": "DrBoateng"}
+    payload = {
+        "overview_add": "DrBoateng: The class reviewed week 8",
+        "key_points": [
+            "DrBoateng Week 8 begins with routing",
+            "DrBoateng's slides cover routing",
+            "DrBoateng asked about labs",
+        ],
+        "decisions": ['DrBoateng "Read chapter 4" was quoted', "Week 8 covers routing"],
+        "action_items": ["DrBoateng Submit lab 3 by Friday"],
+        "open_questions": [],
+    }
+    parsed = parse_output(
+        json.dumps(payload),
+        speaker_ids=set(),
+        speaker_names={},
+        decorative_names=names,
+    )
+    assert parsed is not None
+    assert parsed["overview_add"] == "The class reviewed week 8"
+    assert parsed["key_points"] == [
+        "Week 8 begins with routing",
+        # Possessive, lowercase predicate and quoted bodies keep the name.
+        "DrBoateng's slides cover routing",
+        "DrBoateng asked about labs",
+    ]
+    assert parsed["decisions"] == [
+        'DrBoateng "Read chapter 4" was quoted',
+        "Week 8 covers routing",
+    ]
+    assert parsed["action_items"] == ["Submit lab 3 by Friday"]
+
+
+def test_attributed_items_ignore_decorative_names():
+    names = {"a": "Avery"}
+    payload = {
+        "overview_add": "",
+        "key_points": ["[S:a] proposed a date"],
+        "decisions": [],
+        "action_items": [],
+        "open_questions": [],
+    }
+    parsed = parse_output(
+        json.dumps(payload),
+        speaker_ids=set(names),
+        speaker_names=names,
+        decorative_names={"b": "Blake"},
+    )
+    assert parsed is not None
+    assert parsed["key_points"] == ["[S:a]: proposed a date"]

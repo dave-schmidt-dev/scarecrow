@@ -285,6 +285,7 @@ def diagnose_output(
     metadata=None,
     speaker_ids: set[str] | None = None,
     speaker_names: Mapping[str, str] | None = None,
+    decorative_names: Mapping[str, str] | None = None,
 ) -> tuple[dict | None, str | None]:
     """Validate a model reply; return ``(value, None)`` or ``(None, category)``.
 
@@ -327,11 +328,13 @@ def diagnose_output(
     if speaker_ids is not None:
         # Speaker labels degrade per item; they never reject the whole batch.
         value[overview] = _canonicalize_pass_a_text(
-            value[overview], speaker_ids, speaker_names
+            value[overview], speaker_ids, speaker_names, decorative_names
         )
         for key in _LIST_KEYS:
             cleaned = (
-                _canonicalize_pass_a_text(item, speaker_ids, speaker_names)
+                _canonicalize_pass_a_text(
+                    item, speaker_ids, speaker_names, decorative_names
+                )
                 for item in value[key]
             )
             value[key] = [item for item in cleaned if item.strip()]
@@ -345,6 +348,7 @@ def parse_output(
     metadata=None,
     speaker_ids: set[str] | None = None,
     speaker_names: Mapping[str, str] | None = None,
+    decorative_names: Mapping[str, str] | None = None,
 ) -> dict | None:
     """Independently validate exact JSON, duplicate keys, caps and truncation."""
     return diagnose_output(
@@ -353,6 +357,7 @@ def parse_output(
         metadata=metadata,
         speaker_ids=speaker_ids,
         speaker_names=speaker_names,
+        decorative_names=decorative_names,
     )[0]
 
 
@@ -640,6 +645,8 @@ class LiveSummaryRequestMixin:
             metadata=getattr(child, "last_completion_metadata", {}),
             speaker_ids=set(prompt_names),
             speaker_names=prompt_names,
+            # Unattributed requests still strip a copied name prefix.
+            decorative_names=global_speaker_names,
         )
         with self._lock:
             if not self._valid_generation(generation):
