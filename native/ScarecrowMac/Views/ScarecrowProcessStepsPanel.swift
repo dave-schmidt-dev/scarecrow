@@ -58,8 +58,7 @@ struct ScarecrowProcessStepsOverlay: View {
             } label: {
                 HStack {
                     if isWorking {
-                        ScarecrowMotifView(motif: .loadingWheatGrowth, size: 20,
-                                           isDecorative: false, reduceMotionOverride: reduceMotion)
+                        ScarecrowThreshingView(size: 24, reduceMotionOverride: reduceMotion)
                         .accessibilityElement(children: .ignore)
                         .accessibilityLabel("Processing in progress")
                         .accessibilityIdentifier("scarecrow.processing.activity")

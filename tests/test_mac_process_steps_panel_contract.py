@@ -16,7 +16,8 @@ def test_process_step_list_replaces_the_single_caption() -> None:
     detail stays bounded, a new pending decision collapses it, and speaker
     review scrolls in the Review view owner. Reduce Motion reaches the list
     from the root view's environment so the spinner, pulse and scarecrow sway
-    all stop with it.
+    all stop with it. The header shows the approved threshing scarecrow
+    (owner approved 2026-11-13).
     """
     capture = capture_section(mac_source())
     card_end = capture.index(
@@ -90,6 +91,11 @@ def test_process_step_list_replaces_the_single_caption() -> None:
         / "native/ScarecrowMac/Views/ScarecrowMotifView.swift"
     ).read_text()
     assert ".accessibilityHidden(isDecorative)" in motif
+    assert (
+        "ScarecrowThreshingView(size: 24, reduceMotionOverride: reduceMotion)" in panel
+    )
+    assert '"scarecrow.processing.activity"' in panel
+    assert "isDecorative: false, reduceMotionOverride" not in panel
     assert 'accessibilityIdentifier("scarecrow.processing.progress")' in panel
     assert 'accessibilityIdentifier("scarecrow.processing.panel")' in panel
     assert 'accessibilityIdentifier("scarecrow.processing.panel.close")' in panel
