@@ -33,11 +33,13 @@ final class ScarecrowRecordingDefaultsSettingsTests: XCTestCase {
             _ = try await element("scarecrow.settings.recordingDefaults.addMic", in: host)
             _ = try await element("scarecrow.settings.recordingDefaults.meetingType.class", in: host)
             let visibleText = ScarecrowHostingAccessibility.text(in: host)
-            XCTAssertTrue(visibleText.contains("Prefers these people when saved voice profiles match equally well."))
-            XCTAssertTrue(visibleText.contains("Scarecrow still detects other speakers."))
+            // Explanations live in info popovers, not as caption text.
+            XCTAssertFalse(visibleText.contains(ScarecrowSettingsHelp.micTieBreak))
+            XCTAssertFalse(visibleText.contains(ScarecrowSettingsHelp.micIdentity))
             XCTAssertTrue(visibleText.contains("Class prioritizes tests, homework, terms, and study resources."))
             XCTAssertFalse(visibleText.contains(ScarecrowParticipantRow.sidesHelp))
             let expectedControls = Set([
+                "micIdentity", "micIdentity.info", "micTieBreak.info",
                 "mic.1", "addMic", "removeMic.1", "saveMic", "clearMic",
                 "meetingType.general", "meetingType.class", "meetingType.work", "saveMeetingType",
             ].map { "scarecrow.settings.recordingDefaults.\($0)" })
@@ -105,6 +107,36 @@ final class ScarecrowRecordingDefaultsSettingsTests: XCTestCase {
         XCTAssertEqual(ScarecrowHostingAccessibility.value(clearedField, "accessibilityValue") as? String, "")
     }
 
+    func testOneSaveStoresBothMicrophoneDefaultsAndClearRemovesBoth() async throws {
+        ScarecrowHostingAccessibility.enable(for: self)
+        let (model, defaults) = try modelWithDefaults()
+        let store = ScarecrowRecordingDefaults(defaults: defaults)
+        let host = mount(model, width: 380)
+        await ScarecrowHostingAccessibility.drain(host)
+        XCTAssertFalse(ScarecrowHostingAccessibility.elements(in: host).contains {
+            (ScarecrowHostingAccessibility.value($0, "accessibilityIdentifier") as? String)
+                == "scarecrow.settings.recordingDefaults.saveMicIdentity"
+        }, "The microphone section has a single Save button")
+
+        try await setValue("Dave", for: "scarecrow.settings.recordingDefaults.micIdentity", in: host)
+        try await setValue("Avery", for: "scarecrow.settings.recordingDefaults.mic.1", in: host)
+        XCTAssertNil(store.micSpeakerDefaultIdentity, "Typing must not persist")
+        try await press("scarecrow.settings.recordingDefaults.saveMic", in: host)
+        await ScarecrowHostingAccessibility.drain(host)
+        XCTAssertEqual(store.micSpeakerDefaultIdentity, "Dave")
+        XCTAssertEqual(store.micSpeakers, ["Avery"])
+        XCTAssertEqual(model.defaultMicSpeakerIdentity, "Dave")
+        let saveEnabled = try await isEnabled("scarecrow.settings.recordingDefaults.saveMic", in: host)
+        XCTAssertFalse(saveEnabled)
+
+        try await press("scarecrow.settings.recordingDefaults.clearMic", in: host)
+        await ScarecrowHostingAccessibility.drain(host)
+        XCTAssertNil(store.micSpeakerDefaultIdentity)
+        XCTAssertTrue(store.micSpeakers.isEmpty)
+        let field = try await element("scarecrow.settings.recordingDefaults.micIdentity", in: host)
+        XCTAssertEqual(ScarecrowHostingAccessibility.value(field, "accessibilityValue") as? String, "")
+    }
+
     func testAutomaticTitlesToggleDefaultsOnPersistsAndReflectsStoredOff() async throws {
         ScarecrowHostingAccessibility.enable(for: self)
         let id = "scarecrow.settings.recordingDefaults.automaticTitles"
@@ -114,7 +146,8 @@ final class ScarecrowRecordingDefaultsSettingsTests: XCTestCase {
         await ScarecrowHostingAccessibility.drain(host)
         var toggle = try await element(id, in: host)
         XCTAssertEqual(axText(toggle), "1")
-        XCTAssertTrue(ScarecrowHostingAccessibility.text(in: host).contains("Manual titles are always kept."))
+        _ = try await element("\(id).info", in: host)
+        XCTAssertFalse(ScarecrowHostingAccessibility.text(in: host).contains(ScarecrowSettingsHelp.automaticTitles))
 
         try await press(id, in: host)
         await ScarecrowHostingAccessibility.drain(host)

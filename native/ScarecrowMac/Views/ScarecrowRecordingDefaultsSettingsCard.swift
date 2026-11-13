@@ -7,7 +7,6 @@ struct ScarecrowRecordingDefaultsSettingsCard: View {
     @State private var savedMicNames: [String]
     @State private var micIdentityDraft: String
     @State private var savedMicIdentity: String
-    @State private var micIdentityError: String?
     @State private var micSaveError: String?
     @State private var meetingTypeDraft: ScarecrowMeetingType
     @State private var savedMeetingType: ScarecrowMeetingType
@@ -19,8 +18,6 @@ struct ScarecrowRecordingDefaultsSettingsCard: View {
     @SceneStorage("scarecrow.settings.recordingDefaults.micError") private var micErrorRestoration = ""
     @SceneStorage("scarecrow.settings.recordingDefaults.micIdentityDraft")
     private var micIdentityDraftRestoration = ""
-    @SceneStorage("scarecrow.settings.recordingDefaults.micIdentityError")
-    private var micIdentityErrorRestoration = ""
     @SceneStorage("scarecrow.settings.recordingDefaults.meetingTypeDraft")
     private var meetingTypeDraftRestoration = ""
 
@@ -45,8 +42,22 @@ struct ScarecrowRecordingDefaultsSettingsCard: View {
         draftMicNames != savedMicNames
     }
 
-    private var canClearMicNames: Bool {
+    private var hasUnsavedMicSectionChanges: Bool {
+        hasUnsavedMicChanges || micIdentityDraft != savedMicIdentity
+    }
+
+    private var canClearMicSection: Bool {
         !model.defaultMicSpeakers.isEmpty || !draftMicNames.isEmpty
+            || !savedMicIdentity.isEmpty || !micIdentityDraft.isEmpty
+    }
+
+    private func labelWithInfo(_ title: String, message: String, identifier: String) -> some View {
+        HStack(spacing: ScarecrowDesign.Spacing.s) {
+            Text(title)
+                .scarecrowFont(ScarecrowFont.label)
+                .foregroundStyle(Color.scarecrowTextPrimary)
+            ScarecrowSettingsInfoButton(subject: title, message: message, identifier: identifier)
+        }
     }
 
     var body: some View {
@@ -61,73 +72,43 @@ struct ScarecrowRecordingDefaultsSettingsCard: View {
                 ScarecrowEnrichmentSettingsSection(model: model.enrichmentConfiguration)
                 Divider().overlay(Color.scarecrowBorder)
 
-                Toggle("Automatically title completed recordings", isOn: $automaticTitles)
-                    .accessibilityIdentifier("scarecrow.settings.recordingDefaults.automaticTitles")
+                ScarecrowSettingsInfoToggle(
+                    title: "Automatically title completed recordings",
+                    isOn: $automaticTitles,
+                    message: ScarecrowSettingsHelp.automaticTitles,
+                    identifier: "scarecrow.settings.recordingDefaults.automaticTitles")
                     .onChange(of: automaticTitles) { _, enabled in model.recordingDefaultsStore.saveAutomaticTitles(enabled) }
-                Text("Uses the selected local model. Manual titles are always kept.")
-                    .scarecrowFont(.caption).foregroundStyle(Color.scarecrowTextSecondary)
                 if model.supportsPriorContext {
-                    Divider().overlay(Color.scarecrowBorder)
                     ScarecrowPriorContextSettingsToggle()
                 }
                 Divider().overlay(Color.scarecrowBorder)
 
+                // One microphone section: the name for unmatched Mic audio,
+                // then the older voice-match tie-break list, saved together.
                 VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
-                    Text("Default voice at the microphone")
-                        .scarecrowFont(ScarecrowFont.label)
-                        .foregroundStyle(Color.scarecrowTextPrimary)
-                    Text("New recordings use this name for unidentified Mic audio. Confident voice matches and your edits can name other voices.")
-                        .scarecrowFont(.callout)
-                        .foregroundStyle(Color.scarecrowTextSecondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    HStack(spacing: ScarecrowDesign.Spacing.s) {
-                        TextField("Name", text: $micIdentityDraft)
-                            .textFieldStyle(.roundedBorder)
-                            .accessibilityIdentifier("scarecrow.settings.recordingDefaults.micIdentity")
-                        Button("Save") { saveMicIdentity() }
-                            .buttonStyle(ScarecrowMacActionButtonStyle(emphasis: .prominent))
-                            .disabled(micIdentityDraft == savedMicIdentity)
-                            .accessibilityIdentifier("scarecrow.settings.recordingDefaults.saveMicIdentity")
-                        Button("Clear") { clearMicIdentity() }
-                            .buttonStyle(ScarecrowMacActionButtonStyle())
-                            .disabled(savedMicIdentity.isEmpty && micIdentityDraft.isEmpty)
-                            .accessibilityIdentifier("scarecrow.settings.recordingDefaults.clearMicIdentity")
-                    }
-                    if !savedMicIdentity.isEmpty {
-                        Text("Saved default: \(savedMicIdentity)")
-                            .scarecrowFont(.caption)
-                            .foregroundStyle(Color.scarecrowTextMuted)
-                    }
-                    if let micIdentityError {
-                        Text(micIdentityError)
-                            .scarecrowFont(.callout)
-                            .foregroundStyle(Color.scarecrowError)
-                    }
-                }
-                Divider().overlay(Color.scarecrowBorder)
+                    labelWithInfo("Usually at the microphone",
+                                  message: ScarecrowSettingsHelp.micIdentity,
+                                  identifier: "scarecrow.settings.recordingDefaults.micIdentity.info")
+                    TextField("Name", text: $micIdentityDraft)
+                        .textFieldStyle(.roundedBorder)
+                        .accessibilityIdentifier("scarecrow.settings.recordingDefaults.micIdentity")
 
-                VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
-                    Text("Default mic speakers")
-                        .scarecrowFont(ScarecrowFont.label)
-                        .foregroundStyle(Color.scarecrowTextPrimary)
-                    Text("Prefers these people when saved voice profiles match equally well. Scarecrow still detects other speakers.")
-                        .scarecrowFont(.callout)
-                        .foregroundStyle(Color.scarecrowTextSecondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Text(savedMicDescription)
-                        .scarecrowFont(.caption)
-                        .foregroundStyle(Color.scarecrowTextMuted)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .accessibilityIdentifier("scarecrow.settings.recordingDefaults.savedMicNames")
-
+                    labelWithInfo("Preferred when voices match equally",
+                                  message: ScarecrowSettingsHelp.micTieBreak,
+                                  identifier: "scarecrow.settings.recordingDefaults.micTieBreak.info")
                     ScarecrowParticipantRowsEditor(
                         rows: $micRows,
                         enabled: true,
                         fixedSide: .mic
                     )
 
-                    if hasUnsavedMicChanges {
-                        Text("Unsaved mic-speaker changes")
+                    Text(savedMicDescription)
+                        .scarecrowFont(.caption)
+                        .foregroundStyle(Color.scarecrowTextMuted)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("scarecrow.settings.recordingDefaults.savedMicNames")
+                    if hasUnsavedMicSectionChanges {
+                        Text("Unsaved microphone changes")
                             .scarecrowFont(.caption)
                             .foregroundStyle(Color.scarecrowTextSecondary)
                             .accessibilityIdentifier("scarecrow.settings.recordingDefaults.micDraftStatus")
@@ -141,14 +122,14 @@ struct ScarecrowRecordingDefaultsSettingsCard: View {
                     }
 
                     HStack(spacing: ScarecrowDesign.Spacing.s) {
-                        Button("Save") { saveMicNames() }
+                        Button("Save") { saveMicSection() }
                             .buttonStyle(ScarecrowMacActionButtonStyle(emphasis: .prominent))
-                            .disabled(!hasUnsavedMicChanges)
+                            .disabled(!hasUnsavedMicSectionChanges)
                             .accessibilityIdentifier("scarecrow.settings.recordingDefaults.saveMic")
-                        Button("Clear") { clearMicNames() }
+                        Button("Clear") { clearMicSection() }
                             .buttonStyle(ScarecrowMacActionButtonStyle())
-                            .disabled(!canClearMicNames)
-                            .accessibilityLabel("Clear saved mic speakers")
+                            .disabled(!canClearMicSection)
+                            .accessibilityLabel("Clear microphone defaults")
                             .accessibilityIdentifier("scarecrow.settings.recordingDefaults.clearMic")
                     }
                 }
@@ -217,9 +198,7 @@ struct ScarecrowRecordingDefaultsSettingsCard: View {
             guard micIdentityDraft == savedMicIdentity else { return }
             micIdentityDraft = name ?? ""
             savedMicIdentity = micIdentityDraft
-            micIdentityError = nil
             micIdentityDraftRestoration = ""
-            micIdentityErrorRestoration = ""
         }
         .onChange(of: model.defaultMeetingType) { _, type in
             guard meetingTypeDraft == savedMeetingType else { return }
@@ -242,71 +221,57 @@ struct ScarecrowRecordingDefaultsSettingsCard: View {
     }
 
     private var savedMicDescription: String {
-        model.defaultMicSpeakers.isEmpty
-            ? "Saved default: none"
-            : "Saved default: \(model.defaultMicSpeakers.joined(separator: ", "))"
+        let name = savedMicIdentity.isEmpty ? "named automatically" : savedMicIdentity
+        let preferred = model.defaultMicSpeakers.isEmpty
+            ? "none" : model.defaultMicSpeakers.joined(separator: ", ")
+        return "Saved: microphone \(name) · preferred \(preferred)"
     }
 
-    private func saveMicNames() {
+    /// Saves both microphone defaults with one action; a failure keeps every draft.
+    private func saveMicSection() {
         do {
-            try model.saveDefaultMicSpeakers(draftMicNames)
-            savedMicNames = model.defaultMicSpeakers
-            micRows = Self.rows(for: savedMicNames)
+            if micIdentityDraft != savedMicIdentity {
+                let trimmed = micIdentityDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                try model.saveDefaultMicSpeakerIdentity(trimmed.isEmpty ? nil : micIdentityDraft)
+                micIdentityDraft = model.defaultMicSpeakerIdentity ?? ""
+                savedMicIdentity = micIdentityDraft
+                micIdentityDraftRestoration = ""
+            }
+            if hasUnsavedMicChanges {
+                try model.saveDefaultMicSpeakers(draftMicNames)
+                savedMicNames = model.defaultMicSpeakers
+                micRows = Self.rows(for: savedMicNames)
+                micDraftRestoration = ""
+            }
             micSaveError = nil
             micErrorRestoration = ""
-            micDraftRestoration = ""
         } catch {
             micSaveError = error.localizedDescription
             micErrorRestoration = error.localizedDescription
         }
     }
 
-    private func clearMicNames() {
-        do {
-            try model.saveDefaultMicSpeakers([])
-            savedMicNames = model.defaultMicSpeakers
-            micRows = Self.rows(for: savedMicNames)
-            micSaveError = nil
-            micErrorRestoration = ""
-            micDraftRestoration = ""
-        } catch {
-            micSaveError = error.localizedDescription
-            micErrorRestoration = error.localizedDescription
-        }
-    }
-
-    private func saveMicIdentity() {
-        do {
-            try model.saveDefaultMicSpeakerIdentity(micIdentityDraft)
-            micIdentityDraft = model.defaultMicSpeakerIdentity ?? ""
-            savedMicIdentity = micIdentityDraft
-            micIdentityError = nil
-            micIdentityErrorRestoration = ""
-            micIdentityDraftRestoration = ""
-        } catch {
-            micIdentityError = error.localizedDescription
-            micIdentityErrorRestoration = error.localizedDescription
-        }
-    }
-
-    private func clearMicIdentity() {
+    private func clearMicSection() {
         do {
             try model.saveDefaultMicSpeakerIdentity(nil)
             micIdentityDraft = ""
             savedMicIdentity = ""
-            micIdentityError = nil
-            micIdentityErrorRestoration = ""
             micIdentityDraftRestoration = ""
+            try model.saveDefaultMicSpeakers([])
+            savedMicNames = model.defaultMicSpeakers
+            micRows = Self.rows(for: savedMicNames)
+            micDraftRestoration = ""
+            micSaveError = nil
+            micErrorRestoration = ""
         } catch {
-            micIdentityError = error.localizedDescription
-            micIdentityErrorRestoration = error.localizedDescription
+            micSaveError = error.localizedDescription
+            micErrorRestoration = error.localizedDescription
         }
     }
 
     private func restoreMicIdentityDraft() {
         guard !didRestoreMicIdentityDraft else { return }
         didRestoreMicIdentityDraft = true
-        micIdentityError = micIdentityErrorRestoration.isEmpty ? nil : micIdentityErrorRestoration
         guard micIdentityDraftRestoration.hasPrefix("draft:") else { return }
         let name = String(micIdentityDraftRestoration.dropFirst("draft:".count))
         guard name != (model.defaultMicSpeakerIdentity ?? "") else {

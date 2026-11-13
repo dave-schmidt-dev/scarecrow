@@ -316,14 +316,14 @@ offered as "Add ... to participants" and only that explicit action adds the
 person. Opening the popup or pressing Refresh reloads a changed library file, so
 automatic live naming and the choices use the same library generation.
 
-In Settings, Recording defaults includes a separate **Default voice at the microphone**
-name. It supplies the Mic label for new recordings even before voice recognition
-is available; a recognized other voice or an explicit speaker correction can take
+In Settings, Recording defaults has one microphone section with a single Save. Its
+**Usually at the microphone** name supplies the Mic label for new recordings even
+before voice recognition is available; a recognized other voice or an explicit speaker correction can take
 precedence. Clearing it restores automatic naming. Explicit Mic participants or
 an explicitly cleared Participants list override it for that recording, while a
 System-only list leaves the Mic default available. Settings changes do not alter
-an active recording. The legacy **Default mic speakers** voice-match preferences
-retain their existing meaning; older recordings are not reinterpreted.
+an active recording. The older voice-match preferences, now shown as
+**Preferred when voices match equally**, retain their existing meaning; older recordings are not reinterpreted.
 
 The new name is frozen in `session_start.mic_speaker_default_identity`. It is
 configured attribution, not proof of voice identity or a human correction, and
@@ -678,7 +678,7 @@ SCARECROW_SEGMENT_DURATION_SECONDS=7200 scarecrow  # 2-hour segments
 
 ### Audio format
 
-Audio is captured as WAV (raw PCM in the audio callback, zero CPU overhead). When a recording that stopped normally finishes post-processing successfully (a skipped summary still counts; a skipped or timed-out processing run and a discarded recording do not), each raw capture is replaced by a sample-exact verified FLAC, and the re-encode is recorded in `audio_compaction.json`. Phone imports, support assets (`aec_near_input*`), interrupted, recovered or reprocessed recordings, and recordings made before this change stay WAV. Compaction work happens in a `.audio-compaction/` directory inside the session, which is removed when the attempt finishes.
+Audio is captured as WAV (raw PCM in the audio callback, zero CPU overhead). When a recording that stopped normally finishes post-processing successfully (a skipped summary still counts; a skipped or timed-out processing run and a discarded recording do not), each raw capture is replaced by a sample-exact verified FLAC, and the re-encode is recorded in `audio_compaction.json`. Phone imports, support assets (`aec_near_input*`), interrupted, recovered or reprocessed recordings, and recordings made before this change stay WAV. Older recordings can be converted by a manual backlog run, which alone may compact a recording that has no `archive_spans.json` (`allow_missing_registry`), requiring the WAV header to account for the whole file; the automatic paths never do this, and a registry that exists but fails to load is still skipped. Compaction work happens in a `.audio-compaction/` directory inside the session, which is removed when the attempt finishes.
 
 Known limits: a blocked recording (both WAV and FLAC present after an interrupted compaction that fails re-verification) keeps both files, and that track is unavailable in the Mac player until repaired in a later release. Interrupted compactions are retried after the next successful recording. The record file detects accidental change and is not authentication.
 
@@ -1128,7 +1128,9 @@ accessibility label. The Recording menu carries Start Recording (Command-R),
 Pause or Resume Recording (Shift-Command-P) and Stop and Process (Shift-Command-S);
 VoiceOver announces each recording state change and recorder error, and the
 sidebar animation honors Reduce Motion. Recording reveals a responsive second row of audio controls;
-processing substitutes its Skip and Discard actions. Its collapsed status row
+processing substitutes its Skip and Discard actions. The processing steps are
+open while work runs, collapse while a speaker or summary decision waits, and
+reopen once it is answered. The status row
 keeps an activity indicator and the current step's elapsed time visible after
 speaker confirmation and between processing stages; Reduce Motion uses a still
 activity symbol. The transcript begins

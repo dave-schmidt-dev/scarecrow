@@ -143,14 +143,12 @@ extension ScarecrowMacContentView {
 
     var settingsScreen: some View {
         ScrollView {
-            LazyVGrid(
-                columns: [
-                    GridItem(
-                        .adaptive(minimum: 380, maximum: 660),
-                        spacing: ScarecrowDesign.Spacing.l,
-                        alignment: .top)
-                ],
-                alignment: .leading,
+            // Independent columns: a grid row would leave a gap under a short
+            // card the height of its tallest neighbour.
+            ScarecrowSettingsColumnsLayout(
+                minimumColumnWidth: 380,
+                maximumColumnWidth: Self.settingsContentMaxWidth,
+                maximumColumns: 3,
                 spacing: ScarecrowDesign.Spacing.l
             ) {
                 appearanceSettingsCard

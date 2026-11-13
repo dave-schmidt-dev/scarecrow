@@ -7,13 +7,17 @@ struct ScarecrowEnrichmentSettingsSection: View {
     @SceneStorage("scarecrow.references.settings.pending") private var pendingArchive = ""
     var body: some View {
         VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
-            Toggle("Suggest catalog references", isOn: Binding(get: { model.isEnabled }, set: { enabled in
-                Task { _ = await model.setMode(enabled ? .localCatalog : .off) }
-            }))
-            .disabled(!model.isSupported || model.isBusy || model.hasPending || model.configuration?.settingsStatus == "invalid")
-            .accessibilityIdentifier("scarecrow.settings.references.enabled")
-            Text("Matches names in your local catalog.")
-                .scarecrowFont(.caption).foregroundStyle(Color.scarecrowTextSecondary)
+            HStack(spacing: ScarecrowDesign.Spacing.s) {
+                Toggle("Suggest catalog references", isOn: Binding(get: { model.isEnabled }, set: { enabled in
+                    Task { _ = await model.setMode(enabled ? .localCatalog : .off) }
+                }))
+                .disabled(!model.isSupported || model.isBusy || model.hasPending || model.configuration?.settingsStatus == "invalid")
+                .accessibilityIdentifier("scarecrow.settings.references.enabled")
+                ScarecrowSettingsInfoButton(
+                    subject: "Suggest catalog references",
+                    message: ScarecrowSettingsHelp.catalogReferences,
+                    identifier: "scarecrow.settings.references.enabled.info")
+            }
             HStack {
                 Button("Edit reference catalog…") { showsCatalog = true }
                     .buttonStyle(ScarecrowMacActionButtonStyle()).disabled(!model.isSupported)

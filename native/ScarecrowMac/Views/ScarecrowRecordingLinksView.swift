@@ -120,9 +120,11 @@ struct ScarecrowPriorContextSettingsToggle: View {
     @AppStorage(ScarecrowPriorContextPreference.key) private var isOn = true
 
     var body: some View {
-        Toggle("Suggest connected recordings", isOn: $isOn)
-            .help("Offers earlier recordings that look related while you record.")
-            .accessibilityIdentifier("scarecrow.settings.priorContext.suggest")
+        ScarecrowSettingsInfoToggle(
+            title: "Suggest connected recordings",
+            isOn: $isOn,
+            message: ScarecrowSettingsHelp.connectedRecordings,
+            identifier: "scarecrow.settings.priorContext.suggest")
     }
 }
 

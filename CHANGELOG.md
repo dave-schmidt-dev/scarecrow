@@ -6,6 +6,10 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 ## [Unreleased]
 
 ### Fixed
+- Live summary items no longer begin with a copied speaker name ("DrBoateng Week 8 begins…") when a recording has only one named speaker.
+- Settings cards stack in independent columns, so a short card no longer leaves a large gap beside a tall one.
+- Settings explains Suggest catalog references, Suggest connected recordings and automatic titles in info popovers, and the two microphone speaker settings share one section with a single Save.
+- Processing steps are open while work runs, fold while a speaker or summary decision waits, and reopen once it is answered.
 - Bluetooth microphone capture uses the microphone clock's verified sample rate instead of forcing the system-output rate. Selecting Bluetooth no longer raises a warning by itself; actual silence and capture failures remain visible.
 - Collapsed processing status keeps activity and elapsed time visible after speaker confirmation, including the gap before the next stage starts.
 - Silent startup with a working microphone no longer raises an echo-cancellation warning before system audio frames arrive; established stream failures remain visible.

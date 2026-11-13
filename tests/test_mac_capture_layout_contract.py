@@ -369,20 +369,6 @@ def test_navigation_and_audio_controls_adapt_to_available_space() -> None:
     assert workspace.index("captureControlRow") < workspace.index("transcript")
 
 
-def test_settings_use_an_adaptive_desktop_grid() -> None:
-    """Settings fill desktop width and collapse to fewer columns when needed."""
-    source = mac_source()
-    start = source.index("    var settingsScreen: some View")
-    end = source.index("    @ViewBuilder", start)
-    settings = source[start:end]
-
-    assert "LazyVGrid(" in settings
-    assert ".adaptive(minimum: 380, maximum: 660)" in settings
-    assert "Self.settingsContentMaxWidth * 3" in settings
-    assert ".frame(maxWidth: .infinity, alignment: .leading)" in settings
-    assert "VStack(alignment: .leading, spacing: 18)" not in settings
-
-
 def test_capture_ring_keeps_a_fixed_footprint_across_runtime_states() -> None:
     """Start, Pause, and Resume use one footprint without a size bounce."""
     source = mac_source()
