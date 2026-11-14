@@ -327,6 +327,31 @@ def _resolve_archive_transcript(doc, session, result):
         result["effective_transcript"] = resolved
 
 
+# Identity and guard fields of a job snapshot that may cross the bridge.
+SNAPSHOT_WIRE_FIELDS = (
+    "recording_id",
+    "revision",
+    "source_digest",
+    "projection_digest",
+    "input_digest",
+    "mapping_digest",
+    "selected_summary_version_id",
+    "selected_summary_input_digest",
+    "selected_summary_stale",
+)
+
+
+def snapshot_wire_identity(snapshot) -> dict:
+    """Return a job snapshot's bounded identity for the bridge.
+
+    The transcript body grows with recording length and would exceed the wire
+    frame budget for an ordinary call; clients only compare these guards, and
+    jobs read the full snapshot inside Python.
+    """
+    value = snapshot.to_dict()
+    return {key: value[key] for key in SNAPSHOT_WIRE_FIELDS if key in value}
+
+
 def document_page_payload(doc, effective, human_draft, *, state, **page):
     """Budget one DTO page with its existing frozen projection and draft identity."""
     from .recording_document import budget_document_response_payload

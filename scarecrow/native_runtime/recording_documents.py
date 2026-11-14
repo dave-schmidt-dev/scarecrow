@@ -161,9 +161,15 @@ class RecordingDocumentsMixin(RecordingSpeakerCorrectionsMixin):
                     payload.get("session_id", payload.get("address", "")),
                 )
                 if name is CommandName.RECORDING_SNAPSHOT:
-                    result = self.document_store.snapshot_for_job(
-                        recording_id, payload.get("expected_revision")
-                    ).to_dict()
+                    from scarecrow.recording_effective_snapshot import (
+                        snapshot_wire_identity,
+                    )
+
+                    result = snapshot_wire_identity(
+                        self.document_store.snapshot_for_job(
+                            recording_id, payload.get("expected_revision")
+                        )
+                    )
                 else:
                     result = self.document_store.select_summary_version(
                         recording_id,
@@ -501,6 +507,8 @@ class RecordingDocumentsMixin(RecordingSpeakerCorrectionsMixin):
                 command=name.value,
             )
         except DocumentCapacityError as exc:
+            # Content-free: a silent capacity refusal hid a broken feature for weeks.
+            log.warning("archive command %s refused: capacity", name.value)
             return RuntimeResponse(
                 request_id=command.request_id,
                 ok=False,

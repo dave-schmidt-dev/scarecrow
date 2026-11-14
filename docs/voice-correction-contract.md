@@ -163,7 +163,11 @@ fields above plus `recording_id`; selection uses `recording_id`, `version_id`,
 `mapping_digest`, `projection_digest`, `input_digest`,
 `selected_summary_version_id`, `selected_summary_input_digest`,
 `selected_summary_stale`; Swift decodes and preserves these across pages.
-Unpaged canonical wire responses exceeding 120000 encoded payload bytes fail
+`recording_snapshot` returns only the snapshot's bounded identity
+(`recording_id`, `revision`, `source_digest`, `projection_digest`,
+`input_digest`, `mapping_digest` and the selected-summary fields), never the
+transcript body, so its size does not grow with recording length. Other
+unpaged canonical wire responses exceeding 120000 encoded payload bytes fail
 capacity validation; Python job snapshots are not subject to that wire limit.
 
 Bundle producer contract: write the immutable bundle before selecting it, at

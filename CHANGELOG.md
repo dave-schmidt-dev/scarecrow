@@ -6,6 +6,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 ## [Unreleased]
 
 ### Fixed
+- Automatic titles work for recordings longer than a few minutes. The title step first asked the runtime for a recording snapshot, and that reply carried the whole transcript, so any ordinary call exceeded the 120 KB message limit and the title was silently skipped. The reply now carries only the snapshot's identity.
 - Live summary items no longer begin with a copied speaker name ("DrBoateng Week 8 begins…") when a recording has only one named speaker.
 - Settings cards stack in independent columns, so a short card no longer leaves a large gap beside a tall one.
 - Settings explains Suggest catalog references, Suggest connected recordings and automatic titles in info popovers, and the two microphone speaker settings share one section with a single Save.

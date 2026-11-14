@@ -58,6 +58,65 @@ def test_command_and_event_wire_shapes_remain_stable() -> None:
     assert event.to_message()["state"] == "idle"
 
 
+def test_recording_snapshot_wire_reply_stays_bounded_for_a_long_recording(tmp_path):
+    """A real call's snapshot exceeds the frame budget; its identity must not."""
+    import json
+
+    from scarecrow.native_runtime.recording_documents import RecordingDocumentsMixin
+    from scarecrow.recording_document import DEFAULT_PAGE_BYTES
+    from scarecrow.runtime_protocol import RuntimeState
+
+    class SyntheticArchive(RecordingDocumentsMixin):
+        state = RuntimeState.IDLE
+
+    directory = tmp_path / "synthetic"
+    directory.mkdir()
+    (directory / "transcript.jsonl").write_text(
+        "".join(
+            json.dumps(
+                {
+                    "type": "transcript",
+                    "text": f"synthetic line {index} " + "word " * 40,
+                    "elapsed": index,
+                    "source": "sys",
+                }
+            )
+            + "\n"
+            for index in range(400)
+        )
+    )
+    runtime = SyntheticArchive()
+    runtime._init_recording_documents(tmp_path)
+    try:
+        full = runtime.document_store.snapshot_for_job(directory.name, 0).to_dict()
+        assert len(json.dumps(full).encode()) > DEFAULT_PAGE_BYTES
+        reply = runtime.dispatch_archive_command(
+            RuntimeCommand.from_message(
+                {
+                    "command": "recording_snapshot",
+                    "payload": {"recording_id": directory.name, "expected_revision": 0},
+                }
+            )
+        )
+        assert reply.ok, reply.error
+        assert len(json.dumps(reply.payload).encode()) < 4096
+        for key in ("recording_id", "revision", "source_digest", "projection_digest"):
+            assert reply.payload[key] == full[key]
+        assert "entries" not in reply.payload
+        assert "effective_transcript" not in reply.payload
+        stale = runtime.dispatch_archive_command(
+            RuntimeCommand.from_message(
+                {
+                    "command": "recording_snapshot",
+                    "payload": {"recording_id": directory.name, "expected_revision": 1},
+                }
+            )
+        )
+        assert not stale.ok and stale.error_code.value == "stale"
+    finally:
+        runtime.shutdown_recording_documents()
+
+
 def test_history_wire_metadata_and_stale_cursor_are_bounded(tmp_path):
     from scarecrow.native_runtime.recording_documents import RecordingDocumentsMixin
     from scarecrow.recording_document import RecordingEntryEdit
