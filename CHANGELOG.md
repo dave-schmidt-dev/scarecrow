@@ -6,7 +6,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 ## [Unreleased]
 
 ### Fixed
-- Automatic titles are no longer refused at their first step for recordings longer than a few minutes. The title step asks the runtime for a recording snapshot, and that reply carried the whole transcript, so any ordinary call exceeded the 120 KB message limit and the title was silently skipped. The reply now carries only the snapshot's identity. A title still needs a summarizer saved and verified in Models.
+- Automatic titles are no longer refused at their first step for recordings longer than a few minutes. The title step asks the runtime for a recording snapshot, and that reply carried the whole transcript, so any ordinary call exceeded the 120 KB message limit and the title was silently skipped. The reply now carries only the snapshot's identity. A title now runs on the model that summarized that recording when no summarizer is saved in Models, and reports and summary regeneration still need one saved and verified.
 - Live summary items no longer begin with a copied speaker name ("DrBoateng Week 8 begins…") when a recording has only one named speaker.
 - Settings cards stack in independent columns, so a short card no longer leaves a large gap beside a tall one.
 - Settings explains Suggest catalog references, Suggest connected recordings and automatic titles in info popovers, and the two microphone speaker settings share one section with a single Save.

@@ -1773,7 +1773,11 @@ the effective snapshot, template, model and settings, omit unsupported source/ow
 claims with a warning, and publish under `reports/`. Regeneration is explicit.
 Archive model work uses the existing processing owner with status/cancellation and
 capture priority; a missing qualified local owner is unavailable, not a fallback
-model load. When Process finishes, the Mac app names the recording from its content
+model load. An automatic title is the one exception: with no summarizer saved in
+Models it runs on the model recorded in that recording's own verified summary
+admission, provided that summary finished and the current processing owner loaded
+the model. Reports and summary regeneration still need a saved, verified
+summarizer. When Process finishes, the Mac app names the recording from its content
 with the local model only: three to five words behind the recording date, for example
 `2026-10-12 Vendor pricing review`. It is on by default; Settings > Recording defaults >
 "Automatically title completed recordings" turns it off. A name the owner typed always

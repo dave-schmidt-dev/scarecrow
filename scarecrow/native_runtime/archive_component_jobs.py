@@ -17,6 +17,7 @@ from scarecrow.summarizer.versions import _read_regular, _write_exclusive
 
 from . import archive_requests as requests
 from .archive_component_job_runner import ArchiveComponentJobRunnerMixin
+from .archive_title_model import admitted_summary_selection
 from .recording_autoname import archive_source_guard, title_admission
 from .report_jobs import REPORT_COMMANDS
 
@@ -47,11 +48,26 @@ class ArchiveComponentJobsMixin(ArchiveComponentJobRunnerMixin):
         self._postprocessing_root_permit = self._postprocessing_root_worker = None
         self.document_store.trash_drain = self.drain_archive_jobs_for_trash
 
-    def _archive_job_binding(self):
+    def _archive_job_binding(self, recording_id=None, kind=None):
         from scarecrow import config
 
+        selection = self.component_selection_snapshot()
+        if (
+            kind == "title"
+            and recording_id is not None
+            and selection.asset is None
+            and not selection.invalidated
+        ):
+            admitted = admitted_summary_selection(
+                self.document_store,
+                recording_id,
+                getattr(self.component_processing_owner, "owner_id", None),
+            )
+            if admitted is not None:
+                selection = admitted
+
         job = SummaryJob(
-            self.component_selection_snapshot(),
+            selection,
             GenerationSettings(
                 config.SUMMARIZER_OUTPUT_BUDGET,
                 chars_per_token=config.SUMMARIZER_CHARS_PER_TOKEN,
@@ -120,7 +136,7 @@ class ArchiveComponentJobsMixin(ArchiveComponentJobRunnerMixin):
         if len(snapshot.canonical_json) > 1048576:
             raise ValueError("archive_input_capacity")
         self._register_archive_source(recording_id, value)
-        job = self._archive_job_binding()
+        job = self._archive_job_binding(recording_id, kind)
         frozen = {
             "version": 1,
             "recording_id": recording_id,

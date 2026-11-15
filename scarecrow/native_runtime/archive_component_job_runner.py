@@ -79,9 +79,11 @@ class ArchiveComponentJobRunnerMixin:
         )
         if canonical(snapshot.to_dict()) != canonical(frozen["snapshot"]):
             raise ValueError("archive_source_changed")
-        if canonical(self._archive_job_binding().to_payload()) != canonical(
-            frozen["job"]
-        ):
+        if canonical(
+            self._archive_job_binding(
+                frozen["recording_id"], frozen["kind"]
+            ).to_payload()
+        ) != canonical(frozen["job"]):
             raise ValueError("archive_model_changed")
         if canonical(self.component_template_snapshot()) != canonical(
             frozen["component_template"]
