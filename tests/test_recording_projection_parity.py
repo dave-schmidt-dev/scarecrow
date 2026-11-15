@@ -111,7 +111,12 @@ def test_canonical_voice_commands_and_snapshot_metadata(tmp_path):
         assert (
             read.payload["projection_digest"] == snapshot.payload["projection_digest"]
         )
-        assert snapshot.payload["effective_transcript"][0]["speaker"] == "Human"
+        # The bridge reply carries only the snapshot identity; jobs read the body
+        # in Python, where the assignment must show under the same projection.
+        assert "effective_transcript" not in snapshot.payload
+        job_snapshot = runtime.document_store.snapshot_for_job("synthetic", 1)
+        assert job_snapshot.projection_digest == snapshot.payload["projection_digest"]
+        assert job_snapshot["effective_transcript"][0]["speaker"] == "Human"
         page = runtime.dispatch(
             RuntimeCommand(
                 CommandName.RECORDING_DOCUMENT,
