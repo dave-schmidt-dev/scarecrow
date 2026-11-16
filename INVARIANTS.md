@@ -8,18 +8,18 @@
 > derived from the recurring failure classes in the 2026-06-30 and 2026-07-01
 > whole-project reviews (recording-integrity data loss, UI-thread freezes,
 > failure-path leaks, silent failures). They are NOT any single plan's feature
-> requirements; they hold across every future change.
+> requirements. They hold across every future change.
 >
 > Native ownership and lease enforcement is bounded in `docs/capture-lifecycle-owner-contract.md`. The Phase 3
 > admission substrate is implemented in `scarecrow/capture_lifecycle.py` and
-> `scarecrow/capture_executor/`; hardware and attended acceptance remain
+> `scarecrow/capture_executor/`. Hardware and attended acceptance remain
 > separate gates.
 
 ### INV-1 — A recording's audio file is never read (compressed, summarized, diarized) until its writer thread has flushed and durably closed it; an unclean close marks the segment incomplete, never silently truncated.
 area: ["scarecrow/recorder.py", "scarecrow/sys_audio.py", "scarecrow/__main__.py", "scarecrow/segments.py", "scarecrow/capture.py", "scarecrow/capture_executor.py", "scarecrow/capture_executor/**", "scarecrow/capture_lifecycle.py", "scarecrow/native_runtime.py", "scarecrow/native_runtime/**", "scarecrow/native_bridge.py", "scarecrow/native_bridge/**", "scarecrow/pipeline.py"]
 gate_test: tests/test_recorder_durable_close.py::test_durable_close_before_downstream_read
 threshold: 3
-rationale: Prevents the critical writer-close race — the tail of a recording being cut or a partial WAV compressed because a consumer read the file before the writer finished (2026-07-01 CR-1, recorder.py:389). Raw-archive consumers also require the durable asset registry and immutable turn/source-digest map: only exact writer-acknowledged frame intervals in the recorded rate/layout/context are usable. Missing metadata, stale epochs, failed close/conversion and incomplete assets remain unavailable; legacy filenames or elapsed time cannot supply producer provenance. Policy changes append a fresh context to the existing paired system asset, not a sys-only segment or a cleaned-mic substitute.
+rationale: Prevents the critical writer-close race: the tail of a recording being cut or a partial WAV compressed because a consumer read the file before the writer finished (2026-07-01 CR-1, recorder.py:389). Raw-archive consumers also require the durable asset registry and immutable turn/source-digest map: only exact writer-acknowledged frame intervals in the recorded rate/layout/context are usable. Missing metadata, stale epochs, failed close/conversion and incomplete assets remain unavailable. Legacy filenames or elapsed time cannot supply producer provenance. Policy changes append a fresh context to the existing paired system asset, not a sys-only segment or a cleaned-mic substitute.
 
 ### INV-2 — Each capture's SoundFile handle is owned and closed by exactly one thread; no other thread ever closes it.
 area: ["scarecrow/recorder.py", "scarecrow/sys_audio.py"]
@@ -55,13 +55,13 @@ rationale: Prevents silent data loss the user only discovers later — sys-audio
 area: ["scarecrow/speaker_review.py", "scarecrow/speaker_bootstrap.py", "scarecrow/speaker_bootstrap/**", "scarecrow/segments.py", "scarecrow/diarizer.py", "scarecrow/diarizer/**", "scarecrow/recording_speaker_splits.py", "scarecrow/recording_document_projection.py", "scarecrow/live_speaker_suggestions.py", "scarecrow/native_runtime/live_speaker_suggestion_ops.py", "scarecrow/speaker_review_splits.py", "scarecrow/recording_document_split_metadata.py", "scarecrow/live_speaker_changes.py"]
 gate_test: tests/test_live_speaker_library_suggestions.py; tests/test_live_speaker_changes.py; tests/test_recording_speaker_splits.py; tests/test_speaker_review_live_multi_segment.py::test_live_multi_segment_review_no_name_swap; tests/test_recording_speaker_splits.py::test_mixed_cluster_exclusion_covers_bootstrap_calibration_and_rebuild
 threshold: 3
-rationale: pyannote renumbers SPEAKER_xx independently per clustering unit (segment, and any pre-chunk), so treating a bare label as a stable identity conflates unrelated speakers — producing wrong names in summaries and, worse, admitting a wrong-person embedding into the voice-fingerprint library (F9/F9b; Tasks 12 + 10b). Prevents the biometric-provenance corruption class. Added 2026-07-17 (Tier B plan, warp review CR-7).
+rationale: pyannote renumbers SPEAKER_xx independently per clustering unit (segment, and any pre-chunk), so treating a bare label as a stable identity conflates unrelated speakers, producing wrong names in summaries and, worse, admitting a wrong-person embedding into the voice-fingerprint library (F9/F9b; Tasks 12 + 10b). Prevents the biometric-provenance corruption class. Added 2026-07-17 (Tier B plan, warp review CR-7).
 
 Live speaker labels (Mac 0.4.0) keep this invariant: journal ids are opaque, session-scoped `ls:<n>` values and `SPEAKER_xx` is rejected; human `assign`, `label` and `merge` ops always take precedence over automatic `detect` ops; and live names reach the recording document only after the `.active` marker is released. Only human-confirmed names receive human-provenance overrides (INV-5, INV-11).
 
 Automatic mid-line splits require at least 3 seconds of PCM and valid, finite,
-in-range, ordered, non-overlapping STT word spans. Invalid geometry abstains;
-human assignments and split/unsplit decisions retain precedence. Turns at or
+in-range, ordered, non-overlapping STT word spans. Invalid geometry abstains.
+Human assignments and split/unsplit decisions retain precedence. Turns at or
 above the 30-second detection trim remain excluded until STT word times have a
 verified offset matching the retained PCM tail.
 
@@ -74,7 +74,7 @@ Mic attribution never supplies an automatic System identity. Live, saved, and
 exported views must preserve that distinction, including after Undo.
 
 New live journal writes cannot create duplicate normalized person names. Named
-automatic evidence reuses an existing session identity; it cannot override a
+automatic evidence reuses an existing session identity. It cannot override a
 human-separated voice, which instead remains unnamed when the name is taken.
 Manual naming and Undo reject new collisions atomically. This is session name
 resolution, not voiceprint merging or retrospective journal rewriting.
@@ -84,7 +84,7 @@ production voice library against the turn's current cluster (or provisional)
 centroid, carry a bounded candidate list plus separate manual names, and bind
 every reply to the recording, turn, source, cluster and library fingerprint.
 Choosing one is a human per-turn assignment. It reuses a normalized current
-session identity when one exists and otherwise names only that turn; it never
+session identity when one exists and otherwise names only that turn. It never
 merges identities, enrolls an embedding, or rewrites the journal or library.
 Ambiguous, missing or mismatched evidence leaves only manual choices visible
 with a content-free reason. Before a saved-name action mutates anything, the
@@ -107,13 +107,13 @@ Live line splits (Mac 0.5.0) keep this invariant: a `split` op only divides one 
 area: ["scarecrow/speaker_library.py", "scarecrow/speaker_library/**", "scarecrow/speaker_bootstrap.py", "scarecrow/speaker_bootstrap/**"]
 gate_test: tests/test_speaker_library_validation.py::test_save_rejects_non_finite
 threshold: 3
-rationale: A NaN/Inf threshold silently disables all speaker auto-suggest — `score >= NaN` is always False, so every match tiers to "none" — and the poison persists across loads because `json.dump` emits non-standard `NaN` and the loader re-reads it faithfully. Read-side guards alone are scattered defenses around an unvalidated store; the class is eliminated only by failing loudly at the write boundary. Calibration (`compute_calibration`) must also never return a non-finite threshold. Added 2026-07-18 (integrity consolidation, contrarian CR-5/CR-9).
+rationale: A NaN/Inf threshold silently disables all speaker auto-suggest (`score >= NaN` is always False, so every match tiers to "none"), and the poison persists across loads because `json.dump` emits non-standard `NaN` and the loader re-reads it faithfully. Read-side guards alone are scattered defenses around an unvalidated store. The class is eliminated only by failing loudly at the write boundary. Calibration (`compute_calibration`) must also never return a non-finite threshold. Added 2026-07-18 (integrity consolidation, contrarian CR-5/CR-9).
 
 ### INV-9 — Exactly one CoreAudio Process Tap is live per session; archived system audio is derived from the far channel of the mic+tap aggregate, never from an independent capture stream.
 area: ["scarecrow/audio_tap.py", "scarecrow/sys_audio.py", "scarecrow/aec_capture.py", "scarecrow/aec_capture/**", "scarecrow/__main__.py", "scarecrow/capture_executor/**", "scarecrow/capture_resources.py", "scarecrow/capture_lifecycle.py", "scarecrow/system_audio_ingestion.py", "scarecrow/system_audio_terminal.py", "scarecrow/system_audio_writer.py", "scarecrow/system_routing_boundary.py"]
 gate_test: tests/test_inv9_single_tap.py
 threshold: 3
-rationale: Two independent taps on the global system-audio source are the precondition for the tap-wedging failure behind INV-6's repeated recoveries. The aggregate is created before live streams open, and its far frames feed the single system-audio writer. The invariant is unconditional: no focus or fallback path may create a second tap. Added 2026-08-07 (unified aggregate capture plan). The native owner gate counts allocation before both input opens and proves one live aggregate through admitted input switch and topology refresh, with source termination before replacement. The retired CLI guard proves no tap allocation; the four system owner/mixin modules remain writer-only. Guarded include/exclude routing mutates and reads back that same owned tap; no helper guess, second tap or PID fallback is admitted. Fresh All-mode retains its ordinary capture path without a filter dependency, while return from a filtered attempt requires verified restoration. Filtering necessarily changes the shared AEC reference; direct system selection does not guarantee cancellation of unselected playback or exclude acoustic microphone pickup. The global production host gate remains false; candidate/instance qualification and owner acceptance remain separate requirements.
+rationale: Two independent taps on the global system-audio source are the precondition for the tap-wedging failure behind INV-6's repeated recoveries. The aggregate is created before live streams open, and its far frames feed the single system-audio writer. The invariant is unconditional: no focus or fallback path may create a second tap. Added 2026-08-07 (unified aggregate capture plan). The native owner gate counts allocation before both input opens and proves one live aggregate through admitted input switch and topology refresh, with source termination before replacement. The retired CLI guard proves no tap allocation. The four system owner/mixin modules remain writer-only. Guarded include/exclude routing mutates and reads back that same owned tap. No helper guess, second tap or PID fallback is admitted. Fresh All-mode retains its ordinary capture path without a filter dependency, while return from a filtered attempt requires verified restoration. Filtering necessarily changes the shared AEC reference. Direct system selection does not guarantee cancellation of unselected playback or exclude acoustic microphone pickup. The global production host gate remains false. Candidate/instance qualification and owner acceptance remain separate requirements.
 
 #### INV-10 — Retired 2026-10-18: CloudKit transport removed; nearby delivery is the only transport.
 
@@ -123,9 +123,9 @@ Retired record, preserved for historical references; not an active harvest rule.
 area: ["scarecrow/recording_document.py", "scarecrow/recording_document_store.py", "scarecrow/native_runtime/recording_documents.py", "scarecrow/session/audio_compaction.py"]
 gate_test: tests/test_recording_document.py::test_source_bytes_and_artifacts_remain_immutable; tests/test_audio_compaction.py::test_original_deleted_only_after_sample_exact_verification
 threshold: 3
-rationale: Original recording captures, timestamps, and model transcripts must never be overwritten, destructively edited, or lost during human correction. Audio samples remain immutable; the only permitted container change is one verified lossless re-encode to FLAC recorded in `audio_compaction.json`, and the original WAV is deleted only after sample-exact verification and a durable record. The record detects accidental change and is not authentication. `transcript.jsonl` and summaries remain byte-for-byte immutable. Edit history and reversals are append-only and conflict-checked against source revisions. Added 2026-10-01 (connected native library and durable corrections). Amended 2026-11-11: verified audio compaction supersedes AUDIT-20261018-DATA-SAFETY's "keep WAVs" outcome by owner decision. Amended 2026-11-11: in a hidden-layout recording a root `summary.md` recorded in `root_summary.json` is a derived, replaceable copy of the selected summary version; the immutable summary is the version bundle under `summary_versions/<id>/`; any other root `summary.md` is never replaced.
+rationale: Original recording captures, timestamps, and model transcripts must never be overwritten, destructively edited, or lost during human correction. Audio samples remain immutable. The only permitted container change is one verified lossless re-encode to FLAC recorded in `audio_compaction.json`, and the original WAV is deleted only after sample-exact verification and a durable record. The record detects accidental change and is not authentication. `transcript.jsonl` and summaries remain byte-for-byte immutable. Edit history and reversals are append-only and conflict-checked against source revisions. Added 2026-10-01 (connected native library and durable corrections). Amended 2026-11-11: verified audio compaction supersedes AUDIT-20261018-DATA-SAFETY's "keep WAVs" outcome by owner decision. Amended 2026-11-11: in a hidden-layout recording a root `summary.md` recorded in `root_summary.json` is a derived, replaceable copy of the selected summary version. The immutable summary is the version bundle under `summary_versions/<id>/`. Any other root `summary.md` is never replaced.
 
-Archive shutdown fences prepared sidecar publications under the same lock as atomic rename. `RecordingDocumentStore.close()` returns `false` when a publication syscall already owns that lock and cannot be drained within 0.1 seconds; this is an explicit unknown outcome, never a cancellation receipt. The runtime reports that condition and the finite worker-drain deadline. Clients reconcile the original mutation ID through persisted receipts after reconnecting. Gate regressions: `tests/test_recording_document.py::test_shutdown_fences_prepared_write_before_atomic_publish` and `tests/test_recording_document.py::test_shutdown_reports_already_publishing_outcome_as_unknown`.
+Archive shutdown fences prepared sidecar publications under the same lock as atomic rename. `RecordingDocumentStore.close()` returns `false` when a publication syscall already owns that lock and cannot be drained within 0.1 seconds. This is an explicit unknown outcome, never a cancellation receipt. The runtime reports that condition and the finite worker-drain deadline. Clients reconcile the original mutation ID through persisted receipts after reconnecting. Gate regressions: `tests/test_recording_document.py::test_shutdown_fences_prepared_write_before_atomic_publish` and `tests/test_recording_document.py::test_shutdown_reports_already_publishing_outcome_as_unknown`.
 
 ### INV-12 — Commit hooks, push hooks, and default/phase gates stay headless: none runs or requires screen-seizing verification (XCUITest, real-HID UI automation, screen capture) or a receipt proving such a run; that verification runs only at a major milestone (release, owner-qualification install, walkthrough).
 area: [".pre-commit-config.yaml", "scripts/setup.py", "scripts/run_native_publication_gate.sh", "scripts/run_test_suite.sh", "scripts/native_mvp_gate.py", "scripts/native_mac_ui_gate.py"]
@@ -137,7 +137,7 @@ rationale: A screen-seizing run takes over the owner's display and input, so wir
 area: ["scarecrow/__init__.py", "scarecrow/diarizer/diar_pipeline.py"]
 gate_test: tests/test_third_party_telemetry.py::test_pyannote_exporter_never_exports
 threshold: 1
-rationale: Scarecrow is a local-only recorder. pyannote 4 builds an OTLP exporter to otel.pyannote.ai at import and posted file durations and speaker counts every minute while the bridge ran. `scarecrow/__init__.py` forces `PYANNOTE_METRICS_ENABLED=false`, `OTEL_SDK_DISABLED=true` and `HF_HUB_DISABLE_TELEMETRY=1`, because every entry point, including inference children with allowlisted environments, imports the package first; an inherited opt-in does not win. Diarization loads from the Hub cache with offline mode on and reaches huggingface.co only on a cache miss (first run). `huggingface_hub` reads `HF_HUB_OFFLINE` once at import, so the load flips `huggingface_hub.constants.HF_HUB_OFFLINE`, not the environment variable. Cache-first regressions: `tests/test_diarizer_load_pipeline.py::TestCacheFirstLoad`. Added 2026-10-18 (PYANNOTE-TELEMETRY).
+rationale: Scarecrow is a local-only recorder. pyannote 4 builds an OTLP exporter to otel.pyannote.ai at import and posted file durations and speaker counts every minute while the bridge ran. `scarecrow/__init__.py` forces `PYANNOTE_METRICS_ENABLED=false`, `OTEL_SDK_DISABLED=true` and `HF_HUB_DISABLE_TELEMETRY=1`, because every entry point, including inference children with allowlisted environments, imports the package first. An inherited opt-in does not win. Diarization loads from the Hub cache with offline mode on and reaches huggingface.co only on a cache miss (first run). `huggingface_hub` reads `HF_HUB_OFFLINE` once at import, so the load flips `huggingface_hub.constants.HF_HUB_OFFLINE`, not the environment variable. Cache-first regressions: `tests/test_diarizer_load_pipeline.py::TestCacheFirstLoad`. Added 2026-10-18 (PYANNOTE-TELEMETRY).
 
 ### INV-14 — Catalog references remain local, source-bound and optional; background enrichment never blocks capture or invents a value or source span.
 area: ["scarecrow/enrichment/**", "scarecrow/recording_export/**", "native/ScarecrowMac/Models/ScarecrowEnrichment*", "native/ScarecrowMac/Services/Scarecrow*Enrichment*", "native/ScarecrowMac/ViewModels/*Enrichment*", "native/ScarecrowMac/Views/*Reference*", "native/ScarecrowMac/Views/*Enrichment*"]
@@ -149,7 +149,7 @@ rationale: Enrichment defaults off. A Start freezes cached immutable settings/ca
 area: ["scarecrow/rich_transcript/**", "scarecrow/summarizer/generation*", "scarecrow/summarizer/requests.py", "scarecrow/summarizer/versions.py", "scarecrow/native_runtime/summary_versions.py", "scarecrow/task_review*", "scarecrow/review_rows.py", "scarecrow/summary_review*", "native/ScarecrowMac/Models/ScarecrowRichTranscript*", "native/ScarecrowMac/Services/*RichTranscript*", "native/ScarecrowMac/ViewModels/*RichTranscript*", "native/ScarecrowMac/Views/*RichTranscript*"]
 gate_test: tests/test_rich_transcript_generation.py; tests/test_rich_transcript_source_plan.py; tests/test_rich_transcript_navigation.py
 threshold: 1
-rationale: A generated item carries stable identity and explicit source references from its admitted request, never references reconstructed from finished prose. Exact quotes, codepoint ranges, recording/source/projection/admission identities and the immutable version manifest are verified before publication or navigation. Connected summary excerpts identify their own recording and summary version; they cannot masquerade as transcript spans. Every synthesis transition validates its allowed ranges, and unsupported evidence clears references without another inference call. Human or targeted children do not inherit links by normalized text. Current locations map immutable original anchors or remain explicitly changed/deleted/unavailable; speaker labels and mutable titles are not identity. Page assemblies bind the current library/document and immutable artifact identities, reject drift, and convert offsets only for display. These checks prove location and provenance, not semantic entailment of a generated claim.
+rationale: A generated item carries stable identity and explicit source references from its admitted request, never references reconstructed from finished prose. Exact quotes, codepoint ranges, recording/source/projection/admission identities and the immutable version manifest are verified before publication or navigation. Connected summary excerpts identify their own recording and summary version. They cannot masquerade as transcript spans. Every synthesis transition validates its allowed ranges, and unsupported evidence clears references without another inference call. Human or targeted children do not inherit links by normalized text. Current locations map immutable original anchors or remain explicitly changed/deleted/unavailable. Speaker labels and mutable titles are not identity. Page assemblies bind the current library/document and immutable artifact identities, reject drift, and convert offsets only for display. These checks prove location and provenance, not semantic entailment of a generated claim.
 
 ### INV-16 — Confirmed connections inherit eligible predecessors without new stored confirmations; optional series remain explicit local authority.
 area: ["scarecrow/prior_context/**", "scarecrow/native_runtime/prior_context.py", "scarecrow/capture_executor/monitoring.py", "scarecrow/session/core.py", "scarecrow/live_summary_prior.py", "native/ScarecrowMac/Services/ScarecrowBridgePriorContextService.swift", "native/ScarecrowMac/ViewModels/ScarecrowPriorContext*", "native/ScarecrowMac/ViewModels/ScarecrowLocalRecorderViewModel+PriorContext.swift", "native/ScarecrowMac/ViewModels/ScarecrowLocalRecorderViewModel+Controls.swift", "native/ScarecrowMac/Views/ScarecrowPriorContextBanner.swift"]
@@ -173,13 +173,13 @@ rationale: Opt-in retention may unlink only the two categories `legacy_audio` (i
 
 The coordinator uses the injected Task 11.1 ReadinessService and original four-role
 ComponentRow/Observation/Evidence/Identity values. Configuration and asset evidence
-cannot establish loaded identity; missing runtime receipts remain unknown. List
-commands never probe; status requests bind request ID, increasing generation and
+cannot establish loaded identity. Missing runtime receipts remain unknown. List
+commands never probe. Status requests bind request ID, increasing generation and
 finite deadline (maximum 30 seconds). Late, stale, malformed or timed-out requests
 cannot acquire capture admission or publish a successful observation response.
 The observation lane bounds pending commands to four and the service bounds probes
-to one per role. Mac Models mounts beside Appearance using an injected client;
-shared Settings cards, iOS and daemon protocols remain unchanged. This interface
+to one per role. Mac Models mounts beside Appearance using an injected client.
+Shared Settings cards, iOS and daemon protocols remain unchanged. This interface
 adds no inference, discovery, download or default selection. INV-11 and all original
 artifact immutability obligations remain in force.
 
@@ -189,9 +189,9 @@ Gate: tests/test_native_runtime_components.py (synthetic service and Swift decod
 
 - Named asset selection is persisted only beneath the injected project state root.
 - Capture/event-loop admission reads cached immutable references and never hashes a model.
-- A selected summary job pins its asset hash, settings revision, output budget and sampling before worker launch; retry/recovery retains that identity.
+- A selected summary job pins its asset hash, settings revision, output budget and sampling before worker launch. Retry/recovery retains that identity.
 - The existing capture coordinator and post-session worker remain the sole lifecycle and processing owners. Settings command I/O does not acquire the capture lane.
-- Synthetic receipts remain synthetic; selection and metadata do not claim actual load.
+- Synthetic receipts remain synthetic. Selection and metadata do not claim actual load.
 
 ## Immutable summary pipeline admission (Task 13.2 Python)
 
@@ -199,19 +199,19 @@ Native worker admission freezes the canonical projected transcript, explicit con
 guidance, qualified existing owner job and settings before worker launch. Version-2
 checkpoints bind immutable admission and verified bundle identities across recovery.
 Original summary/audio/transcript and parent bundles remain byte-identical. Review
-and task changes publish human child versions; the existing task mutator receives a
+and task changes publish human child versions. The existing task mutator receives a
 disposable draft and frozen projection. Guard rejection leaves the recording protected
 and any complete bundle unselected. Archive reads are bounded, digest-bound and do
 not infer. No synthetic receipt qualifies a real model or operational activation.
 Processing-owner selection requires the current lease plus unchanged source,
-input and revision identity. Archive editing stays disabled during processing;
-selection never clears recording ownership early. Edit receipts and native
+input and revision identity. Archive editing stays disabled during processing.
+Selection never clears recording ownership early. Edit receipts and native
 reconciliation bind exact request intent, including action, guards, edits and
 explicit acknowledgement; conflicting or unprovable retries fail closed. Admitted
 semantic events contain all visible canonical additions and resolved annotation
 state, so raw historical controls cannot overwrite effective corrections. Native
-summary presentation verifies the selected immutable bundle and its stale state;
-legacy root text is available only when no version is selected.
+summary presentation verifies the selected immutable bundle and its stale state.
+Legacy root text is available only when no version is selected.
 A stored admission holds the transcript once: its events and prompt lines refer to
 the frozen snapshot entries, and each reference form is kept only when it expands
 to the exact admitted value. Admissions stored with full lists load unchanged.
@@ -224,11 +224,11 @@ ScarecrowShipmentBlockerTests class after the exact remediation is integrated.
 
 ## Summary templates, request inspection and context planning (Task 14)
 
-- Templates are one-pass and allowlisted (`summary_guidance`, `key_points_guidance`); `{{`/`}}` are literal. Unknown variables, stray braces, blank or oversized templates fail before admission. Substituted values are never rescanned, and transcript text only ever appears in the user message, so it cannot execute or expand placeholders.
-- The admitted template, plan and prompts are frozen in the admission; later template or setting changes affect only future admissions.
-- Context overflow is rejected first (fixed system prompt plus output budget must fit). An oversized user payload is chunked losslessly in order and synthesized deterministically (grouped, multi-level); an output that cannot fit fails explicitly. Nothing is silently truncated.
-- Request inspection returns the stored call evidence verbatim, which equals what the owner received. Old versions remain inspectable; versions without model evidence report no requests.
-- Request paging binds each cursor to version, manifest and request digest; identity drift is a stale error. Pages are codepoint-based and bounded. INV-11 remains in force.
+- Templates are one-pass and allowlisted (`summary_guidance`, `key_points_guidance`). `{{`/`}}` are literal. Unknown variables, stray braces, blank or oversized templates fail before admission. Substituted values are never rescanned, and transcript text only ever appears in the user message, so it cannot execute or expand placeholders.
+- The admitted template, plan and prompts are frozen in the admission. Later template or setting changes affect only future admissions.
+- Context overflow is rejected first (fixed system prompt plus output budget must fit). An oversized user payload is chunked losslessly in order and synthesized deterministically (grouped, multi-level). An output that cannot fit fails explicitly. Nothing is silently truncated.
+- Request inspection returns the stored call evidence verbatim, which equals what the owner received. Old versions remain inspectable. Versions without model evidence report no requests.
+- Request paging binds each cursor to version, manifest and request digest. Identity drift is a stale error. Pages are codepoint-based and bounded. INV-11 remains in force.
 
 Gate: tests/test_summary_templates.py, tests/test_summary_context_plan.py, tests/test_summary_snapshot_paging.py, native ScarecrowSummaryRequestTests.
 

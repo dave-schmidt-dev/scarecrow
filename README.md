@@ -8,17 +8,17 @@ Native macOS recording and transcription, with a maintenance Python CLI.
 
 Scarecrow sends batch transcription to the resident speech-stack daemon. You can attach timestamped notes inline by typing prefix commands (`/task`) or plain text. Audio and transcripts are saved per-session.
 
-**Backend:** resident speech-stack daemon running Parakeet TDT 1.1B on Apple Silicon GPU — VAD-based chunking (drains at 1250ms speech pauses), ~0.010x RTF
+**Backend:** resident speech-stack daemon running Parakeet TDT 1.1B on Apple Silicon GPU: VAD-based chunking (drains at 1250ms speech pauses), ~0.010x RTF
 
 ## Bug Tracking
 
-Bug history is maintained in the local-only, gitignored `HISTORY.md`; it is
+Bug history is maintained in the local-only, gitignored `HISTORY.md`. It is
 intentionally absent from public clones. Two heading forms are used in practice:
 
-- `### [BUG-<slug>]` — formal bug entries; the pre-commit hook enforces that any such entry marked `- Status: squashed` must include a `- Regression test:` line referencing a test path (`tests/`) or test node (`::`).
-- `### [bug] <description>` — lightweight bug entries (lowercase); not enforced by the hook but follow the same documentation conventions.
+- `### [BUG-<slug>]`: formal bug entries. The pre-commit hook enforces that any such entry marked `- Status: squashed` must include a `- Regression test:` line referencing a test path (`tests/`) or test node (`::`).
+- `### [bug] <description>`: lightweight bug entries (lowercase); not enforced by the hook but follow the same documentation conventions.
 
-The project is closed-loop: [`INVARIANTS.md`](INVARIANTS.md) holds the system contracts (INV-1…INV-8 plus INV-9 — exactly one live CoreAudio Process Tap per session, added 2026-08-07) and [`ledger.yaml`](ledger.yaml) tracks their gate-test coverage. A bug entry in an invariant's `area:` should cite it as `inv: INV-<id>` alongside `| files:` so the harvest tool can map it.
+The project is closed-loop: [`INVARIANTS.md`](INVARIANTS.md) holds the system contracts (INV-1…INV-8 plus INV-9: exactly one live CoreAudio Process Tap per session, added 2026-08-07) and [`ledger.yaml`](ledger.yaml) tracks their gate-test coverage. A bug entry in an invariant's `area:` should cite it as `inv: INV-<id>` alongside `| files:` so the harvest tool can map it.
 
 Future fixes in a maintainer checkout must follow these rules:
 
@@ -29,7 +29,7 @@ Future fixes in a maintainer checkout must follow these rules:
 
 ## Recording reader compatibility
 
-Accepted mutations write document schema 2; schema 1 reads remain compatible and
+Accepted mutations write document schema 2. Schema 1 reads remain compatible and
 reads never migrate or rewrite sidecar bytes. Unsupported bounded overlay/history
 versions preserve sidecar bytes and expose original text and available original
 summary read-only, with correction state unavailable. Editing, undo and corrected
@@ -45,7 +45,7 @@ device navigation and capture controls retain their existing contracts. Without
 an injected runtime observation source, readiness and loaded identity are unknown.
 
 `RuntimeCoordinator(readiness_service=...)` uses the same Task 11.1
-`ReadinessService`. `component_list` reads its four-role rows without probing;
+`ReadinessService`. `component_list` reads its four-role rows without probing.
 `component_status` refreshes them on an independent bounded observation lane.
 Payloads accept only `generation` (integer below 2^53) and `deadline` (finite
 positive seconds, at most 30; default 1). Status generations strictly increase;
@@ -54,17 +54,17 @@ and generations bind responses; expired or superseded requests cannot report
 success. At most four requests and four role probes are outstanding.
 
 Responses serialize the original `ComponentRow` values under `rows`, together
-with `request_id` and `generation`; the Mac decoder validates bounds and identity
+with `request_id` and `generation`. The Mac decoder validates bounds and identity
 receipts and recomputes freshness using the existing evidence types. Configured,
 asset-observed and runtime-observed identities remain independent. Only a fresh
 explicit loaded runtime receipt establishes loaded identity. These commands do
 not load models, install/download assets, perform inference, change defaults or
-modify daemon protocols. The injected probe must yield; capture never waits for
+modify daemon protocols. The injected probe must yield. Capture never waits for
 its observation or cancellation. Existing bridge handlers remain unchanged.
 
 The default `NativeBridgeServer` composes this service with installed-package
 metadata checks and the selected-GGUF processing owner. Missing dependencies
-are reported by package name; installed packages remain `unknown` until runtime
+are reported by package name. Installed packages remain `unknown` until runtime
 identity can be observed. A saved selection and its verification receipt remain
 separate from loaded runtime evidence. Explicit verification loads and closes
 only the selected GGUF, while summary jobs keep the admitted asset and generation.
@@ -90,7 +90,7 @@ set, otherwise at `speech-stack` beside the main checkout (linked worktrees find
 the same one). A new worktree needs `python3 scripts/setup.py`, or the link, before
 `uv sync`.
 
-> **Maintainer note:** `scripts/setup.py` is the first thing new users run. Keep it in sync with README.md and pyproject.toml — if you change requirements, launch methods, or architecture, update the setup script too.
+> **Maintainer note:** `scripts/setup.py` is the first thing new users run. Keep it in sync with README.md and pyproject.toml. If you change requirements, launch methods, or architecture, update the setup script too.
 
 ## Launch Contract
 
@@ -101,7 +101,7 @@ open -b com.zerodelta.scarecrow.mac
 ```
 
 The resident speech-stack daemon supplies transcription. The maintenance CLI
-keeps `reprocess` and `speakers`; no-argument or old recording-option invocations
+keeps `reprocess` and `speakers`. No-argument or old recording-option invocations
 report retirement and exit before configuration, audio, model, or session setup.
 The repository launcher forwards maintenance arguments to its exact `.venv`:
 
@@ -117,7 +117,7 @@ Use the signed native installer described below to prepare the macOS app.
 
 ## Configuration
 
-Defaults live in `scarecrow/config.py`. Each of the following can also be overridden at runtime via an environment variable — no rebuild needed, since the install is editable (see Development):
+Defaults live in `scarecrow/config.py`. Each of the following can also be overridden at runtime via an environment variable (no rebuild needed, since the install is editable; see Development):
 
 | Env var | Effect | Default |
 |---|---|---|
@@ -141,8 +141,8 @@ Invalid values (bad integers, an unrecognized `SUMMARIZER_BACKEND`, an unparseab
 ## Usage
 
 Use the native Recorder for Record, Pause/Resume, source mute controls, notes,
-and Stop. Native lifecycle admission retains failed closure evidence and markers;
-process exit alone is not proof that an archive durably closed. Legacy recording
+and Stop. Native lifecycle admission retains failed closure evidence and markers.
+Process exit alone is not proof that an archive durably closed. Legacy recording
 artifacts remain available to maintenance commands without automatic migration.
 The native bridge starts idle: launch does not adopt interrupted sessions or
 replay their pending decisions. Their marker and durable decision journal remain
@@ -162,19 +162,19 @@ uv run --with textual python scripts/live_caption_prototype.py
 
 ### 2.0 output compatibility
 
-Prepared CLI/package **4.0.0** and Mac **0.6.0** identify this candidate; iOS remains
+Prepared CLI/package **4.0.0** and Mac **0.6.0** identify this candidate. iOS remains
 **0.1.0** and its native build number remains **1**. Canonical Mac install builds
 reserve monotonically increasing integer build numbers (`CURRENT_PROJECT_VERSION`,
 consuming the number on each build attempt) with persistent state in `.build/mac_build_number`. Install from the canonical
-checkout; linked worktrees are rejected to prevent duplicate counters.
+checkout. Linked worktrees are rejected to prevent duplicate counters.
 Final shipment validation is pending for the resulting candidate.
 
-Schema 1 reads preserve their bytes; accepted mutations write schema 2. Edit
+Schema 1 reads preserve their bytes. Accepted mutations write schema 2. Edit
 receipt retries must match the exact original request intent. Original recording
 artifacts and completed immutable summary bundles remain unchanged.
 
 Supported initial legacy workflows use original transcript semantics. Repeated
-summary, review and export create contained `legacy_derivatives/legacy-*` output;
+summary, review and export create contained `legacy_derivatives/legacy-*` output.
 `legacy-provenance.json` records original hashes with `unknown-legacy` provenance,
 `canonical_corrections_applied: false` and `qualified: false`. The accepted
 `run_legacy_export` contract returns the destination/output-name **Path** on success
@@ -190,7 +190,7 @@ live owner acceptance.
 ### Auto-summarization
 
 The supported initial configured legacy workflow attempts local summary generation
-from the original transcript. It creates absent original output once; if summary
+from the original transcript. It creates absent original output once. If summary
 artifacts already exist, later generation writes a contained
 `legacy_derivatives/legacy-*` output instead of replacing them. Canonical document
 corrections are not applied by this transitional legacy producer. Its provenance
@@ -201,22 +201,22 @@ remains unknown and unqualified. A successful summary includes:
 
 `/context` entries provide background information (names, spelling, domain terms) that improves summary quality without appearing in the output.
 
-For names, roles, and spellings that recur across every session, drop them into `prompts/permanent-context.md` (gitignored, opt-in — create it if missing). The file is free-form Markdown and is appended to the summarizer and task-review system prompts, so it carries across sessions without re-typing `/context` each time. Treated like `/context`: never surfaced as standalone content.
+For names, roles, and spellings that recur across every session, drop them into `prompts/permanent-context.md` (gitignored, opt-in; create it if missing). The file is free-form Markdown and is appended to the summarizer and task-review system prompts, so it carries across sessions without re-typing `/context` each time. Treated like `/context`: never surfaced as standalone content.
 
-A self-contained `summary.html` is also written alongside `summary.md` (rendered by `scarecrow/html_report/`, no extra LLM calls). It presents the same data with a sticky header, click-to-filter participant chips, a timeline-rail minute-by-minute view (collapsible per-minute `<details>`, fallback preview for non-transcript events), standalone `[TASK]` callouts between minute rows, a "Outcomes from this call" closing block for unanchored action items, and a sticky Tasks sidebar with bidirectional cross-links. Open in any browser; nothing external is fetched. The returned summary path identifies the output for subsequent review/export; a derived legacy path does not replace the original root `summary.md` or become a qualified selected version.
+A self-contained `summary.html` is also written alongside `summary.md` (rendered by `scarecrow/html_report/`, no extra LLM calls). It presents the same data with a sticky header, click-to-filter participant chips, a timeline-rail minute-by-minute view (collapsible per-minute `<details>`, fallback preview for non-transcript events), standalone `[TASK]` callouts between minute rows, a "Outcomes from this call" closing block for unanchored action items, and a sticky Tasks sidebar with bidirectional cross-links. Open in any browser. Nothing external is fetched. The returned summary path identifies the output for subsequent review/export. A derived legacy path does not replace the original root `summary.md` or become a qualified selected version.
 
 When supported generation and review succeed, the configured PDF export renders a
 digest from the final returned summary path, alongside its current output rather
 than overwriting an established original PDF. `PDF_REPORT_ENABLED` defaults to
 `True` and can be overridden by `SCARECROW_PDF_REPORT_ENABLED`. Reprocess uses the
-same contained output rules. Rendering failure is reported and preserves originals;
-it does not establish a completed export.
+same contained output rules. Rendering failure is reported and preserves originals.
+It does not establish a completed export.
 
 Two summarizer backends are available:
 - **GGUF** (default): llama-cpp-python with Google's Gemma 4 26B-A4B MoE QAT build. Resolved in order: (1) an explicit `SCARECROW_SUMMARIZER_GGUF_REPO_ID`/`_FILENAME` config, resolved from the HuggingFace cache by repo + filename (no snapshot-hash paths); (2) the **standard local-models directory** — `LOCAL_MODELS_DIR/gemma-4-repaired/<SCARECROW_SUMMARIZER_GGUF_STD_FILENAME>`, default `~/models/gemma-4-repaired/gemma-4-26B_q4_0-it-2026-07-15-repaired.gguf` — the primary on-disk source for the repaired build; (3) a case-insensitive glob over the HF cache (`SUMMARIZER_MODEL_PATTERN`), a legacy fallback for other builds. When that legacy fallback glob matches more than one candidate, selection is deterministic: full-precision weights (`bf16`/`f16`/`f32`) are deprioritized so a multi-GB file never wins over a quant, a filename containing `SUMMARIZER_GGUF_FILENAME` is preferred, then ties break alphabetically — and the ambiguity is surfaced to the user on stderr, not just logged. Part of the system-wide standardization on llama.cpp; same model as before, migrated MLX → GGUF.
 - **MLX**: removed. Under the pinned mlx-vlm 0.6.4 it could not load the Gemma family (audio-tower weight-shape mismatch / gemma3n loader bug, verified 2026-07-16). A leftover `mlx` setting reads as `gguf`.
 
-The GGUF backend loads the model locally — no server needed. Native Process and library summary generation loads the pinned GGUF in a killable child (`scarecrow/archive_model_worker.py` `ChildGgufBackend`), bounding each model call at 120 s; a timeout stops the child and fails the generate step as `SummaryTimeoutError`. Every way generation ends without a selected version has a typed reason (`scarecrow/summarizer/incomplete_reasons.py`): the failed generate step shows its fixed phrase as its detail, and the Mac row reads "This step didn’t finish: <reason>". KV-cache sizing is driven by `n_ctx`: an admission asks for its largest prompt plus `SUMMARIZER_OUTPUT_BUDGET`, capped by the model's trained `context_length` and by the context whose f16 KV cache fits in half of the RAM left after the weights (`scarecrow/summarizer/context_window.py`, read from the GGUF header, sliding-window layers counted once). A transcript past the cap is split and merged by synthesis; an unreadable model header leaves the window demand-sized. A stored admission keeps the transcript once: `effective_transcript` and `annotations` are omitted when they equal the plain filter of `entries` and rebuilt on read (`stored_snapshot.py`); admissions that stored both still load.
+The GGUF backend loads the model locally: no server needed. Native Process and library summary generation loads the pinned GGUF in a killable child (`scarecrow/archive_model_worker.py` `ChildGgufBackend`), bounding each model call at 120 s. A timeout stops the child and fails the generate step as `SummaryTimeoutError`. Every way generation ends without a selected version has a typed reason (`scarecrow/summarizer/incomplete_reasons.py`): the failed generate step shows its fixed phrase as its detail, and the Mac row reads "This step didn’t finish: <reason>". KV-cache sizing is driven by `n_ctx`: an admission asks for its largest prompt plus `SUMMARIZER_OUTPUT_BUDGET`, capped by the model's trained `context_length` and by the context whose f16 KV cache fits in half of the RAM left after the weights (`scarecrow/summarizer/context_window.py`, read from the GGUF header, sliding-window layers counted once). A transcript past the cap is split and merged by synthesis; an unreadable model header leaves the window demand-sized. A stored admission keeps the transcript once: `effective_transcript` and `annotations` are omitted when they equal the plain filter of `entries` and rebuilt on read (`stored_snapshot.py`); admissions that stored both still load.
 
 If `OBSIDIAN_VAULT_DIR` is configured, supported legacy export copies the current
 returned summary output to that destination. An unavailable generation/export does
@@ -228,7 +228,7 @@ or validate a vault transfer.
 
 Immutable summary versions (`summary_versions/<id>/`) are published only when the reply was not cut off at the output budget (`finish_reason == "length"` fails with `truncated_output`; service backends raise it on Ollama `done_reason == "length"` or an LM Studio reply that used its whole output budget) and has a `## Summary` section (else `missing_sections`; a missing Key Points section is only warned about, and custom templates and targeted edits are exempt). The worker holds a `flock` lease on `summary_requests/<id>.lease` until its terminal journal record. A version whose journal ends in a failure, or has no terminal record while its lease is free (a crashed worker), is retried on the next Process run as `<id>-retry-<n>`, at most three times; a held lease answers `generation_in_progress`, and journals written before leases existed are never treated as stale. Each generated version carries a `Generated by Scarecrow` footer with model, words, tokens, context and time, which the HTML Data band reads; targeted edits keep their parent's footer. The request journal binds the admission by digest; `input.json` holds the single full copy. Version exports skip the PDF with an explicit `pdf_disabled` receipt when `PDF_REPORT_ENABLED` is false. Daily and weekly reports (`scripts/report.py`) read the selected version through `scarecrow/report_summary_source.py`, falling back to the root `summary.md` for older recordings.
 
-If the configured legacy model produces only reasoning with no structured output, it retries with a forced prefix. Failed attempts report error details without claiming a completed summary; use the actual returned/error output location. Retry commands preserve established originals and create derived output when necessary:
+If the configured legacy model produces only reasoning with no structured output, it retries with a forced prefix. Failed attempts report error details without claiming a completed summary. Use the actual returned/error output location. Retry commands preserve established originals and create derived output when necessary:
 ```bash
 scarecrow reprocess --latest              # re-diarize + re-summarize most recent session
 scarecrow reprocess ~/recordings/<dir>    # explicit session directory
@@ -237,13 +237,13 @@ scarecrow reprocess --latest --no-diarize # re-summarize only (skip diarization)
 
 ### Speaker review and diarization
 
-Post-call speaker decisions offer clickable names already confirmed in that recording, including earlier decisions in the same review and saved two-person corrections. Choose a name, then Accept; Add another clears and focuses the name field. The same choices appear for both people in a two-person correction. Unaccepted voiceprint suggestions remain separate, and Skip is never prefilled as a name.
+Post-call speaker decisions offer clickable names already confirmed in that recording, including earlier decisions in the same review and saved two-person corrections. Choose a name, then Accept. Add another clears and focuses the name field. The same choices appear for both people in a two-person correction. Unaccepted voiceprint suggestions remain separate, and Skip is never prefilled as a name.
 
 In the Mac app, post-stop speaker confirmation shows a Play/Stop button beside each quoted line. New recordings use the exact archived turn ranges; older recordings with only diarization timing offer a labeled speaker excerpt. Missing or changed audio stays explicitly unavailable. Playback stops when the quote, decision or destination changes. While work runs, the Processing header shows a 24 px scarecrow threshing an endless wheat row (`ScarecrowThreshingView`, a native Canvas port of `docs/motifs/proposals/2026-11-13-threshing-mid/`; Reduce Motion shows one still). Processing details sit in a collapsed inline disclosure above the review instead of floating over its controls, and speaker decisions scroll within the available space.
 
-When you use the `/speakers` (or `/sp`) command, the Notes label morphs into a live format hint that shows you the expected syntax in real time as you type. The parser is tolerant of the common mistake of running prefixes together (e.g., `mic:Dave,sys:Mike` gets auto-corrected to `mic:Dave sys:Mike`). Multi-word names are supported by double-quoting them so their spaces survive: `/sp sys:"Dr. Smith",Jane` → sys speakers `Dr. Smith` and `Jane`. Commas separate names (a name cannot contain a comma); only spaces need quoting. An unbalanced quote falls back to plain whitespace splitting rather than erroring.
+When you use the `/speakers` (or `/sp`) command, the Notes label morphs into a live format hint that shows you the expected syntax in real time as you type. The parser is tolerant of the common mistake of running prefixes together (e.g., `mic:Dave,sys:Mike` gets auto-corrected to `mic:Dave sys:Mike`). Multi-word names are supported by double-quoting them so their spaces survive: `/sp sys:"Dr. Smith",Jane` → sys speakers `Dr. Smith` and `Jane`. Commas separate names (a name cannot contain a comma). Only spaces need quoting. An unbalanced quote falls back to plain whitespace splitting rather than erroring.
 
-Bare `/sp` with no arguments recalls speaker hints from your most recent prior session sharing the same class tag (the leading hyphen-segment of the slug) and prefills the input for you to review and commit. If there is no matching prior session it is a no-op — bare `/sp` does not start a nameless diarization pass on its own. To diarize an existing session without upfront names (pyannote auto-detects the cluster count), use `scarecrow reprocess --latest`. Whenever diarization runs, a stdin prompt then walks you through naming each detected speaker cluster:
+Bare `/sp` with no arguments recalls speaker hints from your most recent prior session sharing the same class tag (the leading hyphen-segment of the slug) and prefills the input for you to review and commit. If there is no matching prior session it is a no-op: bare `/sp` does not start a nameless diarization pass on its own. To diarize an existing session without upfront names (pyannote auto-detects the cluster count), use `scarecrow reprocess --latest`. Whenever diarization runs, a stdin prompt then walks you through naming each detected speaker cluster:
 
 ```
 Cluster 1 (SPEAKER_00) - speaking time: 4m 23s
@@ -362,7 +362,7 @@ Recording defaults offers **Suggest catalog references**, off by default, and
 metadata. Matching uses only this local catalog; it does not discover products,
 prices or companies, call a model, fetch URLs or open them automatically.
 Settings and catalog changes apply to future recordings. Enabling an empty
-catalog is valid; add entries before it can suggest anything. An invalid catalog
+catalog is valid. Add entries before it can suggest anything. An invalid catalog
 shows an unavailable state and does not prevent recording.
 
 A References strip beside the live summary and a References section in recording
@@ -373,7 +373,7 @@ position, and deleted or changed source evidence is shown honestly. Background
 matching is bounded and cancels old work when the next recording starts.
 
 Configuration lives in the library's `enrichment_settings.json` and
-`enrichment_catalog.json`; a recording retains `enrichment.json` and its frozen
+`enrichment_catalog.json`. A recording retains `enrichment.json` and its frozen
 `enrichment_catalog_snapshot.json`. Reopening preserves decisions and frozen
 metadata. Catalog removal makes old links unavailable without deleting history.
 The explicit **References** export option includes accepted, current references
@@ -384,11 +384,11 @@ exact evidence used. Subtitles and report email retain their existing behavior.
 
 Eligible generated summaries keep facts, tasks and quotes as bounded items with
 source references. Quiet source controls connect an item to its transcript range
-and show which items cite a marked range. Inline editing stays available; source
+and show which items cite a marked range. Inline editing stays available. Source
 marks pause while a draft is open. Speaker renames preserve source identity.
 Removed or changed lines show their historical state instead of restoring text or
-silently pointing somewhere else. Display highlights use grapheme boundaries;
-stored ranges remain original Python codepoints.
+silently pointing somewhere else. Display highlights use grapheme boundaries.
+Stored ranges remain original Python codepoints.
 
 A connected item can identify an exact excerpt of an earlier recording's frozen
 summary version. Such an excerpt is labelled as a summary source and does not
@@ -443,24 +443,24 @@ current enrollment procedure, duration/provenance distinctions, validation limit
 and planned native management tools. External labeling tools do not automatically
 synchronize with Scarecrow; adding reference embeddings does not train the model.
 
-Scarecrow can build a persistent library of voice samples so a confirmed speaker in session N is auto-suggested by name in session N+1's review prompt. The library is entirely optional — if the file is absent, live behavior is unchanged.
+Scarecrow can build a persistent library of voice samples so a confirmed speaker in session N is auto-suggested by name in session N+1's review prompt. The library is entirely optional: if the file is absent, live behavior is unchanged.
 
 **Data location:** `~/recordings/known_speakers.json`. Stores up to 64 voice reference embeddings per person. This is a resource ceiling, not a recommended sample count; clean speech duration, recording diversity and held-out recognition checks determine enrollment. Legacy admission evicts the most redundant reference only at this ceiling; exact-reference admission refuses when full. A runtime started before this capacity change must be refreshed before a library with more than five references per person is published. **Biometric-data sensitivity:** this file holds voice biometric data, same sensitivity class as the recordings beside it. Do not share or sync it without considering that.
 
 **CLI verbs:**
 
-- `scarecrow speakers precompute --all` — re-runs diarization with embedding capture on archived sessions (overnight; renames old sidecars to `.pre-voiceprint.bak` for rollback; per-session error isolation; resumes automatically via coherent-artifacts check)
-- `scarecrow speakers label [DIR... | --all-pending]` — interactive per-(segment, cluster) labeling; runs calibration at the end (`--no-calibrate` to skip)
-- `scarecrow speakers calibrate` — re-run threshold calibration from current on-disk labeled embeddings; `--dry-run` to preview without writing
-- `scarecrow speakers list` / `scarecrow speakers show <name>` — inspect library state (both support `--json`)
-- `scarecrow speakers prune <name> [--sample <id>]` — drop samples; confirms by default, `--yes` skips
-- `scarecrow speakers rebuild` — regenerate library from on-disk labeled data (use after upgrading the embedding model or to clear a mismatched library)
+- `scarecrow speakers precompute --all`: re-runs diarization with embedding capture on archived sessions (overnight; renames old sidecars to `.pre-voiceprint.bak` for rollback; per-session error isolation; resumes automatically via coherent-artifacts check)
+- `scarecrow speakers label [DIR... | --all-pending]`: interactive per-(segment, cluster) labeling; runs calibration at the end (`--no-calibrate` to skip)
+- `scarecrow speakers calibrate`: re-run threshold calibration from current on-disk labeled embeddings; `--dry-run` to preview without writing
+- `scarecrow speakers list` / `scarecrow speakers show <name>`: inspect library state (both support `--json`)
+- `scarecrow speakers prune <name> [--sample <id>]`: drop samples; confirms by default, `--yes` skips
+- `scarecrow speakers rebuild`: regenerate library from on-disk labeled data (use after upgrading the embedding model or to clear a mismatched library)
 
 **Workflow on first use:** `precompute --all` (overnight) → `label --all-pending` → calibration runs automatically at the end of `label`. Subsequent sessions surface library suggestions in the post-diarization review prompt with confidence scores ("looks like X (0.NN)" / "possibly X (0.NN)"). Accepting a suggestion admits a fresh sample to the library.
 
 **Schema 2 (identities and references):** `migrate_library` explicitly upgrades a v1 library to schema 2 and keeps the exact v1 bytes as hash-checked rollback evidence plus an on-disk backup; `rollback_library` restores only the pristine migration by default, and restoring later confirmations needs the expected current hash. Migrated v1 centroids and samples without exact embedding provenance are kept as `legacy_ineligible` references. A schema-2 library makes no automatic suggestions until per-kind thresholds are calibrated (Task 32.1); `stats()` shows each reference status. No production path runs the migration yet.
 
-**Multi-segment naming:** each audio segment is diarized independently, so pyannote's `SPEAKER_xx` numbering is per-segment. Correct per-segment names come from `speakers label` (offline), which writes a `speakers_segments.json` provenance file that the summary renderer consumes. For a multi-segment session that has only had the live post-session review (flat `speakers.json`), names are applied to the first segment and later segments show generic "Speaker N" labels rather than confidently-wrong (swapped) names — run `speakers label` to get correct names throughout.
+**Multi-segment naming:** each audio segment is diarized independently, so pyannote's `SPEAKER_xx` numbering is per-segment. Correct per-segment names come from `speakers label` (offline), which writes a `speakers_segments.json` provenance file that the summary renderer consumes. For a multi-segment session that has only had the live post-session review (flat `speakers.json`), names are applied to the first segment and later segments show generic "Speaker N" labels rather than confidently-wrong (swapped) names. Run `speakers label` to get correct names throughout.
 
 ### Daily and weekly reports
 
@@ -494,12 +494,12 @@ terminal review steps on a copied derived summary, preserving the original:
 
 Review artifacts are persisted in the current contained output directory; an
 established original remains unchanged:
-- `summary.generated.md` — pristine pre-review LLM draft (snapshot once;
+- `summary.generated.md`: pristine pre-review LLM draft (snapshot once;
   survives all feedback rounds and manual edits)
-- `summary_review.json` — summary review metadata (`status` ∈
+- `summary_review.json`: summary review metadata (`status` ∈
   `{accepted, edited, canceled}`; `feedback_rounds` captures the verbatim
   text of every `[e]` round for audit)
-- `task_review.json` — reviewed task metadata
+- `task_review.json`: reviewed task metadata
 
 ### Startup and logging
 
@@ -527,7 +527,7 @@ with visible best-effort failures and unchanged library bytes. Native logs use
 
 ### Architecture
 
-Scarecrow uses the resident speech-stack daemon as its sole transcription engine. A 16kHz audio stream is buffered locally and sent to the daemon using VAD-based chunking — audio drains at natural speech pauses (1250ms+ silence), with a 30-second hard cap for continuous mic speech (shortened to 12 seconds while system audio is active). When system audio is on, the mic is echo-cancelled at the signal level (WebRTC AEC3) before transcription, so speaker playback doesn't bleed into the mic column (see **Echo cancellation** below). Polling runs every 150ms. Native audio capture runs in Scarecrow; Parakeet inference runs in the daemon.
+Scarecrow uses the resident speech-stack daemon as its sole transcription engine. A 16kHz audio stream is buffered locally and sent to the daemon using VAD-based chunking: audio drains at natural speech pauses (1250ms+ silence), with a 30-second hard cap for continuous mic speech (shortened to 12 seconds while system audio is active). When system audio is on, the mic is echo-cancelled at the signal level (WebRTC AEC3) before transcription, so speaker playback doesn't bleed into the mic column (see **Echo cancellation** below). Polling runs every 150ms. Native audio capture runs in Scarecrow. Parakeet inference runs in the daemon.
 
 **Hallucination prevention:** Before sending audio to the speech daemon, the local VAD checks the speech-frame ratio and mean adjusted energy of drained audio. Buffers with at least 15% speech frames (`VAD_MIN_SPEECH_RATIO`) pass; shorter bursts also pass when their mean clears `VAD_MIC_ABS_ENERGY_FLOOR` (default `0.002`). Near-silence below that floor remains suppressed. While system audio plays, each mic chunk's energy is first discounted by the far-end level (`AEC_RESIDUAL_LEAK_RATIO`, default `0.25`, held over an `AEC_RESIDUAL_TAIL_MS` window) so the residual speaker bleed AEC3 leaves behind can neither stop the VAD from finding a pause nor pass the gates as speech; the audio itself is not modified. The discount is a fixed fraction of the far level, so very quiet speech during loud playback can still be discounted to silence and dropped; lower the ratio (or set it to `0`) if that occurs. After the daemon returns a transcription, a post-inference filter catches repeated-word hallucinations (e.g., "the the the the").
 
@@ -535,7 +535,7 @@ Inline notes are typed in the notes pane and submitted with Enter. The tag is de
 
 Transcript dividers show the start time of each audio batch window (not the time the model finishes processing). Dividers appear at most every 60 seconds. Consecutive batch results are joined into flowing paragraphs between dividers.
 
-**System audio capture (on by default):** Scarecrow creates one macOS Process Tap (macOS 14.2+) inside the mic+tap aggregate. The aggregate's mono far channel feeds both the system-audio archive and system transcription; no independent system-audio stream or second tap exists. No third-party software or Audio MIDI Setup needed. First launch prompts for System Audio Recording permission via your terminal. Mic transcripts display normally; sys transcripts show with a dim `◁` prefix. Speaker echo is removed from the mic at the signal level by AEC (see **Echo cancellation** below), so playback doesn't bleed into the mic transcript. Per-source mute via the Audio menu (`Ctrl+V` or the `[⚙ Inputs]` chip), or by clicking the bracketed `[mic …]` / `[sys …]` meter chips in the InfoBar. Use `--no-sys-audio` to disable. Routine system drains use one bounded noise-relative VAD policy for silence boundaries and speech admission. Device-refresh teardown keeps the prior boundary and speech-ratio gate for valid energy metadata; malformed energy or gain fails closed. Above-floor speech-gate rejections emit a rate-limited status notice, while ordinary silence remains quiet. Refresh never force-recovers an in-progress residual and retains its existing residual warning. Fixed synthetic fixtures and an unlabeled content-free replay measure admission behavior; they do not establish transcription accuracy or physical-call quality.
+**System audio capture (on by default):** Scarecrow creates one macOS Process Tap (macOS 14.2+) inside the mic+tap aggregate. The aggregate's mono far channel feeds both the system-audio archive and system transcription; no independent system-audio stream or second tap exists. No third-party software or Audio MIDI Setup needed. First launch prompts for System Audio Recording permission via your terminal. Mic transcripts display normally. Sys transcripts show with a dim `◁` prefix. Speaker echo is removed from the mic at the signal level by AEC (see **Echo cancellation** below), so playback doesn't bleed into the mic transcript. Per-source mute via the Audio menu (`Ctrl+V` or the `[⚙ Inputs]` chip), or by clicking the bracketed `[mic …]` / `[sys …]` meter chips in the InfoBar. Use `--no-sys-audio` to disable. Routine system drains use one bounded noise-relative VAD policy for silence boundaries and speech admission. Device-refresh teardown keeps the prior boundary and speech-ratio gate for valid energy metadata; malformed energy or gain fails closed. Above-floor speech-gate rejections emit a rate-limited status notice, while ordinary silence remains quiet. Refresh never force-recovers an in-progress residual and retains its existing residual warning. Fixed synthetic fixtures and an unlabeled content-free replay measure admission behavior; they do not establish transcription accuracy or physical-call quality.
 
 **Echo cancellation (AEC, on by default):** When you play audio out loud while recording, the mic picks up that speaker output and would otherwise transcribe it into the mic column as a duplicate of the system-audio transcript. Scarecrow removes this at the **signal level** with WebRTC's AEC3 canceller (via `livekit`):
 
@@ -570,7 +570,7 @@ recordings/
     prior_signature.json # derived cache used to suggest and quote this recording
 ```
 
-New recordings use the **hidden** layout when the app's start command asks for it; the current Mac app does, so quit and reopen Scarecrow after updating before new recordings use it. The recording root then holds only capture audio (`audio*.wav` / `audio*.flac`), `transcript.jsonl`, a `summary.md` copy of the selected summary, the user-output folders `reports/` and `exports/`, and a few dot markers (`.active`, `.discarded`, `.resume`, `.incomplete`, `.scarecrow-trash-action.json`). Every other file listed above keeps its old name but lives in `<recording>/.scarecrow/`:
+New recordings use the **hidden** layout when the app's start command asks for it. The current Mac app does, so quit and reopen Scarecrow after updating before new recordings use it. The recording root then holds only capture audio (`audio*.wav` / `audio*.flac`), `transcript.jsonl`, a `summary.md` copy of the selected summary, the user-output folders `reports/` and `exports/`, and a few dot markers (`.active`, `.discarded`, `.resume`, `.incomplete`, `.scarecrow-trash-action.json`). Every other file listed above keeps its old name but lives in `<recording>/.scarecrow/`:
 
 ```
 recordings/
@@ -586,11 +586,11 @@ recordings/
 
 A recording is hidden exactly when it has a real `.scarecrow/` directory. A `.scarecrow.moving` directory beside it means a conversion between layouts is in progress: the recording is locked (the app lists it with no actions) until the conversion finishes.
 
-In a flat recording, `summary.md` is the initial original-source summary, created only when absent. In a hidden recording it is a replaceable copy of the selected summary version, rewritten after each selection, undo and committed human edit; the copy's ownership is recorded by SHA-256 in `.scarecrow/root_summary.json`, and a root `summary.md` the app did not write (a legacy original, or one the owner edited) is never replaced or removed. The immutable summary is the version bundle under `summary_versions/<id>/`.
+In a flat recording, `summary.md` is the initial original-source summary, created only when absent. In a hidden recording it is a replaceable copy of the selected summary version, rewritten after each selection, undo and committed human edit. The copy's ownership is recorded by SHA-256 in `.scarecrow/root_summary.json`, and a root `summary.md` the app did not write (a legacy original, or one the owner edited) is never replaced or removed. The immutable summary is the version bundle under `summary_versions/<id>/`.
 
 ### Converting existing recordings
 
-`scripts/migrate_session_layout.py` converts chosen recordings between the two layouts. Reinstall and reopen the updated app before converting, and do not go back to an older app afterwards: an older app reads a converted recording as having no corrections. Quit Scarecrow first; the script refuses to run while the app is running.
+`scripts/migrate_session_layout.py` converts chosen recordings between the two layouts. Reinstall and reopen the updated app before converting, and do not go back to an older app afterwards: an older app reads a converted recording as having no corrections. Quit Scarecrow first. The script refuses to run while the app is running.
 
 ```bash
 uv run python scripts/migrate_session_layout.py <recording-dir>...        # dry run by default
@@ -599,7 +599,7 @@ uv run python scripts/migrate_session_layout.py --all --root <recordings-dir> --
 uv run python scripts/migrate_session_layout.py <recording-dir>... --to flat --apply  # rollback
 ```
 
-A run is a dry run by default and writes nothing, its log included; `--apply` converts and logs to `.logs/migrate_session_layout.log`. `--to hidden` is the default and `--to flat` is the rollback. Every move is a rename that never overwrites, and nothing of yours is deleted: the only files removed are Scarecrow's own (its conversion marker, dead staging files inside the state folder and, on rollback, the root `summary.md` copy it made). The script skips with a printed reason any recording that is live, has unfinished audio or staging files, has a pending decision, is a phone import, has an unfinished audio compaction, or holds a state file that is a symlink or a special file; unknown root files are left where they are. It refuses to run while a runtime is listening (the app's socket under `~/Library/Application Support/Scarecrow/Runtime`, this checkout's `.runtime`, or the configured one), and refuses conversion to hidden until an updated app has started at least one recording. An interrupted run, or one that reports the root summary copy was not written, is finished by running the same command again. `--include-pending` also converts a recording that is waiting on a decision or whose turn journal a crashed writer left incomplete; both move unchanged and stay pending in the app.
+A run is a dry run by default and writes nothing, its log included. `--apply` converts and logs to `.logs/migrate_session_layout.log`. `--to hidden` is the default and `--to flat` is the rollback. Every move is a rename that never overwrites, and nothing of yours is deleted: the only files removed are Scarecrow's own (its conversion marker, dead staging files inside the state folder and, on rollback, the root `summary.md` copy it made). The script skips with a printed reason any recording that is live, has unfinished audio or staging files, has a pending decision, is a phone import, has an unfinished audio compaction, or holds a state file that is a symlink or a special file; unknown root files are left where they are. It refuses to run while a runtime is listening (the app's socket under `~/Library/Application Support/Scarecrow/Runtime`, this checkout's `.runtime`, or the configured one), and refuses conversion to hidden until an updated app has started at least one recording. An interrupted run, or one that reports the root summary copy was not written, is finished by running the same command again. `--include-pending` also converts a recording that is waiting on a decision or whose turn journal a crashed writer left incomplete; both move unchanged and stay pending in the app.
 
 `--tuck-legacy` (with `--to hidden` only) is an opt-in second pass for a settled hidden recording: it moves an allowlist of leftover root outputs (`summary.generated.md`, `summary.html`/`summary.pdf` and their print/Chrome variants, per-segment `summary_segN.md`, `summary.md.bak`, and `transcript.txt` where `transcript.jsonl` exists) into `.scarecrow/legacy_outputs/` by rename, never overwrite. It applies the same refusals as a conversion (live recording, unfinished audio, pending decision unless `--include-pending`). `legacy_derivatives/`, per-model `summary_<model>.md` and replay `audio*.reference` files stay at the root because legacy review, edit, export and the replay tool still address them there; those and any unknown root files are listed as left in place; the Mac catalog and summary-review readers still find the moved HTML/PDF and generated-summary baseline. Moving those files back out of `.scarecrow/legacy_outputs/` by hand undoes the tuck.
 
@@ -618,10 +618,10 @@ After explicit recovery, the Mac shows checking progress while admission validat
 **Permissions:** session directories and the recordings root are created owner-only (`0o700`); the speaker library (`known_speakers.json`) and `.logs/scarecrow.log` are created owner-only (`0o600`). New destination Obsidian `Reports/` directories are owner-only (`0o700`), and copied report/summary files are owner-only (`0o600`). Existing vault directory modes are left alone. Startup idempotently re-applies these modes to the recordings root and the speaker library if either already exists from before this hardening landed.
 
 On an unclean shutdown (crash, force-kill, disk full), three additional artifacts can appear next to a segment's audio files:
-- `<name>.wav.incomplete` — sits beside a WAV whose writer thread never flushed and durably closed it (INV-1). Its presence, not its content, marks the segment incomplete; downstream steps (compression, diarization, summarization) refuse to read a WAV under this marker.
-- `.audio-compaction/` — the audio-compaction work directory left behind when a compaction attempt is interrupted; the resume job retries it after the next successful recording (see "Audio format").
-- `<name>.wav.partial` — a legacy artifact from releases before 4.0, which renamed a raw WAV aside when its `.incomplete` marker was present during compression. Nothing writes it now; readers still treat it as incomplete audio.
-- `.<name>.<hex>.tmp` — the hidden staging file of an atomic sidecar, summary or settings write (`scarecrow/atomic_io.py`). Writes are flushed with `F_FULLFSYNC`, renamed over the target and committed with a directory sync, so a crash leaves either the old or the new file plus at most this stray temp, which directory scanners skip by its `.tmp` suffix.
+- `<name>.wav.incomplete`: sits beside a WAV whose writer thread never flushed and durably closed it (INV-1). Its presence, not its content, marks the segment incomplete; downstream steps (compression, diarization, summarization) refuse to read a WAV under this marker.
+- `.audio-compaction/`: the audio-compaction work directory left behind when a compaction attempt is interrupted; the resume job retries it after the next successful recording (see "Audio format").
+- `<name>.wav.partial`: a legacy artifact from releases before 4.0, which renamed a raw WAV aside when its `.incomplete` marker was present during compression. Nothing writes it now; readers still treat it as incomplete audio.
+- `.<name>.<hex>.tmp`: the hidden staging file of an atomic sidecar, summary or settings write (`scarecrow/atomic_io.py`). Writes are flushed with `F_FULLFSYNC`, renamed over the target and committed with a directory sync, so a crash leaves either the old or the new file plus at most this stray temp, which directory scanners skip by its `.tmp` suffix.
 
 ### Transcript format (JSON Lines)
 
@@ -641,7 +641,7 @@ Each line in `transcript.jsonl` is a JSON object with a `type` field:
 {"type":"session_end","timestamp":"2026-03-28T14:32:00"}
 ```
 
-Event types: `session_start`, `session_end`, `recording_start`, `transcript`, `divider`, `pause`, `resume`, `note`, `annotation_update`, `annotation_delete`, `warning`, `session_metrics`, `session_renamed`, `segment_boundary`, `input_device_changed`. All events carry a `timestamp`; most carry `elapsed`. `transcript` events may include an optional `source` field (`"mic"` or `"sys"`). This format is designed for automated processing (summarization, task extraction) — filter by type, parse fields, no regex needed.
+Event types: `session_start`, `session_end`, `recording_start`, `transcript`, `divider`, `pause`, `resume`, `note`, `annotation_update`, `annotation_delete`, `warning`, `session_metrics`, `session_renamed`, `segment_boundary`, `input_device_changed`. All events carry a `timestamp`; most carry `elapsed`. `transcript` events may include an optional `source` field (`"mic"` or `"sys"`). This format is designed for automated processing (summarization, task extraction): filter by type, parse fields, no regex needed.
 
 ### Transcript span anchors (contract for FEAT-RICH-TRANSCRIPT)
 
@@ -693,9 +693,9 @@ uv run ruff check scarecrow/ tests/  # lint
 uv run vulture scarecrow/ vulture_whitelist.py --min-confidence=80 --ignore-names=inter_op_num_threads,intra_op_num_threads,log_severity_level  # dead code check (matches pre-commit hook)
 ```
 
-`uv sync` installs `scarecrow` in editable mode — source edits take effect immediately, no reinstall or rebuild step needed.
+`uv sync` installs `scarecrow` in editable mode: source edits take effect immediately, no reinstall or rebuild step needed.
 
-**Do not run `pytest` directly** — always use `bash scripts/run_test_suite.sh`. The suite runner isolates each test file in its own subprocess to handle PortAudio teardown cleanly and mirrors the macOS Homebrew GLib loader fallback used at application startup.
+**Do not run `pytest` directly**: always use `bash scripts/run_test_suite.sh`. The suite runner isolates each test file in its own subprocess to handle PortAudio teardown cleanly and mirrors the macOS Homebrew GLib loader fallback used at application startup.
 The runner discovers every `tests/**/test_*.py`; a new test file needs no registration. `tests/suite_excludes.txt` lists the files kept out, each with a reason. It keeps `SCARECROW_TEST_JOBS` files (default 8) running in a sliding window and never retries a failure. `SCARECROW_TEST_LIST=1` prints the selected files without running them. Poll with `tests.helpers.wait_until` (scaled by `SCARECROW_TEST_TIMEOUT_SCALE`) and bind Unix sockets under the `short_socket_dir` fixture; see `TESTING.md`.
 Some MLX-backed dependencies can abort the interpreter during Metal device initialization on misconfigured hosts; setup smoke tests avoid importing those modules in-process and verify package discoverability instead.
 
@@ -711,7 +711,7 @@ AEC source teardown now returns `AECTerminalOutcome` from `scarecrow.aec_capture
 
 SystemAudioCapture composes ingestion, terminal and writer methods from dedicated modules. Its `stop(deadline=...)` returns the archive path on proven success or raises retained `SystemAudioTerminalError` with independent open, ingestion, writer, physical file-close and archive-completeness facts. One absolute deadline covers pending construction, full public ingestion and writer termination. Failed or unknown closure retains exact resources and the incomplete marker, rejects new starts/ingestion and replays the same failure; late worker completion cannot promote it to success. The registered system terminal suite exercises blocked callbacks, pending file/writer starts, write/drop/close errors and shared deadlines with synthetic boundaries. Native owner deadline forwarding and bounded system-routing retirement are now implemented and verified synthetically; physical source-clock and real model qualification remain separate.
 
-Separately, opt-in hardware-touching diagnostics live under `scripts/repro_*.py` (e.g. `repro_portaudio_reinit_kills_streams.py`, `repro_25_raw_mic_dies_on_aec_tier2_reinit.py`) — human-run, never asserting/failing, and not part of the pytest gate.
+Separately, opt-in hardware-touching diagnostics live under `scripts/repro_*.py` (e.g. `repro_portaudio_reinit_kills_streams.py`, `repro_25_raw_mic_dies_on_aec_tier2_reinit.py`): human-run, never asserting/failing, and not part of the pytest gate.
 
 `scripts/hw_app_routing_probe.py` is the opt-in REAL-ROUTE M1 host spike (`docs/real-route-plan.md`). It answers one question: does setting `tdsc` with bundle IDs on a live, mic-clocked tap actually filter audio on this Mac? It is audible, opens the microphone and needs System Audio Recording permission for the invoking terminal, so it refuses without `--i-understand` and refuses while any recording is live (INV-9). Run it from the repo root with `uv run python scripts/hw_app_routing_probe.py --i-understand`. It creates its own aggregate, plays generated tones from disposable player apps, steps All / include(player) / include(other) / exclude(player) / restore-All, and writes a JSON receipt to `.logs/real-route/` with a PASS/FAIL line per exit criterion. Scratch audio is deleted on exit; nothing touches the recordings library or saved preferences. Unlike the `repro_*` scripts it grades itself. It does not open `ROUTING_HOST_GATE_OPEN`.
 
@@ -904,8 +904,8 @@ Participants is available under Capture actions. Those annotation controls dock
 an editor beneath the scrolling live transcript, so incoming speech never moves
 the input. Capture preserves a 352-point minimum transcript reading width as
 controls move into the secondary menu. Saved items appear as
-slim timestamped rows within the transcript;
-select a row to edit or delete it. The sidebar keeps its chosen width while
+slim timestamped rows within the transcript.
+Select a row to edit or delete it. The sidebar keeps its chosen width while
 the editor is open. The transcript follows new lines even after old rows leave
 its bounded memory window, while a manual scroll holds the reader's position.
 The Active mic label waits for fresh recorder inventory after a reconnect.
@@ -1101,21 +1101,21 @@ journey or readback/restoration configuration alone.
 Choose a summary focus of **General**, **Class** or **Work** for a recording;
 Settings can save a default for future recordings. While idle, the Context control
 can set the next recording's type. Name, Context and Participants can be saved
-before Record; they stay in memory for the next call until Scarecrow quits, and
+before Record. They stay in memory for the next call until Scarecrow quits, and
 a failed start keeps them for retry. Task and Notes require an active or paused
 recording. Once recording starts, its type stays fixed
 through live summary passes and final corrections.
 
 Live summary overviews and key points show the content without redundant speaker-label prefixes or headings. Names that are part of the content, quoted authorship, task owners and stored speaker IDs remain intact. Other summary sections keep speaker attribution separately from their wording: adjacent items with the same attribution share one label unless a time marker separates them. Capture controls try complete action labels against the available width before using compact menus or moving actions to another row.
 
-Display punctuation operates on closed transcript windows instead of resubmitting a growing prefix. It seals the unchanged trailing window after six seconds of quiet; source transcript text remains unchanged. A missed update triggers up to three sequential snapshot requests. Snapshot admission resolves the capture owner’s active session to its library recording name before taking the ordinary file guard; the handler still rejects a caller naming another session. If recovery finishes without restoring the cache, the notice says punctuation is unavailable rather than continuing to claim it is refreshing; a later valid snapshot can still restore formatting.
+Display punctuation operates on closed transcript windows instead of resubmitting a growing prefix. It seals the unchanged trailing window after six seconds of quiet. Source transcript text remains unchanged. A missed update triggers up to three sequential snapshot requests. Snapshot admission resolves the capture owner’s active session to its library recording name before taking the ordinary file guard. The handler still rejects a caller naming another session. If recovery finishes without restoring the cache, the notice says punctuation is unavailable rather than continuing to claim it is refreshing. A later valid snapshot can still restore formatting.
 
-Live summary overview and key-point publication hides known speaker labels before a capitalized sentence, including an unmarked name followed by whitespace. This is the same display heuristic used for whitespace-separated speaker markers; it is not semantic sentence parsing. Quoted bodies, possessives, lowercase named subjects and action owners keep attribution. Canonical stored summary text remains intact.
+Live summary overview and key-point publication hides known speaker labels before a capitalized sentence, including an unmarked name followed by whitespace. This is the same display heuristic used for whitespace-separated speaker markers. It is not semantic sentence parsing. Quoted bodies, possessives, lowercase named subjects and action owners keep attribution. Canonical stored summary text remains intact.
 
 Every reachable Mac action now uses the app's own warm action-button treatment,
 including artifact sharing, recorder recovery, audio controls, processing
 decisions, and annotation save/delete actions. Nonzero stack and grid spacing
-comes from `ScarecrowDesign.Spacing`; only named transcript/meter geometry keeps
+comes from `ScarecrowDesign.Spacing`. Only named transcript/meter geometry keeps
 finer values. The live-transcript heading uses primary label typography instead
 of muted monospaced caption text.
 
@@ -1125,14 +1125,14 @@ or Messages, and anywhere above that it rests at the dragged width up to 220.
 The width persists across launches alongside the show/hide preference, and at
 rail width each destination keeps its title as a tooltip and as its
 accessibility label. The Recording menu carries Start Recording (Command-R),
-Pause or Resume Recording (Shift-Command-P) and Stop and Process (Shift-Command-S);
+Pause or Resume Recording (Shift-Command-P) and Stop and Process (Shift-Command-S).
 VoiceOver announces each recording state change and recorder error, and the
-sidebar animation honors Reduce Motion. Recording reveals a responsive second row of audio controls;
-processing substitutes its Skip and Discard actions. The processing steps are
+sidebar animation honors Reduce Motion. Recording reveals a responsive second row of audio controls.
+Processing substitutes its Skip and Discard actions. The processing steps are
 open while work runs, collapse while a speaker or summary decision waits, and
 reopen once it is answered. The status row
 keeps an activity indicator and the current step's elapsed time visible after
-speaker confirmation and between processing stages; Reduce Motion uses a still
+speaker confirmation and between processing stages. Reduce Motion uses a still
 activity symbol. The transcript begins
 immediately below with no bottom control band. Settings fills the desktop with
 adaptive cards that collapse naturally as the window narrows. Its Appearance
@@ -1145,7 +1145,7 @@ Bonjour with peer-to-peer links, exact durable receipts before purge and relaunc
 cleanup. Live delivery is nearby-only: there is no cloud fallback.
 The Mac bridge reports heartbeat liveness and a
 single degraded surface. The echo-cancellation startup warning waits for system
-audio frames and a full warm-up interval; an idle system tap with working raw
+audio frames and a full warm-up interval. An idle system tap with working raw
 microphone capture does not itself produce an AEC warning. Established AEC
 stream stalls and raw capture/archive failures retain their existing warnings.
 Recorder notices use typed semantic kinds and
@@ -1186,7 +1186,7 @@ at launch. Explicit native Recover binds the selected session and replays only
 that session's pending requests to the issuing live connection. A same-process
 reconnect can replay unresolved requests from the currently bound session with
 their original IDs. They retain `.active` protection until resolution or explicit
-archive; `pipeline_finished` is a
+archive. `pipeline_finished` is a
 separate event from the Stop response. A versioned `.native-pipeline.json`
 records completed post-processing steps. On bridge relaunch, Scarecrow stays
 idle and does not adopt a session or replay its durable decision journal. Explicit
@@ -1199,12 +1199,12 @@ After Stop, Capture keeps the speaker transcript visible, including while it
 resynchronizes; notes use the same elapsed-time labels as speaker turns. Process
 shows an ordered step list with each step's state, position (i of n), elapsed
 time and a plain error if it fails. The running step animates beside a small
-swaying scarecrow mark; Reduce Motion keeps the indicators and mark still.
+swaying scarecrow mark. Reduce Motion keeps the indicators and mark still.
 Speaker edits are disabled while the recording processes, with a visible reason.
 Process steps float over the transcript without moving its frame. Queued step
 updates retain the latest state for each step, so later states survive queue
 pressure. The process panel yields during interactive summary review or while a
-timed-out review is still processing; the old live-summary pane is hidden during
+timed-out review is still processing. The old live-summary pane is hidden during
 review so it does not duplicate the final summary. After a run ends, a failed
 step remains visible; if all steps completed or skipped, the panel hides.
 
@@ -1301,10 +1301,10 @@ separate owner gates. The approved field-hat mark now supplies the iPhone light,
 dark, and tinted icons, the complete Mac icon matrix, and the in-app brand mark.
 Editable masters and usage rules live in [`design/brand/`](design/brand/).
 
-Each capture creates a sibling `.wav.incomplete` marker before audio starts. The marker remains through interruption, route change, suspension, or crash, and is cleared only after the worker flushes, patches, synchronizes, and closes the WAV. Recovery offers explicit resume, finalize, or discard; no reader may consume an artifact while its marker exists.
+Each capture creates a sibling `.wav.incomplete` marker before audio starts. The marker remains through interruption, route change, suspension, or crash, and is cleared only after the worker flushes, patches, synchronizes, and closes the WAV. Recovery offers explicit resume, finalize, or discard. No reader may consume an artifact while its marker exists.
 
 Capture groups consecutive turns from the same speaker and source into one
-paragraph; the speaker control exposes each original turn for edits and rejoin.
+paragraph. The speaker control exposes each original turn for edits and rejoin.
 Transcript and live notes hold your reading position when you scroll up. The
 Follow footer stays outside the scrolling transcript; activating it returns to
 the newest rows.
@@ -1313,7 +1313,7 @@ and speaker detection, its reason and active elapsed time. Progress survives
 reconnect without replacing prior notes or changing their update time. Live
 notes include only material facts, decisions, commitments and unresolved questions.
 Annotation toolbar buttons choose the category. Return saves a nonempty draft and
-closes after success; Shift-Return inserts a newline. Failed saves retain the draft.
+closes after success. Shift-Return inserts a newline. Failed saves retain the draft.
 
 If the native recorder reconnects after a live worker disappears, the live
 transcript and drafts remain on screen with an interruption notice instead of
@@ -1321,7 +1321,7 @@ being cleared by the replacement worker's initial idle state. The Recordings
 catalog shows a dead-owner local-capture marker with no phase as **Interrupted
 during recording**. Its Review Recovery action creates a minimal pipeline
 checkpoint only when every WAV is structurally readable, contiguous, and has
-no `.incomplete` or `.partial` sentinel; otherwise the row remains visible and
+no `.incomplete` or `.partial` sentinel. Otherwise the row remains visible and
 is labeled manual recovery required. A marker still owned by
 a live process is shown as Active or Processing with no mutation or recovery action.
 
@@ -1337,7 +1337,7 @@ Follow the [Apple Development & Testing Permissions Guide](../apple_developer/do
 
 The native iOS gate selects a shut-down iPhone on the newest installed iOS
 26.x Simulator runtime. It skips booted devices that another project may own
-and stops if that runtime has no eligible iPhone; it does not select iOS 27.x.
+and stops if that runtime has no eligible iPhone. It does not select iOS 27.x.
 Xcode keys its shared `~/Library/Developer/Xcode/DerivedData` on the project's
 absolute path, so an invocation without the flag mints a permanent entry for
 every copy of the tree it is ever run from; a mutation-testing campaign against
@@ -1400,9 +1400,9 @@ Documents and microphone access survive rebuilds and certificate renewal. The
 installer refuses a candidate that is not identity-signed (an ad-hoc cdhash
 requirement would lose every grant on the next build). The native gate's Mac
 test host shares the app's bundle ID and reads fixtures from the checkout, so it
-is team-signed too; the other test schemes stay unsigned. Xcode applies the
+is team-signed too. The other test schemes stay unsigned. Xcode applies the
 app's signing flags to the embedded `ScarecrowShared.framework` as well, so the
-requirement names both identifiers; otherwise the installer's
+requirement names both identifiers. Otherwise the installer's
 `codesign --verify --deep --strict` rejects the candidate.
 
 Versions are checked together by `scripts/check_versions.py`: `pyproject.toml`
@@ -1444,7 +1444,7 @@ quit leaves its lifecycle lines on disk.
 `ScarecrowLog` is deliberately neither an actor nor `@MainActor`: it is called
 from the audio drain queue, the outbox actor, and the main actor, and an
 isolated logger would force an `await` at every call site. Nothing logs from
-AVFAudio's realtime thread — that path only bumps `ScarecrowTapCounters`, and
+AVFAudio's realtime thread: that path only bumps `ScarecrowTapCounters`, and
 the drain queue turns them into lines every ~5 s and at session end.
 
 Retrieve the file from a Development-signed build (`get-task-allow` is what
@@ -1457,18 +1457,18 @@ scripts/pull_device_log.sh <udid> <dest>
 
 The script prints every `WARN`/`ERROR` line after copying. A capture that
 records no audio shows up there as a `session end delivered=... accepted=0`
-line naming the specific rejection — `frames_exceed_capacity`, `queue_full`,
-`no_channel_data`, and so on — rather than as a silent, well-formed WAV.
+line naming the specific rejection (`frames_exceed_capacity`, `queue_full`,
+`no_channel_data`, and so on) rather than as a silent, well-formed WAV.
 
 ### AEC echo-cancellation efficacy analysis
 
-The `SCARECROW_AEC_CAPTURE_CORPUS` flag plus `scripts/efficacy_hallucination_corpus.py` measure how often the speech model hallucinates filler tokens (`mm`/`mmhmm`/`mhm`) on post-AEC near-silence — the audio the live pipeline must avoid transcribing.
+The `SCARECROW_AEC_CAPTURE_CORPUS` flag plus `scripts/efficacy_hallucination_corpus.py` measure how often the speech model hallucinates filler tokens (`mm`/`mmhmm`/`mhm`) on post-AEC near-silence, the audio the live pipeline must avoid transcribing.
 
-1. **Harvest** (owner hardware): run labeled sessions with capture on —
-   `SCARECROW_AEC_CAPTURE_CORPUS=true .venv/bin/python -m scarecrow --debug` — which writes one post-AEC `.wav` per session to `.logs/aec-corpus/`. Then hand-label each clip in `.logs/aec-corpus/labels.json` as `EXPECTED_SILENCE` (no near-end speech; any transcript is a hallucination) or `EXPECTED_SPEECH`.
-2. **Analyze** (opt-in, real speech daemon, not in the hermetic gate — mirrors `benchmarks/`):
+1. **Harvest** (owner hardware): run labeled sessions with capture on (
+   `SCARECROW_AEC_CAPTURE_CORPUS=true .venv/bin/python -m scarecrow --debug`), which writes one post-AEC `.wav` per session to `.logs/aec-corpus/`. Then hand-label each clip in `.logs/aec-corpus/labels.json` as `EXPECTED_SILENCE` (no near-end speech; any transcript is a hallucination) or `EXPECTED_SPEECH`.
+2. **Analyze** (opt-in, real speech daemon, not in the hermetic gate, mirrors `benchmarks/`):
    - `--mode a` (default): raw propensity. Replays each clip through `scripts/corpus_replay.py`'s `CorpusReplayMic` (a real `ChunkBuffer` fed at the live 150 ms VAD-poll cadence) and decodes every drained buffer **ungated** via the daemon. Counts non-empty transcripts on `EXPECTED_SILENCE` clips.
-   - `--mode b [--streak S | --sweep]`: replays through the **real** `BatchCoordinator` VAD gate (`_soft_drain_mic`) so only submissions that survive the speech-ratio + `VAD_LOW_FLOOR_STREAK` gate are counted — the A/B for tuning the streak knob (`SCARECROW_VAD_LOW_FLOOR_STREAK`). At streak 1 (passthrough) mode (b) reproduces mode (a) exactly, confirming the replay seam is faithful.
+   - `--mode b [--streak S | --sweep]`: replays through the **real** `BatchCoordinator` VAD gate (`_soft_drain_mic`) so only submissions that survive the speech-ratio + `VAD_LOW_FLOOR_STREAK` gate are counted: the A/B for tuning the streak knob (`SCARECROW_VAD_LOW_FLOOR_STREAK`). At streak 1 (passthrough) mode (b) reproduces mode (a) exactly, confirming the replay seam is faithful.
 
 The corpus-schema check refuses a degenerate corpus (zero clips, or a single label) before counting. The hermetic tests for the seam, schema check, and streak override are in the default gate; the analysis script itself is not (it loads the real model).
 
@@ -1476,8 +1476,8 @@ The corpus-schema check refuses a degenerate corpus (zero clips, or a single lab
 
 Two read-only scripts triage archived `.logs/scarecrow.log*`/`transcript.jsonl` data without touching hardware, each with hermetic parser tests in the default gate:
 
-- `scripts/analyze_aec_warmup.py [logs...] [--reason cold_start]` — pairs each `watchdog tag=aec event=start` with the earliest liveness evidence that follows (the watchdog's `alive_flip` or the finer-grained `STT mic source -> aec` line) to measure AEC warm-up duration, split out by reason (cold start, tier-1 restart, device switch, …).
-- `scripts/analyze_device_switch.py <session_dir> [--latest] [--window N]` — reads a session's `transcript.jsonl` `device_switch_gap` events and flags filler-only mic entries and mic/sys word-overlap near each switch; reports measurements, not verdicts.
+- `scripts/analyze_aec_warmup.py [logs...] [--reason cold_start]`: pairs each `watchdog tag=aec event=start` with the earliest liveness evidence that follows (the watchdog's `alive_flip` or the finer-grained `STT mic source -> aec` line) to measure AEC warm-up duration, split out by reason (cold start, tier-1 restart, device switch, …).
+- `scripts/analyze_device_switch.py <session_dir> [--latest] [--window N]`: reads a session's `transcript.jsonl` `device_switch_gap` events and flags filler-only mic entries and mic/sys word-overlap near each switch; reports measurements, not verdicts.
 
 Pre-commit hooks run ruff (lint + format) and vulture automatically.
 
@@ -1487,7 +1487,7 @@ extend the matching regression test in the same change.
 
 ### Commit discipline
 
-Changes that affect **observable behavior** — audio quality, native rendering, hardware/device interaction — are not committed until they have been validated in a live `--debug` hardware session. Hermetic (non-observable) changes commit once the test suite is green. Roadmap and future work live in `TASKS.md`, never in scattered notes or memory files.
+Changes that affect **observable behavior** (audio quality, native rendering, hardware/device interaction) are not committed until they have been validated in a live `--debug` hardware session. Hermetic (non-observable) changes commit once the test suite is green. Roadmap and future work live in `TASKS.md`, never in scattered notes or memory files.
 
 ### Milestone verification
 
@@ -1555,15 +1555,15 @@ Scarecrow runs with `HF_HUB_OFFLINE=1` to avoid network stalls on launch. This a
 
 If the mic fails to open, grant Terminal or iTerm2 microphone access:
 
-**System Settings > Privacy & Security > Microphone** — enable the terminal app you use.
+**System Settings > Privacy & Security > Microphone**: enable the terminal app you use.
 
 ### Debug logs
 
 Detailed error output is written to `.logs/scarecrow.log`. Check this file if Scarecrow exits unexpectedly or transcription stops producing output. On first migration from the legacy `~/.cache/scarecrow/debug.log*` location, the full rotation is copied into `.logs/` and every source is left in place.
 
-The Mac app runs its Python half as a separate bridge process whose stderr the app discards, so it writes its own logs: `.logs/scarecrow-bridge.log` (the worker, which owns capture) and `.logs/scarecrow-bridge-supervisor.log`. They are separate files because two rotating handlers on one path race on rotation. WARNING and above are always recorded, plus INFO from the `scarecrow.native_bridge` and `scarecrow.native_runtime` loggers so the bridge lifecycle is on file; set `SCARECROW_DEBUG=1` in the app's environment (or pass `--debug` when running the bridge directly) to add the verbose watchdog lines — a GUI launch has no command line of its own, so the environment variable is the only channel. `SCARECROW_DEBUG=1 ./scripts/build_install_mac_app.sh` forwards it to the launch, so an attended debug session still starts the app the way a Dock click does.
+The Mac app runs its Python half as a separate bridge process whose stderr the app discards, so it writes its own logs: `.logs/scarecrow-bridge.log` (the worker, which owns capture) and `.logs/scarecrow-bridge-supervisor.log`. They are separate files because two rotating handlers on one path race on rotation. WARNING and above are always recorded, plus INFO from the `scarecrow.native_bridge` and `scarecrow.native_runtime` loggers so the bridge lifecycle is on file; set `SCARECROW_DEBUG=1` in the app's environment (or pass `--debug` when running the bridge directly) to add the verbose watchdog lines (a GUI launch has no command line of its own, so the environment variable is the only channel). `SCARECROW_DEBUG=1 ./scripts/build_install_mac_app.sh` forwards it to the launch, so an attended debug session still starts the app the way a Dock click does.
 
-Every bridge line uses the Mac app's format: a UTC ISO-8601 millisecond stamp, a level token, the process tag (`[worker:<pid>]` or `[supervisor:<pid>]`), the logger name and the message. Outside debug, repeated "Slow …" warnings pass once per minute per message template, and each line kept ends `[sampled suppressed=N]` so `scripts/analyze_capture_quality.py` reports its counts as sampled; a debug bridge log keeps every line. `uv run python scripts/logs.py` merges the Mac app log and both bridge logs (with their rotations) into one UTC timeline; `--since 30m`, `--level WARN` and `--source app|bridge|supervisor` narrow it, and legacy local-time bridge lines are converted so they sort with the rest. Successful call-mode microphone compensation reports “Microphone adjusted for call” as informational status, without a warning or active incident; actual silence and drop warnings remain actionable. While a recording runs, the capture monitor replaces `.logs/capture_health.json` every 5 seconds with the mic device UID, window peak levels, mute and gain state, call-mode compensation and active alerts; `uv run python scripts/capture_status.py` prints it with the last transcript lines (read-only; exit 0 recording, 2 not recording, 1 unreadable). In the app, **Help > Show Logs in Finder** reveals both log folders and **Help > Copy Diagnostics** copies the app version, macOS version, recorder connection and state, the recorder problem in one plain sentence, and microphone access; it never includes paths, raw error text or recording content.
+Every bridge line uses the Mac app's format: a UTC ISO-8601 millisecond stamp, a level token, the process tag (`[worker:<pid>]` or `[supervisor:<pid>]`), the logger name and the message. Outside debug, repeated "Slow …" warnings pass once per minute per message template, and each line kept ends `[sampled suppressed=N]` so `scripts/analyze_capture_quality.py` reports its counts as sampled. A debug bridge log keeps every line. `uv run python scripts/logs.py` merges the Mac app log and both bridge logs (with their rotations) into one UTC timeline; `--since 30m`, `--level WARN` and `--source app|bridge|supervisor` narrow it, and legacy local-time bridge lines are converted so they sort with the rest. Successful call-mode microphone compensation reports “Microphone adjusted for call” as informational status, without a warning or active incident. Actual silence and drop warnings remain actionable. While a recording runs, the capture monitor replaces `.logs/capture_health.json` every 5 seconds with the mic device UID, window peak levels, mute and gain state, call-mode compensation and active alerts. `uv run python scripts/capture_status.py` prints it with the last transcript lines (read-only; exit 0 recording, 2 not recording, 1 unreadable). In the app, **Help > Show Logs in Finder** reveals both log folders and **Help > Copy Diagnostics** copies the app version, macOS version, recorder connection and state, the recorder problem in one plain sentence, and microphone access. It never includes paths, raw error text or recording content.
 
 Slow capture diagnostics in those logs identify the source and duration of buffering before STT submission, FIFO queue wait, inference, result callback/delivery, and each Pause resource stop. With debug logging enabled, `mic_vad_drain` records content-free adjusted-energy and silence-run measurements for each mic drain. The Mac log records `transcript_delivery` ages at bridge receipt, model apply, and SwiftUI observation, plus bounded refused-command codes. Active lifecycle leases that hold VAD polling are rate-limited. These records contain timing plus numeric, content-free VAD measurements, not transcript text or audio.
 
@@ -1700,7 +1700,7 @@ toggle, an owner chip shared with the after-Stop review (Participants and
 transcript speakers offered, or type a name), the task text, and Remove and Add
 below beside each row. Return adds a row under the current one. Rows are the
 tasks draft (`Models/ScarecrowTaskRows.swift`), so they autosave, seal and cancel
-exactly like the other editors; a change made with no field focused seals at once.
+exactly like the other editors. A change made with no field focused seals at once.
 The payload is each non-blank row as `(Owner) text` plus `done` indices into
 those rows, always sent so an uncheck sticks. `scarecrow/task_lines.py` is the
 Python side of the same line grammar (`- [ ] (Owner) text`); its vectors are
@@ -1736,15 +1736,15 @@ explicit reason, and cannot mutate a newer document.
 
 Choosing two people excludes the exact recording, source digest, diarization run,
 segment, source and cluster from later voice-library enrollment. Bootstrap,
-calibration and rebuild keep that identity with each candidate; they do not
+calibration and rebuild keep that identity with each candidate. They do not
 reconstruct a cluster from embedding similarity. Split parts carry no copied
 word-timing array, and citations resolve through their parent digest and original
 range rather than matching text alone. Stale corrections show a guarded retry and
 never fall through to automatic voiceprint enrollment.
 A peer without negotiated document support may show legacy text only when no
-correction sidecar exists; errors never silently export raw text as corrected.
+correction sidecar exists. Errors never silently export raw text as corrected.
 Compact human history retains at most 100 operations within 2 MiB, with a 10 MiB
-sidecar bound; machine producer revisions do not consume human Undo slots.
+sidecar bound. Machine producer revisions do not consume human Undo slots.
 History shows retained count, earliest undoable revision and compaction. Oversized
 individual changes require the exact nonundoable acknowledgement; expired targets
 are unavailable and stale cursors require rereading.
@@ -1760,10 +1760,10 @@ drafts and differ from transient `busy` admission/backpressure.
 
 Export offers Markdown, TXT and JSON from one immutable snapshot, with controls for
 speakers, timestamps, summary, notes, tasks, participants and optional catalog references. Prepare Export returns
-a contained, digest-bound artifact under the recording's `exports/`; Save a Copy
+a contained, digest-bound artifact under the recording's `exports/`. Save a Copy
 keeps the chosen destination/name, while Reveal and Share use that verified artifact.
 Stale selected-summary warnings remain visible. Audio and text actions have
-correlated progress, cancellation and selection fencing; failed work preserves
+correlated progress, cancellation and selection fencing. Failed work preserves
 prior good output. Legacy HTML/PDF links remain labeled original-source snapshots.
 
 Create Report offers Meeting Report, Brief Recap, Decisions and Actions, and External
@@ -1772,14 +1772,14 @@ Goal and meeting cadence are optional supplied inputs, never inferred. Reports f
 the effective snapshot, template, model and settings, omit unsupported source/owner
 claims with a warning, and publish under `reports/`. Regeneration is explicit.
 Archive model work uses the existing processing owner with status/cancellation and
-capture priority; a missing qualified local owner is unavailable, not a fallback
+capture priority. A missing qualified local owner is unavailable, not a fallback
 model load. An automatic title is the one exception: with no summarizer saved in
 Models it runs on the model recorded in that recording's own verified summary
 admission, provided that summary finished and the current processing owner loaded
 the model. Reports and summary regeneration still need a saved, verified
 summarizer. When Process finishes, the Mac app names the recording from its content
 with the local model only: three to five words behind the recording date, for example
-`2026-10-12 Vendor pricing review`. It is on by default; Settings > Recording defaults >
+`2026-10-12 Vendor pricing review`. It is on by default. Settings > Recording defaults >
 "Automatically title completed recordings" turns it off. A name the owner typed always
 wins (unknown existing names count as typed), a generated name can be undone from the
 Edit menu, and a model or archive failure keeps the default name with no on-screen
@@ -1791,24 +1791,24 @@ the complete recording through macOS Trash. Source identity, movement tickets an
 durable journals protect against directory reuse, partial movement and uncertain
 outcomes. Unresolved movement stays quarantined across restart. Recovery offers
 Locate, Restore, Keep Recording, Finish Recovery or Confirm Removed only when its
-current state permits them; restore/removal require the corresponding confirmation.
+current state permits them. Restore/removal require the corresponding confirmation.
 It does not delete or reconstruct individual recording files in place.
 
 #### Qualified subtitle and speaker boundaries
 
-Accepted C1 raw archive spans are included in the B4 source checkpoint; this does
+Accepted C1 raw archive spans are included in the B4 source checkpoint. This does
 not qualify C live app routing, filtered epochs or cleaned AEC. SRT/VTT contain
 transcript cues only. They require finite original word timing,
 exact source/turn/asset membership, and one qualified raw Mic or System asset clock.
 Mixed sources, multiple separate assets without a joined clock, gaps, unknown or
 partial clocks, filtered epochs and cleaned AEC are unavailable. Text edits without
-word alignment are refused; split cues need exact retained word boundaries. Native
+word alignment are refused. Split cues need exact retained word boundaries. Native
 prechecks do not replace backend proof. Markdown/TXT/JSON remain available when
 subtitle proof is missing.
 
 Post-stop reconciliation binds actual raw diarizer input and source-clock receipts
 to exact run/segment/source/cluster membership. Human voice assignments and names
-remain authoritative; derived matches retain automatic provenance. Legacy unbound
+remain authoritative. Derived matches retain automatic provenance. Legacy unbound
 sidecars, changed/foreign input, unresolved live identities, missing/failed journals,
 gaps, filtered routing and AEC do not qualify. Generated PCM with fake inference
 proves this mechanism, not real speaker accuracy or C live-route qualification.
@@ -1935,7 +1935,7 @@ Archive `recording_summary_admit/list/read` use the existing executor: bounded p
 revision/input guards and version digests; listing and reading do not run inference.
 After a verified inline transcript seal, `recording_summary_regenerate` uses that
 same archive owner to generate and select a summary for the reloaded input. A
-selected human or provenance-unknown summary stays selected; the Mac detail view
+selected human or provenance-unknown summary stays selected. The Mac detail view
 offers an explicit regenerate action. Progress, failure and cancellation remain
 attached to the recording when the user changes selection. Generation failures
 retain the previously selected summary and require an explicit retry.
@@ -1950,8 +1950,8 @@ legacy branch. Repeated summary, review and export operations preserve establish
 originals and create contained derived output; callers use the accepted returned
 location rather than assuming the original root filename was replaced. Original
 legacy output, derived legacy output, and a qualified selected immutable version
-are distinct. A legacy result without qualification remains explicitly unqualified;
-an unsupported branch reports unavailable without claiming success. Exact export
+are distinct. A legacy result without qualification remains explicitly unqualified.
+An unsupported branch reports unavailable without claiming success. Exact export
 return type and output containment are defined by the accepted compatibility
 implementation. Native version selection transport is covered by the accepted Batch B source;
 real-model qualification and deferred features remain separate acceptance work.
@@ -1967,9 +1967,9 @@ template (revision-guarded, `summary-template.json` under the component state
 root); `None` restores the built-in default, and the saved template is frozen
 into each admission. `scarecrow/summarizer/context_plan.py` rejects overflow
 first, then chunks oversized input losslessly and synthesizes in deterministic
-levels; it never truncates. `recording_summary_read` with `view: "request"`
+levels. It never truncates. `recording_summary_read` with `view: "request"`
 pages the exact stored request text (4096 codepoints per page) for any retained
-version, bound by version, manifest and `request_digest`; drift is a stale error.
+version, bound by version, manifest and `request_digest`. Drift is a stale error.
 The Mac detail version list shows these under "Exact requests". Models shows a template editor over
 `component_settings` (`template_action` read/save, revision-guarded); the recorder
 validates with `templates.py` and reports `saved`/`stale`/`rejected` inline.
@@ -1979,7 +1979,7 @@ tests/test_summary_snapshot_paging.py.
 
 ### Optional loopback model services (Ollama, LM Studio)
 
-The embedded GGUF backend stays the default; `_create_backend("ollama" | "lmstudio")`
+The embedded GGUF backend stays the default. `_create_backend("ollama" | "lmstudio")`
 is explicit opt-in (`SCARECROW_SUMMARIZER_SERVICE_ENDPOINT` / `_MODEL`, or a saved
 connection). Adapters bind only the native APIs in the pinned compatibility contract
 `docs/local-model-service-contract.md` (content digest in
@@ -1989,7 +1989,7 @@ adapter unavailable. `components/endpoint_policy.py` accepts only literal
 redirects, or proxies), bounds time, size and cancellation, and sends nothing until
 psutil shows the accepted server socket belongs to a process running as this user
 (`service_untrusted` otherwise, so a port squatter never sees a transcript). Discovery is GET-only
-with no transcript; `summarizer/service_backends.py` generates non-streaming, freezes a
+with no transcript. `summarizer/service_backends.py` generates non-streaming, freezes a
 request snapshot per attempt, and refuses unsupported context/output/tool responses
 rather than falling back. Models shows a "Local model service" section over
 `component_settings` (`connection_action` read/save/probe, revision-guarded). Nothing is
@@ -1999,4 +1999,4 @@ Gate: tests/test_local_model_connections.py, tests/test_service_summarizer.py,
 tests/test_service_job_snapshots.py, tests/test_service_endpoint_peer_auth.py, native
 ScarecrowModelConnectionTests.
 
-Saved speaker corrections automatically refresh an existing summary through the local archive model owner. Rapid corrections are combined and generation waits while capture is busy. Previous summary versions remain available; a failed refresh keeps the speaker edit and reports that Regenerate summary can retry.
+Saved speaker corrections automatically refresh an existing summary through the local archive model owner. Rapid corrections are combined and generation waits while capture is busy. Previous summary versions remain available. A failed refresh keeps the speaker edit and reports that Regenerate summary can retry.

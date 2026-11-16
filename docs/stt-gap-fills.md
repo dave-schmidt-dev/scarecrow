@@ -25,7 +25,7 @@ pipeline succeeds and before the publish step. By then the archive journal is
 drained and the recording folder has its final name. It never raises: any error
 is logged and the pipeline continues. Skip or discard requests stop it between
 daemon calls. One requested (or escalated) during the gap fill is then applied
-instead of publishing; one already pending before it keeps its earlier handling.
+instead of publishing. One already pending before it keeps its earlier handling.
 
 ## What is transcribed
 
@@ -35,7 +35,7 @@ own rate), so a window that straddles a segment rotation is a list of ranges in
 two assets. The ranges are cut with `cut_turn_pcm(..., apply_gain=True)` (exact
 frames with callback-captured gain correction applied before 16 kHz mono resampling)
 and, when no frames are missing, joined into one stream so a word at the rotation
-seam is not split. Eligible raw mic audio is boosted to match live STT signal levels;
+seam is not split. Eligible raw mic audio is boosted to match live STT signal levels.
 AEC support and system audio are never boosted. Legacy recordings without
 `capture_gain.json` remain unboosted raw PCM without inferring unity. Per interval:
 
@@ -63,10 +63,10 @@ The deadline is checked before each call, and a call cannot be cancelled once
 sent, so the worst case is the job deadline plus one call deadline (about
 300 s).
 
-A daemon that is unavailable ends the run at once; the remaining intervals are
+A daemon that is unavailable ends the run at once. The remaining intervals are
 `not_attempted`. A failed interval keeps its error bucket (for example
 `timeout_drops`), never its message. An interval without a valid source, start
-or duration gets no row; one whose fields fail later is `failed: malformed`.
+or duration gets no row. One whose fields fail later is `failed: malformed`.
 Neither stops the other intervals or makes the sidecar unreadable.
 
 ## Sidecar `stt_gap_fills.jsonl`

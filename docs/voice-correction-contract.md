@@ -1,7 +1,7 @@
 # Voice correction compatibility checkpoint
 
 Task 1.0 supplies the reader compatibility baseline. The isolated Task 1.1
-candidate writes schema **2** for synthetic accepted mutations; reader access
+candidate writes schema **2** for synthetic accepted mutations. Reader access
 alone never migrates bytes. Real recording migration, activation, readiness
 receipts and process changes remain outside this candidate.
 
@@ -14,14 +14,14 @@ not select compatibility fallback. An unsupported positive integer document
 version selects fallback only after bounded envelope validation. Correction
 objects remain opaque: the reader never guesses or applies unknown semantics.
 The on-disk sidecar is never rewritten. Entries contain immutable source text,
-and an available original summary remains separately available; missing summary
+and an available original summary remains separately available. Missing summary
 is `summary_available=false`, independent of correction availability.
 
 The existing bounded bridge carries `is_read_only=true` and the reserved
 `conflict_reason` prefix `correction-state-unavailable:` with `history incomplete`.
 This prefix survives page aggregation without changing the bridge wire version.
-Python exposes `correction_state_available=false` and `history_complete=false`;
-native exposes equivalent computed properties. Raw entries remain viewable.
+Python exposes `correction_state_available=false` and `history_complete=false`.
+Native exposes equivalent computed properties. Raw entries remain viewable.
 Edit, undo, pending save retry and canonical corrected export are disabled.
 Corrected search skips these documents and reports `incomplete=true`, even when
 raw text contains a query. Source hash conflicts and import protection remain
@@ -30,7 +30,7 @@ visible alongside the compatibility marker.
 History defaults to wire version 1 when omitted. An unknown positive integer
 `history_version` or history-entry `version` is explicitly incomplete/read-only.
 Python returns raw source entries without applying overlay corrections in this
-case; native refuses to interpret unknown history rows. Invalid version types
+case. Native refuses to interpret unknown history rows. Invalid version types
 are errors, not compatibility. Empty unavailable history must never be displayed
 as “No saved changes.”
 
@@ -58,17 +58,17 @@ Schema 2 persists `history_checkpoint`, `base_revision`, one validated effective
 Each delta contains only changed fields with before/after values and explicit
 presence bits. Before-state mismatches and checkpoint/effective-state mismatch
 are corruption, never compatibility fallback. Compaction runs under the existing
-session lock and publishes one atomic replacement; a failed replacement preserves
-the complete predecessor. Legacy snapshots are validated and compacted in memory;
-only an accepted mutation writes schema 2.
+session lock and publishes one atomic replacement. A failed replacement preserves
+the complete predecessor. Legacy snapshots are validated and compacted in memory.
+Only an accepted mutation writes schema 2.
 
 Retain up to 100 newest operations inside 2 MiB of encoded history. The byte cap
 wins and marks `horizon_shortened`; any removed history marks
 `older_history_compacted`. The whole sidecar, including checkpoint/effective state
 and bounded receipts, must fit 10 MiB. Machine producer state is independently
-limited to 1 MiB with its own revision; updates leave the human revision, retained
+limited to 1 MiB with its own revision. Updates leave the human revision, retained
 operations and receipts unchanged. This is a producer mutation foundation, not a
-second generic recording projection API; Task 1.2 owns the latter.
+second generic recording projection API. Task 1.2 owns the latter.
 
 Bridge `history_version=2` carries bounded `history_metadata` version 2:
 `base_revision`, `earliest_undoable_revision`, `retained_count`, `retained_bytes`,
@@ -83,7 +83,7 @@ decision under its key. Version 2 adds `groups`: at least eight per-entry change
 that differ only in their entry id fold into one `{before, after, ids}` record
 (templates carry no `entry_id`; it is restored from each id, and ids are sorted and
 unique). Readers accept both versions and replay them to identical state, digests
-and undo targets; a delta with no large group is still written as version 1, and a
+and undo targets. A delta with no large group is still written as version 1, and a
 build that predates version 2 shows the document read-only from its previous
 generation. A publication naming every line of an 8,192-entry recording stores about
 0.3 MB of history instead of exceeding the 2 MiB per-operation budget.
@@ -106,7 +106,7 @@ No Stage A speaker-library API, inference, model download or enrollment is assum
 
 The sole pure API is `recording_document_projection.project_recording_document(doc)`.
 It returns detached effective fields and SHA-256 digests. JSON hashing uses sorted
-keys and compact separators; source digests hash immutable original JSONL bytes.
+keys and compact separators. Source digests hash immutable original JSONL bytes.
 `project_events`, `scoped_names` and `confident_membership` are selectors within
 that same module, not independent consumer projections. Legacy diarization point
 and nearest-gap labels remain display evidence only, with unknown run/membership.
@@ -144,8 +144,8 @@ updates preserve human history/receipts and do not change human input identity.
 
 Assignments and selection use reserved validated metadata correction keys
 `__recording_voices_v1__` and `__selected_summary_v1__` in the actual schema-2
-checkpoint/delta stream. They participate in the same bounded undo horizon;
-there is no unbounded snapshot-history copy or second sidecar. These reserved
+checkpoint/delta stream. They participate in the same bounded undo horizon.
+There is no unbounded snapshot-history copy or second sidecar. These reserved
 records are never exposed as transcript entries. Receipt `request_digest` binds
 new operation intent; identical retries return the original receipt before stale
 guard/bundle revalidation. Reusing one ID for another intent or legacy operation
@@ -153,16 +153,16 @@ fails. Expired receipts return actual history/resync semantics. Unsupported or
 corrupt overlays stay intact and cannot be projected, selected or edited.
 
 Wire commands are `recording_voice_read`, `recording_voice_assign`,
-`recording_snapshot`, `recording_summary_select`; bridge capabilities add
+`recording_snapshot`, `recording_summary_select`. Bridge capabilities add
 `recording_voices_v1` and `recording_snapshot_v1`. Voice reads return
 `schema="recording_voices_v1"`, `recording_id`, `revision`, `source_sha256`,
 `effective_mapping`, `entry_overrides`, `mapping_digest`, `projection_digest`
 and the existing actual `history_metadata`. Assignment payloads use the keyword
-fields above plus `recording_id`; selection uses `recording_id`, `version_id`,
+fields above plus `recording_id`. Selection uses `recording_id`, `version_id`,
 `expected_revision`, `mutation_id`. The existing document pagination API includes
 `mapping_digest`, `projection_digest`, `input_digest`,
 `selected_summary_version_id`, `selected_summary_input_digest`,
-`selected_summary_stale`; Swift decodes and preserves these across pages.
+`selected_summary_stale`. Swift decodes and preserves these across pages.
 `recording_snapshot` returns only the snapshot's bounded identity
 (`recording_id`, `revision`, `source_digest`, `projection_digest`,
 `input_digest`, `mapping_digest` and the selected-summary fields), never the
@@ -176,18 +176,18 @@ Bundle producer contract: write the immutable bundle before selecting it, at
 regular-file path to SHA-256). IDs cannot contain path separators; symlinked
 roots/bundles/artifacts, escaped files, foreign recording/input, digest drift and
 stale expected revision fail without publication. At most 64 artifacts are
-accepted. The selection stores manifest/artifact identities and input digest; no
+accepted. The selection stores manifest/artifact identities and input digest. No
 original transcript, text export or summary is rewritten. Models13.1/13.2 produce
 bundles and consume these callable APIs. No generation implementation exists here.
 
 Remember OFF and per-confirmation OFF gate already-known decisions too; guessed
 references never enroll. Review, calibration/rebuild selectors use canonical
-scopes; matching accepts `corrected_origins=` and excludes exact or ambiguous
+scopes. Matching accepts `corrected_origins=` and excludes exact or ambiguous
 recording-origin references without deleting vectors or assigning a new owner.
 Legacy references lacking channel/run remain unknown. Protected active documents
 cannot be assigned through the archive mutation API: review retains that protection
 and reports canonical publication unavailable. A producer with no immutable
-run/segment/member identity cannot use the scoped mutation; later producer work
+run/segment/member identity cannot use the scoped mutation. Later producer work
 must supply the real provenance. No provisional Stage A methods are borrowed.
 
 ### Representative synthetic values

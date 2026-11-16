@@ -1,6 +1,6 @@
 # Testing Runbook
 
-How to run and reason about Scarecrow's tests. The suite is **hermetic** — it drives
+How to run and reason about Scarecrow's tests. The suite is **hermetic**. It drives
 the real audio→transcript pipeline through synthetic PCM and fakes only the neural RPC
 seam, so it validates the software (VAD, batching, capture hook, pause/resume, segment
 rotation, transcript schema) with **zero hardware, in seconds**. Hardware failure modes
@@ -25,16 +25,16 @@ It also restores the macOS Homebrew GLib loader fallback the app uses at startup
   files and will flake or abort on PortAudio/Metal teardown. Always go through the runner.
 - **Expected tail:** `<N> passed (<N> files)`, where N is the discovered file count.
   `SCARECROW_TEST_LIST=1 bash scripts/run_test_suite.sh` prints that list and runs nothing.
-- **Scheduling:** a sliding window keeps `SCARECROW_TEST_JOBS` files running; a freed slot
+- **Scheduling:** a sliding window keeps `SCARECROW_TEST_JOBS` files running. A freed slot
   starts the next file at once instead of waiting for the slowest file of a batch.
 - **Knobs:**
-  - `SCARECROW_TEST_JOBS=N` — cap concurrent files (default 8). E.g. `SCARECROW_TEST_JOBS=4 bash scripts/run_test_suite.sh`.
-  - Per-file timeout is 240 s (`SCARECROW_TEST_FILE_TIMEOUT_SECONDS`); a file exceeding it is killed and reported as `TIMEOUT`.
-  - `SCARECROW_TEST_TIMEOUT_SCALE=F` — multiplies every `tests.helpers.wait_until` deadline, for a loaded or slow host.
+  - `SCARECROW_TEST_JOBS=N`: cap concurrent files (default 8). E.g. `SCARECROW_TEST_JOBS=4 bash scripts/run_test_suite.sh`.
+  - Per-file timeout is 240 s (`SCARECROW_TEST_FILE_TIMEOUT_SECONDS`). A file exceeding it is killed and reported as `TIMEOUT`.
+  - `SCARECROW_TEST_TIMEOUT_SCALE=F`: multiplies every `tests.helpers.wait_until` deadline, for a loaded or slow host.
 - **Adding a test file:** name it `tests/test_*.py` and it is in the gate. To keep a file out,
-  add its path and a reason to `tests/suite_excludes.txt`; an exclude naming a missing file
+  add its path and a reason to `tests/suite_excludes.txt`. An exclude naming a missing file
   fails the run.
-- **Failures are never retried.** A flaky file fails the gate; fix the wait, don't rerun it.
+- **Failures are never retried.** A flaky file fails the gate. Fix the wait, don't rerun it.
 
 ### Shared helpers
 
@@ -60,7 +60,7 @@ uv run ruff format --check scarecrow/ tests/
 uv run vulture scarecrow/ vulture_whitelist.py --min-confidence=80 --ignore-names=inter_op_num_threads,intra_op_num_threads,log_severity_level
 ```
 
-Fast checks (ruff + vulture) run in the pre-commit hook; the full suite runs pre-push.
+Fast checks (ruff + vulture) run in the pre-commit hook. The full suite runs pre-push.
 Both hooks are headless. Screen-seizing verification (XCUITest, real-HID UI automation,
 screen capture) runs only at a major milestone (a release, an owner-qualification install,
 or a walkthrough), never per phase, commit, or push (README "Milestone verification", INV-12).
@@ -78,7 +78,7 @@ not use a sensitive file-name word, and must not contain a sensitive-shaped key
 identifiers the manifest names in `allowed_sensitive_keys`. Adding a pattern, a
 key or a file-name word is a deliberate manifest edit. A JSON file with an exact
 `files` hash entry is still checked against that hash.
-This is a path/provenance gate, not semantic speech or PII analysis; use a
+This is a path/provenance gate, not semantic speech or PII analysis. Use a
 dedicated secret scanner and human review for text content.
 
 ## Hermetic test inventory (in the gate)
@@ -101,13 +101,13 @@ clean run.
 The harness constructs actual native lifecycle, session, recorder/system writers,
 AEC, batching, transcriber and VAD owners. Synthetic InputStreams, aggregate
 handles, identity APM and content-keyed neural RPC replace only hardware/model
-boundaries. Drive production start/poll/pause/stop and bounded lifecycle outcomes;
-never open real hardware or run a neural model in the standing suite. The former
+boundaries. Drive production start/poll/pause/stop and bounded lifecycle outcomes.
+Never open real hardware or run a neural model in the standing suite. The former
 Textual harness, snapshots and layout tests are retired. Filename-compatible
-`test_app_*` and `test_audio_plane.py` suites now exercise native/shared owners;
-their retained safety assertions and runner registrations remain.
+`test_app_*` and `test_audio_plane.py` suites now exercise native/shared owners.
+Their retained safety assertions and runner registrations remain.
 
-The public maintenance CLI is 3.0.0; the native Mac marketing version remains 0.2.0.
+The public maintenance CLI is 3.0.0. The native Mac marketing version remains 0.2.0.
 `tests/test_tui_retirement.py` proves default CLI/help import no capture/model/session
 setup, and exercises the actual maintenance launcher/profile with synthetic
 executables. Textual is optional only for the standalone prototype:
@@ -128,12 +128,12 @@ build cache is touched by those tests.
 Tests that inspect Scarecrow source by path (decomposition budgets, slot and anchor guards,
 Python/Swift parity strings) read it through `tests/python_source.py`, the Python counterpart
 of `tests/mac_source.py`. A module is named by its path without `.py` and read whole, whether
-it is one file or a package split from one; a class check covers the class plus the mixins
+it is one file or a package split from one. A class check covers the class plus the mixins
 it inherits from its own module. A missing module raises instead of passing.
 
 ## Hardware / manual scripts (NOT in the gate)
 
-Human-run, on real hardware; they touch CoreAudio + mic TCC and never assert/fail, so they
+Human-run on real hardware, they touch CoreAudio + mic TCC and never assert/fail, so they
 are deliberately excluded from the pytest gate. Run with `.venv/bin/python scripts/<name>`.
 
 | Script | Purpose |
@@ -145,7 +145,7 @@ are deliberately excluded from the pytest gate. Run with `.venv/bin/python scrip
 | `scripts/repro_portaudio_reinit_kills_streams.py` | Repro: a PortAudio reinit kills open streams |
 
 Why these can't be hermetic: real CoreAudio + mic-permission (TCC) are required, and the
-aggregate path mints a fresh device UUID that forces a process-wide PortAudio reinit — the
+aggregate path mints a fresh device UUID that forces a process-wide PortAudio reinit: the
 exact behavior the gate must stay clear of.
 
 ## Corpus harvest (owner hardware step) — unblocks the efficacy scripts
@@ -160,16 +160,16 @@ SCARECROW_AEC_CAPTURE_CORPUS=true SCARECROW_DEBUG=1 open -b com.zerodelta.scarec
 
 - Each post-AEC frame is written to `.logs/aec-corpus/aec-corpus-<timestamp>.wav`
   (16 kHz mono, 16-bit PCM). A `.wav.tmp` that never renamed to `.wav` marks an
-  aborted/crashed session — ignore it; the analysis globs `*.wav` only.
+  aborted/crashed session. Ignore it: the analysis globs `*.wav` only.
 - Then **label** the clips (echo-present vs clean). That labeled corpus is the ground truth
   the efficacy scripts consume to measure how much AEC actually reduces the raw-mic echo
   propensity and to A/B VAD parameters.
 
 ## Troubleshooting
 
-- **A file aborts on import (Metal/MLX):** run via the suite runner, not bare `pytest` —
-  the runner isolates each file and avoids in-process Metal init in smoke tests.
+- **A file aborts on import (Metal/MLX):** run via the suite runner, not bare `pytest`.
+  The runner isolates each file and avoids in-process Metal init in smoke tests.
 - **`GLib`/WeasyPrint load error:** the runner sets `DYLD_FALLBACK_LIBRARY_PATH` to the
-  Homebrew lib dir on macOS; running a file outside the runner drops that fallback.
-- **A functional test flakes on timing:** you're almost certainly waiting on a real timer —
-  drive the native production seam and wait on its bounded outcome, per the harness notes above.
+  Homebrew lib dir on macOS. Running a file outside the runner drops that fallback.
+- **A functional test flakes on timing:** you're almost certainly waiting on a real timer.
+  Drive the native production seam and wait on its bounded outcome, per the harness notes above.

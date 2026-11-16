@@ -16,14 +16,14 @@ are separate boundaries.
 - `phone_import.json` binds session/manifest/assets/event counts/status; the root
   `.native-import-index.json` maps that identity to one committed directory.
   Exact receipt replay returns the same recording. Receipt-bound audio/events
-  changes are rejected; a missing index requires verified replay, not guessed repair.
+  changes are rejected. A missing index requires verified replay, not guessed repair.
 - Live composition and the outbox are nearby-only, including startup/retry.
   They do not upload, fetch or fall back through any other transport. Retain
-  bytes until exact receipts permit purge; do not infer delivery from an
+  bytes until exact receipts permit purge. Do not infer delivery from an
   attempted upload.
 - Library assets and directories are flushed before durable enrollment/intent
   retirement. Missing outbox entries can be reconstructed from verified library
-  assets. Lost receipts permit nearby replay without duplicate recordings; only
+  assets. Lost receipts permit nearby replay without duplicate recordings. Only
   an exact durable receipt permits phone purge. Terminal content rejection keeps
   local bytes and never selects another transport.
 
@@ -31,7 +31,7 @@ are separate boundaries.
 
 `verify_import_provenance` checks actual receipt/index/source assets before
 `RecordingDocumentStore.load_document` exposes an editable imported document.
-`project_recording_document` supplies effective transcript/annotation/voice state;
+`project_recording_document` supplies effective transcript/annotation/voice state.
 `apply_edits`/`undo` and runtime `recording_read`, `recording_edit`, `recording_undo`
 use revision/source anchors and idempotent mutation receipts. Individual edits
 carry the entry's expected digest. Future edits/exports consume this effective
@@ -46,19 +46,19 @@ or Python canonical-manifest parity claim.
 
 Before local Recordings refresh (startup/reconfigure included), completed-import
 repair verifies receipt/index/assets and the reserved import owner/phase/token.
-Cold recovery requires a demonstrably absent PID with valid create-time evidence;
-live/reused/unknown ownership, foreign/unreadable/changed markers and pending
+Cold recovery requires a demonstrably absent PID with valid create-time evidence.
+Live/reused/unknown ownership, foreign/unreadable/changed markers and pending
 processing/decision evidence stay protected. Replay can clear its own exact token.
-Catalog reads remain pure; marker repair does not admit processing.
+Catalog reads remain pure. Marker repair does not admit processing.
 
 ## Synthetic contract tests
 
 The immutable shared JSON fixture contains eight invented PCM samples and
 fictional Unicode/timed events. Its illustrative `fictional-paper-crane` ID is
-not a production session UUID. Shared/standalone tests use that pinned envelope;
-actual phone/Mac integration tests construct production Swift envelopes with
+not a production session UUID. Shared/standalone tests use that pinned envelope.
+Actual phone/Mac integration tests construct production Swift envelopes with
 `00000000-0000-4000-8000-0000000000e2` and the **same exact raw source bytes**.
-The Python probe receives the UUID and manifest digest produced by Swift; it
+The Python probe receives the UUID and manifest digest produced by Swift. It
 never manufactures canonical manifests or treats the illustrative receipt as
 production importer output. Its standalone self-test precedes native execution.
 Child launches pin source-root interpreter/imports and synthetic scratch, bound
@@ -69,17 +69,17 @@ output/time, terminate/reap children and verify production module file locations
 After separate installation/device authorization, use a short fictional clip with
 both apps foreground and already paired. Install the required Apple Speech assets
 before testing offline finalization. Unavailable/incomplete speech stays local
-with incomplete/recovery feedback; a failed save retains a pending notice and
+with incomplete/recovery feedback. A failed save retains a pending notice and
 retryable bytes rather than claiming a complete transferable recording.
 
 1. Save offline, restart iPhone, and verify the saved transcript/source survive.
-   Exercise incomplete/local-only and proven-closed pending-save retry; verify
+   Exercise incomplete/local-only and proven-closed pending-save retry. Verify
    another capture is admitted only when microphone ownership is safe.
 2. Restore nearby connectivity, transfer, and compare exact receipt/source
    identities. Lose a receipt, retry/relaunch and verify one Mac directory and
    unchanged phone source until exact receipt acknowledgement permits purge.
 3. Open a cold Mac with no paired phone/replay required. A verified completed
-   import becomes readable after safe marker repair; protected live/foreign/
+   import becomes readable after safe marker repair. Protected live/foreign/
    unknown/pending-decision evidence remains untouched. Open its transcript in
    Recordings and verify readable text.
 
@@ -97,4 +97,4 @@ Imported recordings must not be sent naively through local-capture Recover.
 Automatic GPU processing, model choice, on-device speaker ID, result return,
 background/ActivityKit, v3 resumable packages and cloud consumer enrollment remain
 deferred. Rollback retains every pending intent/source byte and its compatible
-reader; never downgrade away recovery support while pending intents remain.
+reader. Never downgrade away recovery support while pending intents remain.

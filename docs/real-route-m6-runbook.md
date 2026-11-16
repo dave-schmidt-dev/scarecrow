@@ -3,7 +3,7 @@
 The attended run that decides whether per-app system-audio filtering is real enough
 to open the gate (plan: `docs/real-route-plan.md`, M6). About 90 minutes, plus 65 for
 step 14 if the short-segment launch below does not take. The recordings go into your
-library. Nothing here opens the gate on `main`; M7 is a separate owner-authored commit.
+library. Nothing here opens the gate on `main`. M7 is a separate owner-authored commit.
 
 ## 0. Before you start
 

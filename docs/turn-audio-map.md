@@ -32,7 +32,7 @@ support asset and its bounded provenance sidecar:
 | `capture_gain.json` | optional callback-captured gain sidecar for raw microphone archive assets, with coalesced gain spans bound to confirmed written frames |
 
 A recording missing the registry or journal (older, imported, interrupted
-before the journal started) yields `available: false` with a `reason`; no
+before the journal started) yields `available: false` with a `reason`. No
 position is offered and nothing else about that recording changes.
 
 ## Coordinates
@@ -65,11 +65,11 @@ effective gain spans bound to confirmed written frames for each completed mic as
   - Replay gates, player pipelines, and exports remain raw PCM.
 - **Fail-closed & compatibility**:
   - System audio and AEC support assets are never boosted.
-  - Recordings missing `capture_gain.json` stay unknown (unboosted); unity or
+  - Recordings missing `capture_gain.json` stay unknown (unboosted). Unity or
     current config is never inferred.
   - Malformed, non-finite, or registry-mismatched metadata refuses boosting.
   - Sidecar entries bind the full terminal registry asset digest, including capture
-    contexts and extent; a new epoch with the same frame count cannot reuse them.
+    contexts and extent. A new epoch with the same frame count cannot reuse them.
   - No client upgrade order is required: old readers ignore the optional sidecar,
     and new readers accept old recordings without it. The strict v1 span schemas
     and speech-stack client protocol are unchanged.
@@ -93,7 +93,7 @@ gaps:                [{source, bucket, start_s, duration_s, bounds, located,
                        ranges, unlocated, ranges_rejected, ranges_truncated}]
 ```
 
-- `turn_id` is the journal key (`line-<n>`); `entry_id` is the document and
+- `turn_id` is the journal key (`line-<n>`). `entry_id` is the document and
   speaker-journal id of the same line (`line_<n>`).
 - `status`: `exact` (every frame of the turn is located), `partial` (some
   frames are located, the rest are in `unlocated`), `unlocated` (none).
@@ -128,7 +128,7 @@ gaps:                [{source, bucket, start_s, duration_s, bounds, located,
 2. The AEC sidecar records callback extents before DSP queue admission.
    Provenance-ledger queue overflow or missing callback provenance latches the
    support asset unavailable. A recorded `dsp_queue_drop` alone retains successful
-   frames mapped through their individual acknowledged writer tickets; its
+   frames mapped through their individual acknowledged writer tickets. Its
    missing resampled-output count remains unknown. PortAudio overflow likewise
    records an unknown missing input length. The exact integer rate ratio does
    not estimate output for dropped input. Epochs, muted-zero frames, resampler
@@ -136,7 +136,7 @@ gaps:                [{source, bucket, start_s, duration_s, bounds, located,
    writer, digest or registry failure prevents qualification. These source and
    synthetic contracts do not establish physical hardware qualification.
 3. Recordings made before host-clock stamping carry no monotonic bounds, so
-   their located spans are `partial` availability in the registry sense; the
+   their located spans are `partial` availability in the registry sense. The
    map still places their frames. Newer recordings stamp every raw callback
    (see "Host-clock alignment" below), so their writer acknowledgements are
    `available` and can pass the stricter post-stop reconciliation gate
@@ -183,7 +183,7 @@ one constant Mic/System offset, qualified only for one unsegmented asset per
 source, no anchor jump over 100 ms, and Mic and System within 20 ms of each
 other at every anchor (both may drift from the host clock together).
 
-A recording without the file (all older ones) reads exactly as before; a
+A recording without the file (all older ones) reads exactly as before. A
 malformed or mismatched file is refused (`ArchiveSpanError`), never guessed
 around. Live-device accuracy is not yet qualified on hardware.
 
@@ -208,7 +208,7 @@ human vouched for.
 - Without `--use-owner-library` the gate does not read the enrolled voices, so
   roster members bind in first-unbound order: it scores clustering, not
   matching against enrolled voices.
-- It needs the speech-stack embedder; the logic is tested with synthetic voices.
+- It needs the speech-stack embedder. The logic is tested with synthetic voices.
 - A recording whose archive cannot be located (older than the span registry,
   such as the 2026-10-12 retest) is `BLOCKED` with `archive_spans_unavailable`,
   but the report still gives its `ground_truth` counts (`human_labeled_lines`,

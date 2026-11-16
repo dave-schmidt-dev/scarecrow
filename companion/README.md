@@ -13,7 +13,7 @@ open "companion/build/Scarecrow Companion.app"
 ```
 
 `ENTITLEMENT_VARIANT=no-audio-entitlement` selects the C9 ablation. A Developer
-ID identity may be passed with `SIGN_IDENTITY`; no identity or Team ID is stored
+ID identity may be passed with `SIGN_IDENTITY`. No identity or Team ID is stored
 in this repository.
 
 ## Launch topologies
@@ -39,12 +39,12 @@ The companion reports microphone authorization directly. There is no public
 preflight result for Core Audio Process Tap permission: the bridge creates a
 private tap-only aggregate device, runs a bounded Core Audio input IOProc, and
 calculates RMS from delivered frames before deterministic teardown. `sysaudio:
-granted` requires those observed frames to be non-silent; no delivered frames
+granted` requires those observed frames to be non-silent. No delivered frames
 or silent playback is `unknown`. Creation success alone is never consent.
 
 Both capture stubs emit the same health-line contract, including `tap_api_status`
 (the native `CaptureHelper` reports the real Core Audio `OSStatus`; the Python
-stub reports `0` on a created tap). The status is diagnostic only — as above, the
+stub reports `0` on a created tap). The status is diagnostic only. As above, the
 consent signal is non-silent frames, never the API status.
 
 ## Target-Mac limitation

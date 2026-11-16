@@ -20,9 +20,9 @@ not current callers or current enforcement claims.
 
 This is a **migration contract**. Phase 5 now routes terminal capture close
 through the shared coordinator/executor and gives downstream work a finalized
-artifact boundary; later phases still migrate every capture mutation behind
+artifact boundary. Later phases still migrate every capture mutation behind
 that authority.
-The source citations below inventory behavior present today; every statement
+The source citations below inventory behavior present today. Every statement
 labelled **Required** specifies work for a later implementation batch. Passing
 the static contract tests proves only that this document remains complete. It
 does not prove hardware behavior, installation, deployment, or owner acceptance.
@@ -30,8 +30,8 @@ does not prove hardware behavior, installation, deployment, or owner acceptance.
 The required singular lifecycle owner is `RuntimeCoordinator`. It alone admits
 capture lifecycle operations, allocates their operation IDs and generations,
 issues and retires leases, and publishes their terminal outcome. The concrete
-`ScarecrowHeadlessCaptureOwner` remains the resource executor behind that owner;
-it must not become a second command or generation owner. This extends the
+`ScarecrowHeadlessCaptureOwner` remains the resource executor behind that owner.
+It must not become a second command or generation owner. This extends the
 existing separation between `RuntimeCoordinator._dispatch_validated` and
 `ScarecrowHeadlessCaptureOwner` (`scarecrow/native_runtime.py::RuntimeCoordinator._dispatch_validated`,
 `scarecrow/native_runtime.py::ScarecrowHeadlessCaptureOwner`).
@@ -42,7 +42,7 @@ existing separation between `RuntimeCoordinator._dispatch_validated` and
 for sessions, raw recorders, aggregate-fed system writers, AEC instances, the
 single mic+tap aggregate, batches, and device adapters. It does not own any
 resource or lifecycle state and it does not move construction to another
-thread. The TUI and headless owner both consume the bundle; legacy individual
+thread. The TUI and headless owner both consume the bundle. Legacy individual
 factory keyword arguments remain compatibility overlays while callers migrate.
 
 The bundle is the hardware-free test boundary: a test supplies sentinels for
@@ -95,7 +95,7 @@ read-only diagnostic view may expose the owner's current generation.
 admission time, deadline, state (`preparing`, `committing`, `rolling-back`, or
 `quarantined`), and the exact resources it owns. Lease acquisition and release
 are owner-only. Resource executors receive a lease token and may report against
-it; they cannot transfer, renew, or release authority. The current `WriterLease`
+it. They cannot transfer, renew, or release authority. The current `WriterLease`
 is owner-name-bound rather than operation-ID-bound (`scarecrow/native_runtime.py::WriterLease.acquire`;
 `scarecrow/native_runtime.py::WriterLease.release`), so it is a compatibility
 boundary, not the required lease implementation.
@@ -139,12 +139,12 @@ On build failure, stale completion, cancellation, partial commit exception, or
 deadline, rollback stops every prepared-but-uncommitted resource and preserves
 the last good live graph where possible. If old resources were already stopped,
 rollback must enter a named degraded state rather than claim restoration.
-Discard and cleanup never roll back to recording after terminal intent; they
+Discard and cleanup never roll back to recording after terminal intent. They
 continue fail-safe teardown and preserve the `.active` marker until directory
 movement and downstream ownership are safe. Current cleanup logs and continues
 after individual step failures (`scarecrow/app.py::ScarecrowApp.cleanup_after_exit`),
 while current stale rebuild cleanup uses `_discard_resources`
-(`scarecrow/app.py::ScarecrowApp._discard_resources`); neither alone is the
+(`scarecrow/app.py::ScarecrowApp._discard_resources`). Neither alone is the
 required atomic transaction.
 
 ### In-flight deadline and quarantine
@@ -155,12 +155,12 @@ future result, event wait, or hardware call on the Textual loop. At deadline the
 owner marks the lease expired, advances the generation, blocks its commit, and
 moves any resource whose stopped/closed state cannot be proven into quarantine.
 Quarantined resources are never reused, installed, or treated as closed. A
-bounded reaper may retry teardown away from the UI loop; process exit remains
+bounded reaper may retry teardown away from the UI loop. Process exit remains
 fail-closed if durable writer closure cannot be proven. Existing bounded waits
 include rotation polling and executor/transcriber shutdown
 (`scarecrow/app.py::ScarecrowApp._poll_rotation_flush`;
 `scarecrow/native_runtime.py::RuntimeCoordinator.dispatch_operation`).
-Terminal close is serialized by the coordinator and executor; unresolved
+The coordinator and executor serialize terminal close. Unresolved
 lifecycle leases still use the existing bounded quarantine path.
 
 ## Required shutdown and re-entrancy
@@ -181,7 +181,7 @@ release are owned by the native coordinator and executor
 `scarecrow/capture_executor.py::CaptureExecutor._run_terminal`).
 
 `discard-quit` follows the same hardware closure prefix but skips transcript
-flush, metrics, and end-header; it may rename only after closure. If rename
+flush, metrics, and end-header. It may rename only after closure. If rename
 fails, the session remains protected and the failure is visible. This preserves
 the current intent documented by `scarecrow/app.py::ScarecrowApp._execute_discard_quit`
 without claiming it already has lease enforcement.
@@ -191,15 +191,15 @@ without claiming it already has lease enforcement.
 **Required.** Repeating the same request with the same operation ID joins the
 existing operation and returns its recorded outcome. Reusing an operation ID
 with different parameters is rejected visibly. A second cleanup, discard, or
-shutdown request joins the terminal operation; it cannot stop or rename twice.
+shutdown request joins the terminal operation. It cannot stop or rename twice.
 A rebuild request while another exclusive lease is active is rejected as busy,
 or an equivalent topology observation is coalesced without a new generation.
 Callbacks for stale, unknown, expired, or quarantined leases may only clean up
-their own prepared resources and publish a stale outcome; they cannot mutate
+their own prepared resources and publish a stale outcome. They cannot mutate
 live state. The coordinator's terminal handle table and executor terminal join
 guard (`scarecrow/native_runtime.py::RuntimeCoordinator.dispatch_operation`;
 `scarecrow/capture_executor.py::CaptureExecutor._run_terminal`) enforce this
-for terminal operations; non-terminal capture work uses the same lifecycle
+for terminal operations. Non-terminal capture work uses the same lifecycle
 admission and owner-issued token.
 
 ## Compatibility boundaries

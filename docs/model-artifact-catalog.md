@@ -4,7 +4,7 @@ Status: `provisional_metadata_incomplete`; schema version 1. Main-selected artif
 
 ## Evidence and pinned sources
 
-The JSON transcribes the supplied verified publisher fixtures, preserving all 22 listed files exactly. Each repository's `source` applies to all its metadata and file rows; the top-level `access_date` applies to every repository: **2026-10-02**. No new source fetch or asset read was performed for this candidate.
+The JSON transcribes the supplied verified publisher fixtures, preserving all 22 listed files exactly. Each repository's `source` applies to all its metadata and file rows. The top-level `access_date` applies to every repository: **2026-10-02**. No new source fetch or asset read was performed for this candidate.
 
 | Repository | Pinned originating metadata source | Access date | Listed files |
 | --- | --- | --- | --- |
@@ -17,7 +17,7 @@ Scope and unresolved local-derivative facts come from Main's supplied metadata b
 
 ## File classification and limits
 
-These classifications describe candidate purpose only; they do not qualify a minimal runtime subset. They inherit the corresponding pinned source URL and access date above. File objects remain exact publisher records in JSON.
+These classifications describe candidate purpose only. They do not qualify a minimal runtime subset. They inherit the corresponding pinned source URL and access date above. File objects remain exact publisher records in JSON.
 
 | Repository | Documentation / repository metadata | Artifact candidates |
 | --- | --- | --- |
@@ -26,9 +26,9 @@ These classifications describe candidate purpose only; they do not qualify a min
 | `mlx-community/parakeet-tdt-1.1b` | `.gitattributes`, `README.md` | `config.json`, `model.safetensors`, `tokenizer.model`, `tokenizer.vocab`, `vocab.txt` |
 | `google/gemma-4-26B-A4B-it-qat-q4_0-gguf` | `.gitattributes`, `README.md` | `gemma-4-26B-it-mmproj.gguf`, `gemma-4-26B_q4_0-it.gguf` |
 
-`git_blob_id` is a distinct SHA1 Git identity, never a substitute for `publisher_lfs_sha256`. Missing publisher SHA256 values remain null and incomplete. The observed `private=false`, `gated=false`, and `disabled=false` establish only anonymous metadata access on the cited date, not file delivery or license acceptance. License identifiers are copied metadata; `license_accepted=false` records no acceptance, and `delivery_access="unknown"` records no delivery qualification.
+`git_blob_id` is a distinct SHA1 Git identity, never a substitute for `publisher_lfs_sha256`. Missing publisher SHA256 values remain null and incomplete. The observed `private=false`, `gated=false`, and `disabled=false` establish only anonymous metadata access on the cited date, not file delivery or license acceptance. License identifiers are copied metadata. `license_accepted=false` records no acceptance, and `delivery_access="unknown"` records no delivery qualification.
 
-Both MLX `conversion_source_revision` values remain null; the NVIDIA publisher revision does not establish the conversion's source revision. All `required_file_subset` values remain null and runtime compatibility remains unknown. The repaired GGUF remains a separate **LOCAL** derivative with null identity, public revision, size, hashes, and provenance, and `equivalence="unverified"`; no public artifact is asserted equivalent.
+Both MLX `conversion_source_revision` values remain null. The NVIDIA publisher revision does not establish the conversion's source revision. All `required_file_subset` values remain null and runtime compatibility remains unknown. The repaired GGUF remains a separate **LOCAL** derivative with null identity, public revision, size, hashes, and provenance, and `equivalence="unverified"`. No public artifact is asserted equivalent.
 
 ## Unresolved admission blockers
 
@@ -41,7 +41,7 @@ Both MLX `conversion_source_revision` values remain null; the NVIDIA publisher r
 - Delivery access and license acceptance checks.
 - Task 12.2 acceptance.
 
-Metadata disagreements fail closed; missing facts are never inferred. Task 16.1 real-artifact admission must reject this incomplete catalog until the complete exact catalog receives Main acceptance. Main may separately bind fixture-only downloader behavior without accepting this catalog. No fictional fixture artifact is inserted among public rows. This candidate authorizes no acquisition, model swap, loading, license acceptance, credentials access, or private processing/live capture.
+Metadata disagreements fail closed. Missing facts are never inferred. Task 16.1 real-artifact admission must reject this incomplete catalog until the complete exact catalog receives Main acceptance. Main may separately bind fixture-only downloader behavior without accepting this catalog. No fictional fixture artifact is inserted among public rows. This candidate authorizes no acquisition, model swap, loading, license acceptance, credentials access, or private processing/live capture.
 
 ## Canonical content digest
 

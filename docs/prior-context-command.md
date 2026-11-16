@@ -13,7 +13,7 @@ The Mac shows the feature only when the hello acknowledgement lists
   socket reader thread, allowed during capture).
 - Every request carries `action`: `suggest`, `decide`, `list` or `remove`.
 - `address` (optional) names a completed recording. When absent, the command
-  targets the recording being captured (`RECORDING` or `PAUSED`); with no
+  targets the recording being captured (`RECORDING` or `PAUSED`). With no
   capture and no address it fails with `invalid_state`.
 - Suggestion scans have a 3 s deadline (`library.SCAN_DEADLINE`). A scan that
   hits it returns what it has with `complete: false`.
@@ -45,9 +45,9 @@ LinkRow {
 ```
 
 `address`, `title` and `date` are hints captured at decision time and
-refreshed on read; the link itself is keyed on `target_key`, so renames do
+refreshed on read. The link itself is keyed on `target_key`, so renames do
 not break it. `available` is false for a trashed, moving, missing or
-unfinished recording; such a link is kept but contributes nothing to prompts.
+unfinished recording. Such a link is kept but contributes nothing to prompts.
 
 ## Actions
 
@@ -81,7 +81,7 @@ Rules:
 ## Errors
 
 Failures use the existing response frame (`ok: false`, `error_code` from
-`RuntimeErrorCode`, `error` text). No new error code is added; the `error`
+`RuntimeErrorCode`, `error` text). No new error code is added. The `error`
 text starts with the store reason shown in brackets.
 
 | `error_code` | when |
@@ -101,10 +101,10 @@ Reads never fail on a corrupt or oversized sidecar: they report no links.
   at admission time (8,000 chars or 10% of the window, whole links dropped
   from the end). `SCARECROW_PRIOR_CONTEXT_POSTSTOP_MAX_CHARS` can lower the
   character cap. Evidence stores the configured budget and actual rendered
-  characters. A link change after admission affects only the next admission;
-  recovery reuses the frozen text.
+  characters. A link change after admission affects only the next admission.
+  Recovery reuses the frozen text.
 - Live: the scheduler rereads `prior_context.json` when it changes and
   appends a 2,400-char default block (decisions and open tasks, no excerpts;
   hard ceiling 12 KiB) to every live system prompt. The bounded
-  `SCARECROW_PRIOR_CONTEXT_LIVE_MAX_CHARS` setting can tune the limit; a
+  `SCARECROW_PRIOR_CONTEXT_LIVE_MAX_CHARS` setting can tune the limit. A
   change triggers one context rebase.

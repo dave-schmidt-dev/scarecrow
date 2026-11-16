@@ -11,13 +11,13 @@ model. The embedding model remains `pyannote/wespeaker-voxceleb-resnet34-LM`.
 
 The schema-1 matcher normalizes embeddings and takes the highest cosine score
 across each person's references. The default high and low thresholds are 0.70
-and 0.55; these scores are not probabilities. Different live recognition paths
+and 0.55. These scores are not probabilities. Different live recognition paths
 can impose additional requirements. More references can improve coverage but
 can also increase wrong-person matches, so count alone is not a quality measure.
 
 The per-person storage ceiling is 64 references. This is a resource bound, not an
 enrollment target. Legacy admission evicts the most redundant older reference
-only at that ceiling; schema-2 exact-reference admission refuses when full.
+only at that ceiling. Schema-2 exact-reference admission refuses when full.
 Writers must use `SpeakerLibrary.commit` to reload, mutate and atomically save
 under the library lock. Do not replace a newer library with a stale snapshot.
 An older running backend must be refreshed before publishing a library that
@@ -51,7 +51,7 @@ which evaluate 10, 30 and 60 seconds of speech with one- and three-segment
 enrollment. NIST specifies evaluation conditions, not a universal optimum.
 [WeSpeaker's model guidance](https://github.com/wenet-e2e/wespeaker/blob/master/docs/pretrained.md)
 notes that LM models can perform better on longer audio, for example over three
-seconds; it does not prescribe reference count or total enrollment duration.
+seconds. It does not prescribe reference count or total enrollment duration.
 The earlier five- and ten-reference recommendations have no validated basis.
 
 ## Current local enrollment procedure
@@ -68,7 +68,7 @@ feature. A named speaker alone does not prove every labeled turn is correct.
    or inspecting their scores. Never enroll evaluation excerpts accidentally.
 3. Decode locally, check sample boundaries and audio quality, and extract finite
    256-dimensional embeddings with the compatible cached model. Retain only
-   necessary provenance and vectors; avoid copying sensitive audio/transcripts.
+   necessary provenance and vectors. Avoid copying sensitive audio/transcripts.
 4. Compare the existing and proposed libraries on the same test excerpts. Check
    correct suggestions, rejections and wrong-person matches. Flag reference
    conflicts for review instead of silently relabeling or importing them.
@@ -84,13 +84,13 @@ known-speaker test also cannot establish unknown-speaker rejection performance.
 Offline checks establish import and matching behavior on those fixtures. They
 do not establish live diarization accuracy, overlap handling or recognition in
 a fresh meeting. Fresh-call verification remains outstanding for this rollout.
-The present collection still needs additional reviewed coverage for two people;
-that reflects the selection performed, not all available labeled speech.
+The present collection still needs additional reviewed coverage for two people.
+That reflects the selection performed, not all available labeled speech.
 
 Personal inventory, exact recording provenance and validation receipts remain
 in local ignored records. Do not publish voiceprints or sensitive call details
 in source documentation. Label Studio corrections remain useful evaluation
-data; no further manual labeling is required unless an ambiguity needs review.
+data. No further manual labeling is required unless an ambiguity needs review.
 
 ## Planned native management tools
 
