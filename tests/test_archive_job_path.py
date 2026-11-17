@@ -31,7 +31,7 @@ VOCAB += ["review", "next", "week", "while", "engineering", "finishes", "migrati
 
 
 def recording_sized(session, events=300):
-    """Write a synthetic transcript whose snapshot is just under the 1 MiB cap."""
+    """Write a synthetic transcript; 300 events stay under 1 MiB, 400 pass it."""
     rng = random.Random(7)
     lines = []
     for index in range(events):
@@ -291,7 +291,8 @@ def test_admission_capacity_reason_reaches_the_bridge(tmp_path, monkeypatch, cap
         runtime.shutdown()
 
 
-def test_input_cap_still_rejects_oversized_snapshot(tmp_path):
+def test_input_cap_still_rejects_oversized_snapshot(tmp_path, monkeypatch):
+    monkeypatch.setattr(archive_requests, "MAX_ARCHIVE_INPUT_BYTES", 1_048_576)
     runtime, _capture, session = fixture(tmp_path)
     recording_sized(session, events=400)
     try:
@@ -301,6 +302,50 @@ def test_input_cap_still_rejects_oversized_snapshot(tmp_path):
         )
         reply = command(runtime, "recording_report_submit", request(runtime, session))
         assert reply.error == "archive_input_capacity"
+    finally:
+        runtime.shutdown()
+
+
+def test_input_cap_rejects_an_intent_over_the_value_limit(tmp_path, monkeypatch):
+    from scarecrow.native_runtime import archive_component_jobs
+
+    monkeypatch.setattr(archive_component_jobs, "MAX_VALUE_BYTES", 1_048_576)
+    runtime, _capture, session = fixture(tmp_path)
+    recording_sized(session, events=400)
+    try:
+        reply = command(runtime, "recording_report_submit", request(runtime, session))
+        assert reply.error == "archive_input_capacity"
+        assert not runtime._archive_jobs
+    finally:
+        runtime.shutdown()
+
+
+def test_title_runs_on_a_snapshot_past_one_mebibyte(tmp_path, model):
+    """Regression: a 75-minute call (1.4 MiB snapshot) was refused a title."""
+    children = []
+    runtime, session = runtime_with_child(tmp_path, children)
+    recording_sized(session, events=400)
+    snapshot = runtime.document_store.snapshot_for_job(session.name, 0)
+    assert len(snapshot.canonical_json) > 1_048_576
+    model["llm"] = FakeLlama('{"title": "Quarterly Budget Review Plan"}')
+    try:
+        runtime.admit_archive_job(
+            recording_id=session.name,
+            expected_revision=0,
+            intent_id="title-long",
+            kind="title",
+            system="Return one descriptive local title.",
+            template={"title_contract": 1, "date": "2026-11-16"},
+            expected_source_sha256=snapshot["source_digest"],
+            expected_projection_digest=snapshot.projection_digest,
+        )
+        runtime.start_archive_job("title-long")
+        status = terminal_job(runtime, "title-long")
+        assert status["state"] == "completed", status["error"]
+        result = json.loads(Path(status["result_path"]).read_text())
+        assert result["title"]["display_title"] == (
+            "2026-11-16 Quarterly Budget Review Plan"
+        )
     finally:
         runtime.shutdown()
 

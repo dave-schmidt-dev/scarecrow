@@ -15,6 +15,13 @@ log = logging.getLogger("scarecrow.native_runtime.archive_jobs")
 # The llama.cpp context ceiling an archive child may allocate.
 MAX_ARCHIVE_CONTEXT = 131072
 
+# The largest canonical snapshot an archive intent may freeze. Word timings make
+# a snapshot several times larger than its prompt: a 2.2 MiB two-hour class
+# builds a 45k-token title prompt. The built-prompt context gate bounds what the
+# model sees; this cap only keeps the frozen intent under the 8 MiB value limit
+# that ``intent.json`` is read back with.
+MAX_ARCHIVE_INPUT_BYTES = 6 * 1024 * 1024
+
 # Bounded reason codes that may leave the runtime. Exception text never does:
 # it can quote transcript content or carry unbounded positions and paths.
 FAILURE_CODES = frozenset(

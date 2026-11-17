@@ -12,7 +12,7 @@ import threading
 from scarecrow.archive_model_worker import create_archive_child
 from scarecrow.session_layout import ARCHIVE_JOBS
 from scarecrow.summarizer.backends import GenerationSettings, SummaryJob
-from scarecrow.summarizer.requests import canonical, digest, safe_id
+from scarecrow.summarizer.requests import MAX_VALUE_BYTES, canonical, digest, safe_id
 from scarecrow.summarizer.versions import _read_regular, _write_exclusive
 
 from . import archive_requests as requests
@@ -133,7 +133,7 @@ class ArchiveComponentJobsMixin(ArchiveComponentJobRunnerMixin):
         doc = self.document_store.load_document(recording_id)
         if doc.is_read_only or doc.has_conflict:
             raise ValueError("archive_source_unavailable")
-        if len(snapshot.canonical_json) > 1048576:
+        if len(snapshot.canonical_json) > requests.MAX_ARCHIVE_INPUT_BYTES:
             raise ValueError("archive_input_capacity")
         self._register_archive_source(recording_id, value)
         job = self._archive_job_binding(recording_id, kind)
@@ -162,6 +162,8 @@ class ArchiveComponentJobsMixin(ArchiveComponentJobRunnerMixin):
             context_size or requests.MAX_ARCHIVE_CONTEXT,
         )
         raw = canonical(frozen)
+        if len(raw) > MAX_VALUE_BYTES:
+            raise ValueError("archive_input_capacity")
         return self._register_archive_job_intent(recording_id, intent_id, raw, _permit)
 
     def _register_archive_job_intent(self, recording_id, intent_id, raw, permit):
