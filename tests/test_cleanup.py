@@ -568,15 +568,23 @@ def _short_cleanup_recording(root: Path, layout: str) -> Path:
 
 
 @pytest.mark.parametrize("suffix", [".incomplete", ".partial", ".tmp"])
-@pytest.mark.parametrize("layout", ["flat", "hidden"], ids=["root", "nested"])
+@pytest.mark.parametrize(
+    ("layout", "leaf"),
+    [
+        pytest.param("flat", "audio.wav", id="flat-root-audio"),
+        pytest.param("hidden", "audio.wav", id="hidden-root-audio"),
+        pytest.param(
+            "hidden", ".scarecrow/archive_turn_spans.jsonl", id="hidden-nested-archive"
+        ),
+    ],
+)
 @pytest.mark.parametrize("force", [False, True], ids=["normal", "forced"])
 def test_discard_refuses_staging_files(
-    tmp_path: Path, suffix: str, layout: str, force: bool
+    tmp_path: Path, suffix: str, layout: str, leaf: str, force: bool
 ) -> None:
     session = _short_cleanup_recording(tmp_path, layout)
     discarded = tmp_path / ".discarded"
     discarded.mkdir()
-    leaf = "chunk.wav" if layout == "flat" else ".scarecrow/archive_turn_spans.jsonl"
     staging = session / f"{leaf}{suffix}"
     staging.write_bytes(b"unfinished")
 
