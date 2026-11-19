@@ -15,6 +15,8 @@ from datetime import date
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+
 # Mirror the import mechanism from test_report.py
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT / "scripts"))
@@ -24,6 +26,7 @@ from report import find_sessions, session_is_live  # noqa: E402
 
 import scarecrow.session as _scarecrow_session  # noqa: E402
 from scarecrow.session import Session  # noqa: E402
+from tests._session_layout_support import make_recording, write_transcript  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # INV-5 has ONE definition, in scarecrow.session — report.py (and
@@ -554,3 +557,56 @@ def test_discard_refuses_a_trash_quarantined_recording(tmp_path: Path) -> None:
     reason = cleanup_script.discard_session(tmp_path, session, force=True)
     assert reason is not None and "quarantined" in reason
     assert session.is_dir()
+
+
+def _short_cleanup_recording(root: Path, layout: str) -> Path:
+    if layout == "flat":
+        return _make_session(root)
+    session = make_recording(root, layout, _SESSION_NAME)
+    write_transcript(session)
+    return session
+
+
+@pytest.mark.parametrize("suffix", [".incomplete", ".partial", ".tmp"])
+@pytest.mark.parametrize(
+    ("layout", "leaf"),
+    [
+        pytest.param("flat", "audio.wav", id="flat-root-audio"),
+        pytest.param("hidden", "audio.wav", id="hidden-root-audio"),
+        pytest.param(
+            "hidden", ".scarecrow/archive_turn_spans.jsonl", id="hidden-nested-archive"
+        ),
+    ],
+)
+@pytest.mark.parametrize("force", [False, True], ids=["normal", "forced"])
+def test_discard_refuses_staging_files(
+    tmp_path: Path, suffix: str, layout: str, leaf: str, force: bool
+) -> None:
+    session = _short_cleanup_recording(tmp_path, layout)
+    discarded = tmp_path / ".discarded"
+    discarded.mkdir()
+    staging = session / f"{leaf}{suffix}"
+    staging.write_bytes(b"unfinished")
+
+    protection = cleanup_script.cleanup_protection(session, force=True)
+    reason = cleanup_script.discard_session(tmp_path, session, force=force)
+
+    assert reason is not None and "staging files present" in reason
+    assert protection is not None and "staging files present" in protection
+    assert protection in reason
+    assert session.is_dir()
+    assert staging.is_file()
+    assert not (discarded / session.name).exists()
+
+
+@pytest.mark.parametrize("layout", ["flat", "hidden"])
+def test_discard_moves_short_recording_without_staging_files(
+    tmp_path: Path, layout: str
+) -> None:
+    session = _short_cleanup_recording(tmp_path, layout)
+    discarded = tmp_path / ".discarded"
+    discarded.mkdir()
+
+    assert cleanup_script.discard_session(tmp_path, session, force=False) is None
+    assert not session.exists()
+    assert (discarded / session.name / "transcript.jsonl").is_file()

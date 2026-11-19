@@ -1,8 +1,8 @@
-"""Fresh-recording audio compaction triggers for the native runtime.
+"""Launch and post-recording audio compaction triggers for the native runtime.
 
 A freshly stopped recording is compacted inside the post-processing
 completion callback, before the pipeline-finished event. One background
-job submitted after the final lifecycle event resumes any compaction a
+job submitted at launch or after the final lifecycle event resumes any compaction a
 crash left unfinished. Both paths fail closed: a problem or exception
 is logged once at WARNING and surfaced as one warning status, and the
 original WAV is kept.
@@ -14,6 +14,7 @@ import contextlib
 import logging
 from pathlib import Path
 
+from scarecrow.runtime_protocol import RuntimeState
 from scarecrow.session.audio_compaction import (
     compact_recording,
     resume_candidates,
@@ -111,6 +112,17 @@ def compact_finished_recording(runtime, address: str) -> None:
     if store is None:
         return
     _compact_guarded(runtime, store, address, announce=True)
+
+
+def schedule_launch_compaction_repair(runtime) -> None:
+    """Queue interrupted compression at launch when capture is inactive."""
+    state = getattr(runtime, "state", None)
+    if isinstance(state, RuntimeState) and state not in (
+        RuntimeState.RECORDING,
+        RuntimeState.PAUSED,
+        RuntimeState.PROCESSING,
+    ):
+        schedule_compaction_resume(runtime)
 
 
 def schedule_compaction_resume(runtime) -> None:
