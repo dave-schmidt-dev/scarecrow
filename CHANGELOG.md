@@ -6,6 +6,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 ## [Unreleased]
 
 ### Fixed
+- The cleanup tool leaves short recordings with half-written files in place and says why.
 - Compression now leaves a recording alone while a temporary file is beside its audio or in its state folder.
 
 ## [4.0.0] - 2026-11-19
