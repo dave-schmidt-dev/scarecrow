@@ -18,7 +18,12 @@ private final class TitleBridge: ScarecrowBridgeServing {
     var hold = false
     var release = false
     var staleProjection = false
-    var startFailure: (code: String, message: String)?
+    enum Failure {
+        case rejected(code: String, error: String)
+        case polled(error: String, message: String? = nil)
+        case invalidFrame
+    }
+    var failure: Failure?
     var beforeFinalSnapshot: (() -> Void)?
     private var snapshots = 0
     private var intent = ""
@@ -58,19 +63,29 @@ private final class TitleBridge: ScarecrowBridgeServing {
             value = status("admitted")
         case "archive_job_start", "archive_job_status":
             if name == "archive_job_start" { starts += 1 }
-            if let startFailure {
+            switch failure {
+            case let .rejected(code, error) where name == "archive_job_start":
                 return .init(requestID: requestID, command: name, ok: false, state: "stopped",
-                             errorCode: startFailure.code, error: startFailure.message)
-            }
-            if hold && !release { value = status("running") }
-            else {
-                let directory = root.appendingPathComponent(address + "/archive_jobs/" + intent)
-                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-                let result: [String: Any] = ["intent_digest": String(repeating: "b", count: 64), "kind": "title", "source_revision": 0,
-                    "source_digest": source, "projection_digest": String(repeating: "a", count: 64),
-                    "title": ["schema_version": 1, "title": "Local Project Planning", "date": date, "display_title": date + " Local Project Planning"]]
-                try JSONSerialization.data(withJSONObject: result).write(to: directory.appendingPathComponent("result.json"))
-                value = status("completed"); value["result_path"] = directory.appendingPathComponent("result.json").path
+                             errorCode: code, error: error)
+            case .invalidFrame where name == "archive_job_start":
+                throw ScarecrowBridgeClientError.invalidFrame
+            case .polled where name == "archive_job_start":
+                value = status("running")
+            case let .polled(error, message):
+                value = status("failed")
+                value["error"] = error
+                value["message"] = message
+            default:
+                if hold && !release { value = status("running") }
+                else {
+                    let directory = root.appendingPathComponent(address + "/archive_jobs/" + intent)
+                    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                    let result: [String: Any] = ["intent_digest": String(repeating: "b", count: 64), "kind": "title", "source_revision": 0,
+                        "source_digest": source, "projection_digest": String(repeating: "a", count: 64),
+                        "title": ["schema_version": 1, "title": "Local Project Planning", "date": date, "display_title": date + " Local Project Planning"]]
+                    try JSONSerialization.data(withJSONObject: result).write(to: directory.appendingPathComponent("result.json"))
+                    value = status("completed"); value["result_path"] = directory.appendingPathComponent("result.json").path
+                }
             }
         case "archive_job_cancel": value = status("cancelled")
         default: XCTFail("Unexpected title command \(name)")
@@ -160,7 +175,7 @@ final class ScarecrowRecordingAutonameTests: XCTestCase {
     }
     func testModelFailureKeepsDefaultNameWithoutBannerOrWrites() async throws {
         let (root, defaults, library, bridge) = try fixture()
-        bridge.startFailure = ("archive_model_load_failed", "The local model could not load.")
+        bridge.failure = .polled(error: "archive_model_load_failed")
         library.automaticTitle(afterCompletion: address, bridge: bridge, preferences: .init(defaults: defaults))
         try await wait(library)
         XCTAssertEqual(bridge.starts, 1)
@@ -169,35 +184,63 @@ final class ScarecrowRecordingAutonameTests: XCTestCase {
         XCTAssertTrue(bridge.requests.contains("archive_job_cancel"))
         XCTAssertTrue(try ScarecrowMacRecordingMetadataStore(recordingsDirectory: root).load().isEmpty)
     }
-    private func captureTitleFailure(code: String, message: String) async throws -> (skip: String, messages: [String]) {
+    private func captureTitleFailure(_ failure: TitleBridge.Failure) async throws -> (skip: String, messages: [String]) {
         let (_, defaults, library, bridge) = try fixture()
-        bridge.startFailure = (code, message)
+        bridge.failure = failure
         let sink = ScarecrowMemoryLogSink()
         ScarecrowLog.shared.replaceSinks([sink])
-        defer { ScarecrowLog.shared.replaceSinks([]) }
+        let previousLevel = ScarecrowLog.shared.minimumLevel
+        ScarecrowLog.shared.minimumLevel = .debug
+        defer {
+            ScarecrowLog.shared.minimumLevel = previousLevel
+            ScarecrowLog.shared.replaceSinks([])
+        }
 
         library.automaticTitle(afterCompletion: address, bridge: bridge, preferences: .init(defaults: defaults))
         try await wait(library)
         XCTAssertEqual(bridge.starts, 1)
+        if case .polled = failure {
+            XCTAssertTrue(bridge.requests.contains("archive_job_status"))
+        }
         let records = sink.drain()
         let skip = try XCTUnwrap(records.first {
             $0.category == ScarecrowLogCategory.ui && $0.level == .warning && $0.message.contains("Automatic title skipped")
         })
         return (skip.message, records.map(\.message))
     }
-    func testAutomaticTitleSkipLogsKnownBridgeCode() async throws {
-        let log = try await captureTitleFailure(code: "archive_model_load_failed", message: "Synthetic model failure")
+    func testAutomaticTitleSkipLogsPolledModelFailure() async throws {
+        let log = try await captureTitleFailure(.polled(error: "archive_model_load_failed"))
         XCTAssertNotNil(log.skip.range(of: #"\barchive_model_load_failed\b"#, options: .regularExpression),
                         "Expected archive_model_load_failed in '\(log.skip)'")
     }
-    func testAutomaticTitleSkipLogsOtherAndHidesUnknownBridgeDetails() async throws {
-        let code = "unrecognized_fixture_code"
-        let marker = "MoonlitTurnip427"
-        let log = try await captureTitleFailure(code: code, message: "Synthetic transcript mentions \(marker).")
+    func testAutomaticTitleSkipLogsImmediateRejectionReason() async throws {
+        let log = try await captureTitleFailure(.rejected(code: "invalid_command", error: "archive_timeout"))
+        XCTAssertNotNil(log.skip.range(of: #"\barchive_timeout\b"#, options: .regularExpression),
+                        "Expected archive_timeout in '\(log.skip)'")
+    }
+    private let unknownCode = "unrecognized_fixture_code"
+    private let transcriptMarker = "MoonlitTurnip427"
+
+    private func assertPrivateFallback(_ failure: TitleBridge.Failure) async throws {
+        let log = try await captureTitleFailure(failure)
         XCTAssertNotNil(log.skip.range(of: #"\bother\b"#, options: .regularExpression),
                         "Expected other in '\(log.skip)'")
-        XCTAssertFalse(log.messages.contains { $0.contains(code) })
-        XCTAssertFalse(log.messages.contains { $0.contains(marker) })
+        XCTAssertFalse(log.messages.contains { $0.contains(unknownCode) })
+        XCTAssertFalse(log.messages.contains { $0.contains(transcriptMarker) })
+    }
+    func testAutomaticTitleSkipHidesUnknownImmediateRejection() async throws {
+        try await assertPrivateFallback(.rejected(code: unknownCode, error: "Synthetic transcript mentions \(transcriptMarker)."))
+    }
+    func testAutomaticTitleSkipHidesUnknownPolledFailure() async throws {
+        try await assertPrivateFallback(.polled(error: unknownCode, message: "Synthetic transcript mentions \(transcriptMarker)."))
+    }
+    func testAutomaticTitleSkipHidesThrownClientError() async throws {
+        let log = try await captureTitleFailure(.invalidFrame)
+        XCTAssertNotNil(log.skip.range(of: #"\bother\b"#, options: .regularExpression),
+                        "Expected other in '\(log.skip)'")
+        for detail in ["ScarecrowBridgeClientError", "invalidFrame", ScarecrowBridgeClientError.invalidFrame.localizedDescription] {
+            XCTAssertFalse(log.messages.contains { $0.contains(detail) })
+        }
     }
     func testOwnerRenameAfterGeneratedTitleWinsAndSecondRunIsNoOp() async throws {
         let (root, defaults, library, bridge) = try fixture()
