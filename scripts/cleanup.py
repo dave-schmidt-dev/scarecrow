@@ -25,6 +25,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from scarecrow.recording_root_summary import legacy_root_summary
+from scarecrow.session.audio_compaction import UNFINISHED_SUFFIXES
 from scarecrow.session_layout import (
     RECORDING_DOCUMENT,
     RECORDING_DOCUMENT_LOCK,
@@ -221,6 +222,12 @@ def _cleanup_protection(session_dir: Path, *, force: bool) -> str | None:
     ):
         if reason and (reason not in FORCEABLE_PROTECTIONS or not force):
             return reason
+    try:
+        entries = recording_entries(session_dir)
+    except OSError:
+        return "recording entries unreadable"
+    if any(entry.name.endswith(UNFINISHED_SUFFIXES) for entry in entries):
+        return "staging files present"
     return None
 
 
