@@ -5,6 +5,8 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 
 ## [Unreleased]
 
+## [4.0.1] - 2026-11-19
+
 ### Fixed
 
 - Audio repaired in the background now shows as available in the library right away.
