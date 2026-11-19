@@ -229,6 +229,28 @@ async def test_native_quiet_resume_transcribes_speech_from_raw_mic():
         assert not aec.has_received_callback
 
 
+async def test_native_resume_handoff_keeps_speech_from_before_first_callback():
+    """Speech begun on the raw mic before AEC returns is submitted at the handoff.
+
+    The echo-cancelled side carries only silence here, so the transcript can
+    come from nowhere but the raw tail flushed when the first callback lands.
+    """
+    async with native_pipeline(sys_audio=True) as owner:
+        owner.pause()
+        owner.resume()
+        aec, rec = owner.aec_capture, owner.audio_recorder
+        samples = rec._sample_rate // 10
+        for _ in range(3):
+            rec._stream.feed(np.full((samples, 1), _MIC_AMPLITUDE, dtype=np.int16))
+        owner.poll()
+        assert owner._stt_source_kind == "raw" and not aec.has_received_callback
+        inject_mic_burst(owner, amplitude=0, loud_chunks=0)
+        assert aec.has_received_callback
+        event = await wait_for_event(owner, is_transcript("mic"))
+        assert event is not None and event["text"] == _MIC_TEXT
+        assert owner._stt_source_kind == "aec"
+
+
 async def test_native_pipeline_sys_stage_counters_track_delivery():
     async with native_pipeline(sys_audio=True) as owner:
         coordinator = owner._batch._impl

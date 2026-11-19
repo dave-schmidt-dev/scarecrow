@@ -360,6 +360,10 @@ def test_done_when_paused_switch_callback_true_stt_returns_replacement_and_flush
 
     reports has_received_callback true, the first _stt_source() after resume()
     returns the replacement capture and _pending_raw_flush equals false.
+
+    The fake reports the callback as already received. A real capture reports
+    it false after Resume until its first callback (hardware, 2026-11-19), and
+    the owner reads the raw microphone until then.
     """
     from scarecrow import devices
 

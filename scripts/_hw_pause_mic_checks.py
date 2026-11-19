@@ -33,9 +33,9 @@ DEFAULT_TONE_FREQ: float = 440.0
 DEFAULT_TONE_AMP: float = 0.05
 DEFAULT_TONE_DURATION_S: float = 180.0
 SYSTEM_PEAK_WINDOW_S: float = 1.0
-# macOS keeps the output device running for a few seconds after the last
-# player stops, and a stream started inside that window gets callbacks at
-# once. A quiet cycle waits this long after the tone stops before Pause.
+# A stream resumed about 2 s after the tone stopped sometimes got callbacks
+# at once (2026-11-19 runs). Likely cause, not isolated: the output device
+# is still running. A quiet cycle waits this long after the tone stops.
 QUIET_SETTLE_S: float = 8.0
 
 # The one error a quiet Resume shares with a quiet Start: an idle tap cannot
