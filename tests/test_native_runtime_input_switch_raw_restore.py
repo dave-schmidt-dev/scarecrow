@@ -96,8 +96,18 @@ async def test_failed_switch_restores_original_raw_archive(tmp_path, paused):
             assert dispatch(command("resume", "after-switch")).ok
 
         assert current._stream.active and aec._stream.active
+        archive.flush()
+        burst_start = current._output_path.stat().st_size
+        burst_frames_before = archive.frames
         inject_mic_burst(owner, amplitude=_MIC_AMPLITUDE)
         assert aec.is_alive
         event = await wait_for_event(owner, is_transcript("mic"))
         assert event is not None and event["text"] == _MIC_TEXT
-        _bounded_wait(lambda: archive.frames > before, "backup archive to gain frames")
+        _bounded_wait(
+            lambda: archive.frames > burst_frames_before,
+            "backup archive to gain frames",
+        )
+        archive.flush()
+        with current._output_path.open("rb") as wav:
+            wav.seek(burst_start)
+            assert any(wav.read()), "Final microphone burst wrote only silence"
