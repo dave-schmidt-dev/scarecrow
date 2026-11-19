@@ -6,6 +6,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 ## [Unreleased]
 
 ### Fixed
+- A failed input switch now restores the backup microphone recording on the original device.
 - If the microphone fails to resume, the recording stays paused and shows the device error so you can reconnect it and try again.
 - Local-model connection tests no longer spend their request deadlines looking up the test server’s owner on a busy Mac.
 - Compression now leaves a recording alone while a temporary file is beside its audio or in its state folder.

@@ -252,7 +252,7 @@ class DeviceControlMixin:
             committed = transaction.committed
             transaction.rollback()  # stops the fresh AEC before any restore
             if not committed and isinstance(result, _PreparedInputSwitch):
-                self._restore_retired_aec(result.retired_aec)
+                self._restore_input_switch(result)
             raise
 
     @staticmethod
@@ -300,6 +300,56 @@ class DeviceControlMixin:
             warning=True,
         )
 
+    def _restore_input_switch(self, result: _PreparedInputSwitch) -> None:
+        """Restore AEC first, after replacement teardown, then reopen the raw mic.
+
+        This order keeps two aggregates from ever being live together and keeps
+        the raw input stream closed while the original AEC rebuilds its aggregate.
+        """
+        from scarecrow import devices
+
+        self._restore_retired_aec(result.retired_aec)
+        if result.retired_recorder is None:
+            return
+        recorder = None
+        try:
+            self._assert_hardware_open_admitted()
+            with self._lock:
+                session = self._session
+                cfg = self._default_cfg()
+                muted = self._mic_muted or self._paused
+                # Reserve before start: even a failed open can register its asset.
+                self._segment = result.restore_segment
+            recorder = self._recorder_factory(
+                output_path=session.audio_path_for_segment(result.restore_segment),
+                sample_rate=cfg.RECORDING_SAMPLE_RATE,
+                device=result.original_device_id,
+                cfg=cfg,
+            )
+            self._bind_mic_clock(recorder, session, cfg, segment=result.restore_segment)
+            self._assert_hardware_open_admitted()
+            opened = devices.start_input_device(
+                recorder,
+                mic_muted=muted,
+                device_id=result.original_device_id,
+                device_name=result.original_device_name,
+            )
+            with self._lock:
+                self._assert_hardware_open_admitted(resource=recorder)
+                self._audio_recorder = recorder
+                if self._mic_device_id is not None:
+                    self._mic_device_id = opened
+                self._reset_liveness("mic")
+                self._sync_resource_projection(state=ResourceState.LIVE)
+        except Exception as error:
+            if recorder is not None:
+                with contextlib.suppress(Exception):
+                    recorder.stop()
+            self._runtime_status(
+                f"Backup mic restore failed after the input switch: {error}",
+                warning=True,
+            )
+
     def _discard_prepared_switch(self, result: object) -> None:
         self._tap_routing.clear_qualification()
         if not isinstance(result, _PreparedInputSwitch):
@@ -333,13 +383,17 @@ class DeviceControlMixin:
             cfg = self._default_cfg()
         if session is None:
             raise RuntimeError("microphone capture is unavailable")
-        device_name = next(
-            (
-                str(item["name"])
-                for item in self._input_device_entries()
-                if item["id"] == device_id
-            ),
+        names = {item["id"]: str(item["name"]) for item in self._input_device_entries()}
+        device_name = names.get(device_id)
+        original_device_id = active_input_device_id(self)
+        prepared = _PreparedInputSwitch(
             None,
+            None,
+            device_id,
+            retired_aec=old_aec,
+            original_device_id=original_device_id,
+            original_device_name=names.get(original_device_id),
+            restore_segment=next_segment,
         )
         pre_futures: list[Future[str | None]] = []
         if batch is not None:
@@ -356,6 +410,8 @@ class DeviceControlMixin:
             old_aec.stop()
 
         def clocked_recorder_factory(**kwargs):
+            # The switcher calls the factory only after the old recorder stops.
+            prepared.retired_recorder = old_recorder
             recorder = self._factories.recorder_factory(**kwargs)
             self._bind_mic_clock(recorder, session, cfg, segment=next_segment)
             return recorder
@@ -409,7 +465,9 @@ class DeviceControlMixin:
                 self._assert_hardware_open_admitted(resource=fresh_aec)
                 if paused:
                     self._wait_for_callback_and_suspend(fresh_aec)
-            actual_device_id = devices.start_input_device(
+            # From this point the replacement may own its archive identity.
+            prepared.restore_segment = next_segment + 1
+            prepared.actual_device_id = devices.start_input_device(
                 new_recorder,
                 mic_muted=mic_muted or paused,
                 device_id=device_id,
@@ -417,11 +475,11 @@ class DeviceControlMixin:
             )
             self._assert_hardware_open_admitted(resource=new_recorder)
         except BaseException:
-            self._discard_prepared_switch(
-                _PreparedInputSwitch(new_recorder, fresh_aec, device_id)
-            )
-            self._restore_retired_aec(old_aec)
+            prepared.mic_recorder = new_recorder
+            prepared.aec_capture = fresh_aec
+            self._discard_prepared_switch(prepared)
+            self._restore_input_switch(prepared)
             raise
-        return _PreparedInputSwitch(
-            new_recorder, fresh_aec, actual_device_id, retired_aec=old_aec
-        )
+        prepared.mic_recorder = new_recorder
+        prepared.aec_capture = fresh_aec
+        return prepared
