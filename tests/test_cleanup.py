@@ -15,6 +15,8 @@ from datetime import date
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+
 # Mirror the import mechanism from test_report.py
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT / "scripts"))
@@ -554,3 +556,37 @@ def test_discard_refuses_a_trash_quarantined_recording(tmp_path: Path) -> None:
     reason = cleanup_script.discard_session(tmp_path, session, force=True)
     assert reason is not None and "quarantined" in reason
     assert session.is_dir()
+
+
+@pytest.mark.parametrize("suffix", [".incomplete", ".partial", ".tmp"])
+@pytest.mark.parametrize("subdir", ["", "audio"], ids=["root", "nested"])
+@pytest.mark.parametrize("force", [False, True], ids=["normal", "forced"])
+def test_discard_refuses_staging_files(
+    tmp_path: Path, suffix: str, subdir: str, force: bool
+) -> None:
+    session = _make_session(tmp_path)
+    discarded = tmp_path / ".discarded"
+    discarded.mkdir()
+    staging = session / subdir / f"chunk.wav{suffix}"
+    staging.parent.mkdir(exist_ok=True)
+    staging.write_bytes(b"unfinished")
+
+    protection = cleanup_script.cleanup_protection(session, force=True)
+    reason = cleanup_script.discard_session(tmp_path, session, force=force)
+
+    assert reason is not None and "staging files present" in reason
+    assert protection is not None and "staging files present" in protection
+    assert protection in reason
+    assert session.is_dir()
+    assert staging.is_file()
+    assert not (discarded / session.name).exists()
+
+
+def test_discard_moves_short_recording_without_staging_files(tmp_path: Path) -> None:
+    session = _make_session(tmp_path)
+    discarded = tmp_path / ".discarded"
+    discarded.mkdir()
+
+    assert cleanup_script.discard_session(tmp_path, session, force=False) is None
+    assert not session.exists()
+    assert (discarded / session.name / "transcript.jsonl").is_file()
