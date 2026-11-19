@@ -4,11 +4,16 @@ import json
 from pathlib import Path
 
 from scarecrow.native_bridge.server import NativeBridgeServer
+from scarecrow.native_runtime import RuntimeCoordinator
 from scarecrow.session.audio_compaction import RECORD_NAME, WORK_DIR_NAME
 from tests._native_runtime_support import command
 from tests.helpers import wait_until
 from tests.test_audio_compaction import _install_resume_state, _make_session
-from tests.test_native_runtime_compaction import _sync_runtime
+from tests.test_native_runtime_compaction import (
+    SESSION_NAME,
+    _sync_runtime,
+    _SyncPostprocessingCapture,
+)
 
 
 def _interrupted_recording(root: Path) -> Path:
@@ -50,7 +55,14 @@ def test_launch_defers_interrupted_compaction_until_recording_stops(
     directory = _interrupted_recording(tmp_path)
     # The crash occurred after the verified FLAC entry was written.
     original_record = (directory / RECORD_NAME).read_bytes()
-    _, runtime, _ = _sync_runtime(tmp_path)
+    active_directory = tmp_path / SESSION_NAME
+    active_directory.mkdir()
+    # One archive worker makes the no-op wait behind any repair queued at startup.
+    runtime = RuntimeCoordinator(
+        capture=_SyncPostprocessingCapture(active_directory),
+        recordings_root=tmp_path,
+        archive_workers=1,
+    )
     assert runtime.dispatch(command("start")).ok
     server = NativeBridgeServer(short_socket_dir / "bridge.sock", runtime=runtime)
     try:
