@@ -7,6 +7,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 
 ### Fixed
 - If the microphone fails to resume, the recording stays paused and shows the device error so you can reconnect it and try again.
+- Compression now leaves a recording alone while a temporary file is beside its audio or in its state folder.
 
 ## [4.0.0] - 2026-11-19
 
