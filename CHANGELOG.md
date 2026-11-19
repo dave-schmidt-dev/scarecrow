@@ -5,6 +5,8 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 
 ## [Unreleased]
 
+## [4.0.0] - 2026-11-19
+
 ### Fixed
 - Automatic titles and on-demand reports now run on recordings longer than about an hour. Admission refused any recording whose frozen snapshot passed 1 MiB, and word timings put most long calls and classes past that (11 of 97 recordings, including the most recent long call). The snapshot limit is now 6 MiB, and the whole frozen job must fit the 8 MiB limit it is read back with. The prompt-based context check still bounds what the model receives; the largest recording on file builds a 45k-token prompt against the 131,072 ceiling.
 - Automatic titles are no longer refused at their first step for recordings longer than a few minutes. The title step asks the runtime for a recording snapshot, and that reply carried the whole transcript, so any ordinary call exceeded the 120 KB message limit and the title was silently skipped. The reply now carries only the snapshot's identity. A title now runs on the model that summarized that recording when no summarizer is saved in Models, and reports and summary regeneration still need one saved and verified.
