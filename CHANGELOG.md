@@ -5,6 +5,9 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 
 ## [Unreleased]
 
+### Fixed
+- Local-model connection tests no longer spend their request deadlines looking up the test server’s owner on a busy Mac.
+
 ## [4.0.0] - 2026-11-19
 
 ### Fixed

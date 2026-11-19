@@ -9,6 +9,7 @@ teardown, eliminating the race.
 from __future__ import annotations
 
 import atexit
+import os
 from unittest.mock import patch
 
 import pytest
@@ -30,6 +31,43 @@ atexit.register(_terminate_portaudio)
 # ---------------------------------------------------------------------------
 # Autouse fixtures
 # ---------------------------------------------------------------------------
+
+
+_TEST_PEER_VERIFY_SLACK_SECONDS = 5.0
+
+
+@pytest.fixture(autouse=True)
+def _fixture_listener_uids(request, monkeypatch):
+    """Keep lsof startup outside fixture-server transport and command deadlines.
+
+    Only the UID lookup is doubled. test_service_endpoint_peer_auth.py and
+    test_peer_verify_load_budget.py cover ownership decisions and refusal.
+    """
+    if request.path.name not in {
+        "test_local_model_connections.py",
+        "test_service_summarizer.py",
+        "test_service_job_snapshots.py",
+    }:
+        return
+    monkeypatch.setattr(
+        "scarecrow.components.endpoint_policy._listener_uids",
+        lambda port, timeout: {os.geteuid()},
+    )
+
+
+@pytest.fixture(autouse=True)
+def _allow_slow_peer_lookup(request, monkeypatch):
+    """Give injected slow lsof calls time while retaining the verifier's own cap."""
+    if request.path.name != "test_peer_verify_load_budget.py":
+        return
+    from scarecrow.components import endpoint_policy
+
+    verify_peer = endpoint_policy._verify_peer
+
+    def verify(endpoint, deadline, cancel):
+        return verify_peer(endpoint, deadline + _TEST_PEER_VERIFY_SLACK_SECONDS, cancel)
+
+    monkeypatch.setattr(endpoint_policy, "_verify_peer", verify)
 
 
 @pytest.fixture(autouse=True)

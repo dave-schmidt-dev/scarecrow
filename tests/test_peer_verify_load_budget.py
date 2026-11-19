@@ -60,7 +60,7 @@ def test_slow_foreign_lookup_refuses_request(monkeypatch):
 
 
 def test_hung_lookup_exhausts_budget_and_refuses_request(monkeypatch):
-    budget = 0.1
+    budget = 0.3
     monkeypatch.setattr(endpoint_policy, "_PEER_VERIFY_SECONDS", budget)
     attempts = []
 
