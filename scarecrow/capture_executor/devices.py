@@ -446,6 +446,8 @@ class DeviceControlMixin:
                     ),
                 )
                 new_recorder = result.mic_recorder
+            if new_recorder is not None:
+                prepared.restore_segment = next_segment + 1
             self._assert_hardware_open_admitted(resource=new_recorder)
             fresh_aec = self._make_aec(None, self._selected_mic_uid(device_name))
             self._assert_hardware_open_admitted(resource=fresh_aec)
@@ -465,8 +467,6 @@ class DeviceControlMixin:
                 self._assert_hardware_open_admitted(resource=fresh_aec)
                 if paused:
                     self._wait_for_callback_and_suspend(fresh_aec)
-            # From this point the replacement may own its archive identity.
-            prepared.restore_segment = next_segment + 1
             prepared.actual_device_id = devices.start_input_device(
                 new_recorder,
                 mic_muted=mic_muted or paused,
