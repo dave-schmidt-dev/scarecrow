@@ -16,7 +16,9 @@ final class ScarecrowRepairedAudioRefreshTests: XCTestCase {
                 .write(to: session.appendingPathComponent("transcript.jsonl"))
         }
         let catalog = ScarecrowMacRecordingCatalog(recordingsDirectory: root)
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: UUID().uuidString))
+        let suite = "ScarecrowRepair.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { ScarecrowTestSuite.remove(defaults, suite: suite) }
         let library = ScarecrowMacRecordingsViewModel(
             recordingsDirectory: root, initialRows: try catalog.load(), defaults: defaults)
 

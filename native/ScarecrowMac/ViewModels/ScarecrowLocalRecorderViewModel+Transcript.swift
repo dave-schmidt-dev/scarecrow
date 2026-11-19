@@ -162,6 +162,10 @@ extension ScarecrowLocalRecorderViewModel {
     }
 
     func apply(event: ScarecrowBridgeEvent) {
+        if event.name == "recording_audio_repaired" {
+            audioRepairs.send(event)
+            return
+        }
         let mirrorBefore = captureLiveMirrorResolution
         defer { reportLiveMirrorResolution(since: mirrorBefore) }
         if let live = event.liveUpdate {

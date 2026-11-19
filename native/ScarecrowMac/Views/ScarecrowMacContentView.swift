@@ -291,6 +291,9 @@ public struct ScarecrowMacContentView: View {
         .onChange(of: model.legacyRecoveryNotice) { previous, notice in
             if (previous == nil) != (notice == nil) { recordings.refresh() }
         }
+        .onReceive(model.audioRepairs) { event in
+            Task { await recordings.applyBridgeEvent(event) }
+        }
         .onChange(of: model.pipelineFinishedRevision) { _, _ in
             // Refresh the catalog without moving the owner's current destination.
             recordings.refresh()

@@ -42,6 +42,20 @@ public final class ScarecrowMacRecordingsViewModel: ObservableObject {
         if playback.recordingID == recordingID { playback.stop() }
         if recoveryPlayer.recordingID == recordingID { recoveryPlayer.stop() }
     }
+    /// Reload the repaired recording's audio while preserving current catalog metadata.
+    func applyBridgeEvent(_ event: ScarecrowBridgeEvent) async {
+        guard event.name == "recording_audio_repaired", let address = event.recordingAddress,
+              !address.isEmpty, rows.contains(where: { $0.canonicalDirectoryName == address }) else { return }
+        let root = recordingsDirectory
+        let session = root.appendingPathComponent(address, isDirectory: true)
+        let inventory = await Task.detached(priority: .utility) {
+            ScarecrowMacRecordingAudioInventory.scan(session: session, libraryRoot: root)
+        }.value
+        guard recordingsDirectory == root,
+              let index = rows.firstIndex(where: { $0.canonicalDirectoryName == address }) else { return }
+        rows[index].audioInventory = inventory
+    }
+
     public func selectRecording(_ address: String?) {
         guard address != nil || (!isRefreshing && !visibleRows.isEmpty) else { return }
         playback.stop()

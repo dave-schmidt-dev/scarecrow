@@ -80,7 +80,7 @@ public struct ScarecrowMacRecordingRow: Identifiable, Equatable, Sendable {
     public let location: Location
     public let transferBadge: TransferBadge?
     public let enabledActions: Set<Action>
-    public let audioInventory: ScarecrowMacRecordingAudioInventory
+    public internal(set) var audioInventory: ScarecrowMacRecordingAudioInventory
     public let audioURL: URL
     public let artifacts: [Artifact]
     public let processingPhase: String?
