@@ -5,6 +5,9 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 
 ## [Unreleased]
 
+### Fixed
+- If the microphone fails to resume, the recording stays paused and shows the device error so you can reconnect it and try again.
+
 ## [4.0.0] - 2026-11-19
 
 ### Fixed

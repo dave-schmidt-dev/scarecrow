@@ -485,6 +485,19 @@ class HeadlessCaptureExecutor(
 
     _ROTATION_POLL_LIMIT: int = 100  # 10 s at 0.1 s intervals
 
+    def _pause_resource(self, resource: object) -> None:
+        """Quiesce one source, including the AEC stream that owns the mic."""
+        pause = getattr(resource, "pause", None)
+        if callable(pause):
+            with contextlib.suppress(Exception):
+                if resource is self._aec_capture:
+                    pause(mic=not self._mic_muted, far=not self._sys_muted)
+                    suspend = getattr(resource, "suspend_stream", None)
+                    if callable(suspend):
+                        suspend()
+                else:
+                    pause()
+
     def pause(self) -> object:
         """Pause active sources immediately, then drain the VAD window."""
         with self._lock:
@@ -515,14 +528,7 @@ class HeadlessCaptureExecutor(
                 else "sys"
             )
             started = self._monotonic()
-            with contextlib.suppress(Exception):
-                if resource is self._aec_capture:
-                    pause(mic=not self._mic_muted, far=not self._sys_muted)
-                    suspend = getattr(resource, "suspend_stream", None)
-                    if callable(suspend):
-                        suspend()
-                else:
-                    pause()
+            self._pause_resource(resource)
             duration = max(0.0, self._monotonic() - started)
             if duration >= _SLOW_PAUSE_RESOURCE:
                 log.warning(
@@ -572,35 +578,48 @@ class HeadlessCaptureExecutor(
                     RuntimeErrorCode.CAPTURE_FAILURE,
                     f"pause transcript drain failed: {self._pause_drain_error}",
                 )
-            self._paused = False
-            self._started_at = self._monotonic() - self._elapsed
+            started_at = self._monotonic() - self._elapsed
             self._stamp_aec_started("resume")
-            # Same instance, restarted clock: drop its alive run so the
-            # warm-up grace applies on the way back.
-            self._aec_policy.note_warmup_restarted()
             self._reset_liveness()
             resources = (
                 self._audio_recorder,
                 self._aec_capture,
                 self._sys_capture,
             )
+        attempted = []
         for resource in resources:
-            if resource is self._aec_capture:
-                self._resume_aec_stream(resource)
-            resume = getattr(resource, "resume", None)
-            if not callable(resume):
-                continue
-            if resource is self._aec_capture:
-                resume(mic=not self._mic_muted, far=not self._sys_muted)
-                self._assert_hardware_open_admitted(resource=resource)
-                self._log_aec_started("resume")
-            elif not (
+            if resource is None or (
                 (resource is self._audio_recorder and self._mic_muted)
                 or (resource is self._sys_capture and self._sys_muted)
             ):
-                resume()
+                continue
+            resume = getattr(resource, "resume", None)
+            # A source may change its pause flags before its device start raises.
+            attempted.append(resource)
+            try:
+                if resource is self._aec_capture:
+                    self._resume_aec_stream(resource)
+                    if callable(resume):
+                        resume(mic=not self._mic_muted, far=not self._sys_muted)
+                elif callable(resume):
+                    resume()
+            except Exception as exc:
+                for source in reversed(attempted):
+                    self._pause_resource(source)
+                if isinstance(exc, RuntimeCommandError):
+                    raise
+                raise RuntimeCommandError(
+                    RuntimeErrorCode.CAPTURE_FAILURE, str(exc)
+                ) from exc
+            if callable(resume):
                 self._assert_hardware_open_admitted(resource=resource)
         with self._lock:
+            self._started_at = started_at
+            self._paused = False
+            # Same instance, restarted clock: drop its alive run so the
+            # warm-up grace applies on the way back.
+            self._aec_policy.note_warmup_restarted()
+            self._log_aec_started("resume")
             self._last_divider_elapsed = -self._default_cfg().DIVIDER_INTERVAL
         self._append_timeline_event("resume")
         self._runtime_status("Recording")
@@ -611,12 +630,7 @@ class HeadlessCaptureExecutor(
         resume_stream = getattr(capture, "resume_stream", None)
         if not callable(resume_stream):
             return
-        try:
-            resumed_ok = bool(resume_stream())
-        except Exception as exc:
-            log.warning("Echo cancellation resume_stream failed: %s", exc)
-            resumed_ok = False
-        if not resumed_ok:
+        if not resume_stream():
             log.warning(_AEC_RESUME_FAILED_STATUS)
             self._runtime_status(_AEC_RESUME_FAILED_STATUS, warning=True)
 
