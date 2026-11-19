@@ -73,9 +73,26 @@ async def test_failed_switch_restores_original_raw_archive(tmp_path, paused):
         if paused:
             assert current.is_paused and not current._stream.active
             assert aec.is_suspended
-            inject_mic_burst(owner, amplitude=_MIC_AMPLITUDE)
+            archive.flush()
+            pcm_start = current._output_path.stat().st_size
+            loud_chunks, silent_chunks = 5, 13
+            paused_frames = (loud_chunks + silent_chunks) * (current._sample_rate // 10)
+            inject_mic_burst(
+                owner,
+                amplitude=_MIC_AMPLITUDE,
+                loud_chunks=loud_chunks,
+                silent_chunks=silent_chunks,
+            )
             assert await wait_for_event(owner, is_transcript(), timeout=0.1) is None
-            assert archive.frames == before
+            _bounded_wait(
+                lambda: archive.frames == before + paused_frames, "paused WAV writes"
+            )
+            archive.flush()
+            # Read appended PCM directly while the WAV header is still open.
+            assert archive.subtype == "PCM_16"
+            with current._output_path.open("rb") as wav:
+                wav.seek(pcm_start)
+                assert wav.read() == bytes(paused_frames * archive.channels * 2)
             assert dispatch(command("resume", "after-switch")).ok
 
         assert current._stream.active and aec._stream.active
