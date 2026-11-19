@@ -33,7 +33,7 @@ failures as blockers or `## Next release` lines.
 7. ATTEND 8: open Audio, click **Use all apps** once, record with system audio; the system track has sound; app filtering shows as unavailable.
 8. Mute the mic for 15 s; a silence warning appears; unmute and the meter returns.
 9. ATTEND 2: meters stay responsive and do not flood the view.
-10. Recording menu: Cmd-R starts, Shift-Cmd-P pauses and resumes, Shift-Cmd-S (Stop and Process) works only while paused; items enable and disable with the buttons.
+10. Recording menu: Cmd-R starts, Shift-Cmd-P pauses and resumes, Shift-Cmd-S (Stop and Process) works only while paused; items enable and disable with the buttons. While paused, a system-audio indicator may stay lit because the system tap stays open.
 11. ATTEND 11: at wide and narrow widths, recording and paused, controls use the width before compacting; Pause/Resume does not move.
 12. ATTEND 4: close the window while recording (keeps recording), reopen from the Dock, Cmd-Q asks and Cancel keeps recording.
 13. **Live status (Task 6):** while recording, an agent runs `uv run python scripts/capture_status.py` and reports device, levels and state (already verified in the 15:17 owner run; repeat only if convenient).

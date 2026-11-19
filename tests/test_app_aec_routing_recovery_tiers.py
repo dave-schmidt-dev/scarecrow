@@ -10,7 +10,12 @@ import math
 import threading
 from unittest.mock import patch
 
-from scarecrow.aec_recovery import MAX_REBUILD_ATTEMPTS, MAX_RECOVERY_ATTEMPTS
+from scarecrow.aec_recovery import (
+    MAX_REBUILD_ATTEMPTS,
+    MAX_RECOVERY_ATTEMPTS,
+    AECObservation,
+    AECRecoveryDecision,
+)
 from scarecrow.capture_lifecycle import OperationKind
 from tests._app_aec_routing_support import (
     _native_aec_observation,
@@ -206,3 +211,114 @@ async def test_recover_aec_if_dead_gives_up_when_tier1_flaps():
         assert owner._aec_policy.full_rebuild_failures == 0
         messages = [e.payload.get("message", "") for e in owner._runtime.drain_events()]
         assert sum("kept dropping" in m for m in messages) == 1
+
+
+async def test_recover_aec_if_dead_replaces_resume_failed_capture_when_mic_muted():
+    # The capture also carries system audio, so a stream that did not restart
+    # after Pause is recovered even though the mic is muted.
+    async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
+        owner.set_muted("mic", True)
+        old = _native_aec_observation(owner)
+        old._resume_failed = True
+        assert owner.recover_aec_if_dead()
+        assert owner._aec_capture is not old
+        assert owner._aec_capture._mic_paused
+
+
+async def test_recover_aec_if_dead_noop_when_resume_failed_and_both_muted():
+    async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
+        owner.set_muted("mic", True)
+        owner.set_muted("sys", True)
+        old = _native_aec_observation(owner)
+        old._resume_failed = True
+        assert not owner.recover_aec_if_dead()
+        assert owner._aec_capture is old
+
+
+def _dead_observation(owner) -> AECObservation:
+    return AECObservation(
+        now=owner._monotonic(),
+        aec_present=True,
+        aec_alive=False,
+        aec_has_callback=True,
+        aec_started_at=owner._aec_liveness_started_at,
+        raw_healthy=True,
+        raw_unsettled=False,
+    )
+
+
+async def test_admitted_recovery_skips_when_pause_landed_first():
+    # Pause can land between the watchdog's observation and admission; a
+    # paused owner must not reopen the stream it just suspended.
+    async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
+        aec = _native_aec_observation(owner)
+        stream = aec._stream
+        obs = _dead_observation(owner)
+        owner._paused = True
+        try:
+            assert not owner._recover_aec_admitted(
+                None, aec, obs, AECRecoveryDecision.TIER1_RESTART
+            )
+        finally:
+            owner._paused = False
+        assert aec._stream is stream and not stream.closed
+
+
+async def test_admitted_recovery_skips_decision_about_an_earlier_stream_start():
+    # Pause then Resume can both land before admission. The stream Resume just
+    # restarted has a new start stamp, so the older decision is dropped.
+    async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
+        aec = _native_aec_observation(owner)
+        stream = aec._stream
+        obs = _dead_observation(owner)
+        owner._aec_liveness_started_at = obs.aec_started_at + 1.0
+        assert not owner._recover_aec_admitted(
+            None, aec, obs, AECRecoveryDecision.TIER1_RESTART
+        )
+        assert aec._stream is stream and not stream.closed
+
+
+async def test_recover_aec_if_dead_noop_when_resume_failed_muted_and_no_system_audio():
+    async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
+        owner.set_muted("mic", True)
+        old = _native_aec_observation(owner)
+        old._resume_failed = True
+        system, owner._sys_capture = owner._sys_capture, None
+        try:
+            assert not owner.recover_aec_if_dead()
+        finally:
+            owner._sys_capture = system
+        assert owner._aec_capture is old
+
+
+async def test_resume_into_silence_reads_raw_mic_until_first_callback():
+    # Hardware 2026-11-19: a restarted stream delivers no callbacks until
+    # system audio plays. That is an idle tap: the raw mic carries speech, no
+    # recovery operation runs, and the first callback hands back with a flush.
+    import numpy as np
+
+    from scarecrow.runtime_protocol import CommandName, RuntimeCommand
+    from tests.native_pipeline_harness import _settle_aec
+
+    async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
+        aec = _native_aec_observation(owner, stale=False)
+        stream = aec._stream
+        assert owner._stt_source() is aec
+        for name in (CommandName.PAUSE, CommandName.RESUME):
+            assert owner._runtime.dispatch(RuntimeCommand(name, name.value, {})).ok
+        assert aec._stream is stream and stream.active
+        assert aec.is_alive and not aec.has_received_callback
+        assert owner._stt_source() is owner.audio_recorder
+        owner._aec_liveness_started_at = owner._monotonic() - 20.0
+        owner._aec_policy.last_recovery_time = 0.0
+        owner._raw_mic_healthy = True
+        with patch.object(owner._runtime, "dispatch_capture_operation") as dispatch:
+            assert not owner.recover_aec_if_dead()
+        dispatch.assert_not_called()
+        assert owner._aec_capture is aec and aec._stream is stream
+        assert not stream.closed
+        stream.feed(np.zeros((480, 2), dtype=np.float32))
+        _settle_aec(owner)
+        assert aec.has_received_callback
+        assert owner._stt_source() is aec
+        assert owner._pending_raw_flush is True

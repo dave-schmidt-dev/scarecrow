@@ -715,6 +715,8 @@ Separately, opt-in hardware-touching diagnostics live under `scripts/repro_*.py`
 
 `scripts/hw_app_routing_probe.py` is the opt-in REAL-ROUTE M1 host spike (`docs/real-route-plan.md`). It answers one question: does setting `tdsc` with bundle IDs on a live, mic-clocked tap actually filter audio on this Mac? It is audible, opens the microphone and needs System Audio Recording permission for the invoking terminal, so it refuses without `--i-understand` and refuses while any recording is live (INV-9). Run it from the repo root with `uv run python scripts/hw_app_routing_probe.py --i-understand`. It creates its own aggregate, plays generated tones from disposable player apps, steps All / include(player) / include(other) / exclude(player) / restore-All, and writes a JSON receipt to `.logs/real-route/` with a PASS/FAIL line per exit criterion. Scratch audio is deleted on exit; nothing touches the recordings library or saved preferences. Unlike the `repro_*` scripts it grades itself. It does not open `ROUTING_HOST_GATE_OPEN`.
 
+`scripts/hw_pause_mic_release.py` is the opt-in hardware check that Pause releases the microphone. It starts a real recording in a scratch folder, plays a quiet tone, then pauses and resumes several times. For each cycle it records how fast this process let go of the microphone and how fast audio came back. Two cycles resume with nothing playing: they check that the raw microphone carries the recording, that no echo-cancellation alarm fires, that echo cancellation returns when the tone starts, and that the microphone and system files stay correctly placed on the shared timeline. Its probes live in `scripts/_hw_pause_mic_checks.py`. It opens the microphone and refuses while a recording is live or the microphone is already in use. Run it from the repo root with `uv run python scripts/hw_pause_mic_release.py --cycles 5 --long-pause 30`. It writes a JSON result to `.logs/` and exits non-zero on any failed cycle.
+
 ### Dependency bumps
 
 The live summary's grammar precheck reads private llama-cpp-python attributes, so a
@@ -937,6 +939,10 @@ owner UX, GPU cost, C live routing or real speaker accuracy. See [Batch B accept
 
 Capture Audio is available before recording and uses one microphone selector;
 the selected microphone and source mute/gain controls use gold selection styling.
+Pause releases the microphone. Mute does not. Bluetooth microphones keep it held
+for now. The indicator may light briefly during an input switch while paused.
+After a Resume with nothing playing, the recording uses the plain microphone
+until system audio starts, as it does after a quiet Start.
 Start waits for acknowledged app preferences; pending or unknown choices remain
 visible rather than being discarded by a new recording. An empty **Only selected**
 list deliberately excludes system audio and is presented as microphone-only.

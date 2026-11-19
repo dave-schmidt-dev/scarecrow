@@ -9,6 +9,7 @@ from scarecrow.recorder import AudioRecorder
 from tests._recorder_support import mock_sd as mock_sd
 from tests._recorder_support import mock_sf as mock_sf
 from tests._recorder_support import output_path as output_path
+from tests._recorder_support import spy_queued_items
 
 
 def test_initial_state_not_recording(output_path: Path, mock_sd, mock_sf) -> None:
@@ -189,4 +190,66 @@ def test_start_is_idempotent(output_path: Path, mock_sd, mock_sf) -> None:
     recorder.start()
     recorder.start()
     assert mock_sd_module.InputStream.call_count == 1
+    recorder.stop()
+
+
+def test_start_paused_true_callback_queues_silence_buffer_seconds_zero(
+    output_path: Path, mock_sd, mock_sf
+) -> None:
+    """After start(paused=True), one delivered callback with nonzero input queues
+
+    one writer item whose kind equals "silence" and the recorder's
+    buffer_seconds equals 0.0.
+    """
+    recorder = AudioRecorder(output_path)
+    recorder.start(paused=True)
+    queued_items = spy_queued_items(recorder)
+
+    nonzero_input = np.ones((1024, 1), dtype="int16") * 1000
+    recorder._callback(nonzero_input, 1024, None, None)
+
+    assert len(queued_items) == 1
+    assert queued_items[0][0] == "silence"
+    assert recorder.buffer_seconds == 0.0
+    recorder.stop()
+
+
+def test_start_no_args_callback_nonzero_input_queues_zero_silence(
+    output_path: Path, mock_sd, mock_sf
+) -> None:
+    """After start() with no arguments, one delivered callback with nonzero input
+
+    queues one writer item and the count of queued items of kind "silence"
+    equals 0.
+    """
+    recorder = AudioRecorder(output_path)
+    recorder.start()
+    queued_items = spy_queued_items(recorder)
+
+    nonzero_input = np.ones((1024, 1), dtype="int16") * 1000
+    recorder._callback(nonzero_input, 1024, None, None)
+
+    assert len(queued_items) == 1
+    assert queued_items[0][0] == "audio"
+    recorder.stop()
+
+
+def test_start_paused_true_then_resume_callback_queues_zero_silence(
+    output_path: Path, mock_sd, mock_sf
+) -> None:
+    """After start(paused=True) then resume(), one delivered callback with nonzero input
+
+    queues one writer item and the count of queued items of kind "silence"
+    equals 0.
+    """
+    recorder = AudioRecorder(output_path)
+    recorder.start(paused=True)
+    recorder.resume()
+    queued_items = spy_queued_items(recorder)
+
+    nonzero_input = np.ones((1024, 1), dtype="int16") * 1000
+    recorder._callback(nonzero_input, 1024, None, None)
+
+    assert len(queued_items) == 1
+    assert queued_items[0][0] == "audio"
     recorder.stop()

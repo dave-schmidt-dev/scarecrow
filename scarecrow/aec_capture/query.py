@@ -127,6 +127,8 @@ class QueryMixin:
     @property
     def is_alive(self) -> bool:
         """Callback-fresh ∧ stream open ∧ APM healthy (aggregate + thread up)."""
+        if getattr(self, "_resume_failed", False):
+            return False
         if self._handle is None or self._stream is None:
             return False
         if self._processing_thread is None or not self._processing_thread.is_alive():

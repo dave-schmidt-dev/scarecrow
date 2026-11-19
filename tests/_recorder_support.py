@@ -5,6 +5,24 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from scarecrow.capture_gain import WriterQueueItem
+
+
+def spy_queued_items(recorder) -> list[WriterQueueItem]:
+    """Capture items delivered to recorder._write_queue.
+
+    Each item is a tuple whose first element is its tag ("audio" or "silence").
+    """
+    queued: list[WriterQueueItem] = []
+    original_put = recorder._write_queue.put_nowait
+
+    def recording_put(item):
+        queued.append(item)
+        return original_put(item)
+
+    recorder._write_queue.put_nowait = recording_put
+    return queued
+
 
 @pytest.fixture()
 def output_path(tmp_path: Path) -> Path:

@@ -45,6 +45,10 @@ from .topology import TopologyMixin
 if TYPE_CHECKING:
     from scarecrow.native_runtime import RuntimeCoordinator
 
+_AEC_RESUME_FAILED_STATUS = (
+    "Echo cancellation did not restart after pause; continuing with raw mic"
+)
+
 
 class HeadlessCaptureExecutor(
     StatusMixin,
@@ -514,6 +518,9 @@ class HeadlessCaptureExecutor(
             with contextlib.suppress(Exception):
                 if resource is self._aec_capture:
                     pause(mic=not self._mic_muted, far=not self._sys_muted)
+                    suspend = getattr(resource, "suspend_stream", None)
+                    if callable(suspend):
+                        suspend()
                 else:
                     pause()
             duration = max(0.0, self._monotonic() - started)
@@ -578,6 +585,8 @@ class HeadlessCaptureExecutor(
                 self._sys_capture,
             )
         for resource in resources:
+            if resource is self._aec_capture:
+                self._resume_aec_stream(resource)
             resume = getattr(resource, "resume", None)
             if not callable(resume):
                 continue
@@ -596,6 +605,20 @@ class HeadlessCaptureExecutor(
         self._append_timeline_event("resume")
         self._runtime_status("Recording")
         return None
+
+    def _resume_aec_stream(self, capture: object) -> None:
+        """Restart the stream Pause suspended; warn once when it stays stopped."""
+        resume_stream = getattr(capture, "resume_stream", None)
+        if not callable(resume_stream):
+            return
+        try:
+            resumed_ok = bool(resume_stream())
+        except Exception as exc:
+            log.warning("Echo cancellation resume_stream failed: %s", exc)
+            resumed_ok = False
+        if not resumed_ok:
+            log.warning(_AEC_RESUME_FAILED_STATUS)
+            self._runtime_status(_AEC_RESUME_FAILED_STATUS, warning=True)
 
     def stop(self) -> object:
         """Flush batches and durably close every capture before finalizing."""

@@ -77,15 +77,47 @@ class FakeInputStream:
         self.kwargs = kwargs
         self.started = False
         self.closed = False
+        self.start_count = 0
+        self.stop_count = 0
+        self.close_count = 0
+        self._active: bool | None = None
+        self._stopped: bool | None = None
+
+    @property
+    def active(self) -> bool:
+        if callable(self._active):
+            return self._active()
+        if self._active is not None:
+            return self._active
+        return self.started and not self.closed
+
+    @active.setter
+    def active(self, value) -> None:
+        self._active = value
+
+    @property
+    def stopped(self) -> bool:
+        if callable(self._stopped):
+            return self._stopped()
+        if self._stopped is not None:
+            return self._stopped
+        return not self.started
+
+    @stopped.setter
+    def stopped(self, value) -> None:
+        self._stopped = value
 
     def start(self) -> None:
         self.started = True
+        self.start_count += 1
 
-    def stop(self) -> None:
+    def stop(self, ignore_errors: bool = True) -> None:
         self.started = False
+        self.stop_count += 1
 
     def close(self) -> None:
         self.closed = True
+        self.close_count += 1
 
 
 @pytest.fixture()
@@ -125,6 +157,9 @@ def aec_env(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(
         "scarecrow.aec_capture.capture.destroy_mic_tap_aggregate",
         lambda h: destroyed.append(h),
+    )
+    monkeypatch.setattr(
+        "scarecrow.aec_capture.suspend.mic_is_bluetooth", lambda _uid: False
     )
 
     return {

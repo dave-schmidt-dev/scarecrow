@@ -255,6 +255,19 @@ class DeviceControlMixin:
                 self._restore_retired_aec(result.retired_aec)
             raise
 
+    @staticmethod
+    def _wait_for_callback_and_suspend(capture: object) -> None:
+        """Wait up to 0.5 s for first callback, then suspend the stream."""
+        deadline = time.monotonic() + 0.5
+        while time.monotonic() < deadline:
+            if getattr(capture, "has_received_callback", False):
+                break
+            time.sleep(0.01)
+        suspend = getattr(capture, "suspend_stream", None)
+        if callable(suspend):
+            with contextlib.suppress(Exception):
+                suspend()
+
     def _restore_retired_aec(self, old_aec: object | None) -> None:
         """Restart the AEC a failed switch stopped; surface it if it stays dead.
 
@@ -275,6 +288,9 @@ class DeviceControlMixin:
             with self._lock:
                 self._stamp_aec_started("switch_rollback")
                 self._reset_liveness("aec")
+                paused = self._paused
+            if paused:
+                self._wait_for_callback_and_suspend(old_aec)
             # Stop dropped the old aggregate; the restart allocated a new one.
             self._requalify_allocated_tap(old_aec)
             return
@@ -313,6 +329,7 @@ class DeviceControlMixin:
             batch = self._batch
             next_segment = self._segment + 1
             mic_muted = self._mic_muted
+            paused = self._paused
             cfg = self._default_cfg()
         if session is None:
             raise RuntimeError("microphone capture is unavailable")
@@ -382,14 +399,19 @@ class DeviceControlMixin:
                         "Replacement AEC is unavailable for the owned capture graph"
                     )
             else:
+                # Flags go on before start so a paused or muted source never
+                # reaches the replacement's first callbacks.
+                if paused:
+                    fresh_aec.pause(mic=True, far=True)
+                elif mic_muted:
+                    fresh_aec.pause(mic=True, far=False)
                 fresh_aec.start()
                 self._assert_hardware_open_admitted(resource=fresh_aec)
-                if mic_muted:
-                    fresh_aec.pause(mic=True, far=False)
-                    self._assert_hardware_open_admitted(resource=fresh_aec)
+                if paused:
+                    self._wait_for_callback_and_suspend(fresh_aec)
             actual_device_id = devices.start_input_device(
                 new_recorder,
-                mic_muted=mic_muted,
+                mic_muted=mic_muted or paused,
                 device_id=device_id,
                 device_name=device_name,
             )

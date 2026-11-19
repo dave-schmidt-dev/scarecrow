@@ -202,14 +202,31 @@ async def test_cleanup_excludes_unrelated_live_thread():
         assert not unrelated.is_alive()
 
 
-async def test_native_pause_keeps_aggregate_active_but_rejects_pcm():
+async def test_native_pause_suspends_aggregate_and_rejects_pcm():
     async with native_pipeline(sys_audio=True) as owner:
         owner.pause()
-        assert owner.aec_capture._stream.active
+        assert not owner.aec_capture._stream.active
+        assert owner.aec_capture.is_suspended
         assert not owner.audio_recorder._stream.active
         inject_mic_burst(owner, amplitude=_MIC_AMPLITUDE)
         inject_sys_burst(owner, amplitude=_SYS_AMPLITUDE)
         assert await wait_for_event(owner, is_transcript(), timeout=0.1) is None
+
+
+async def test_native_quiet_resume_transcribes_speech_from_raw_mic():
+    """With the aggregate idle after Resume, mic speech still gets transcribed."""
+    async with native_pipeline(sys_audio=True) as owner:
+        owner.pause()
+        owner.resume()
+        aec, rec = owner.aec_capture, owner.audio_recorder
+        assert aec._stream.active and not aec.has_received_callback
+        samples = rec._sample_rate // 10
+        for level in [_MIC_AMPLITUDE] * 5 + [0] * 13:
+            rec._stream.feed(np.full((samples, 1), level, dtype=np.int16))
+        event = await wait_for_event(owner, is_transcript("mic"))
+        assert event is not None and event["text"] == _MIC_TEXT
+        assert owner._stt_source_kind == "raw"
+        assert not aec.has_received_callback
 
 
 async def test_native_pipeline_sys_stage_counters_track_delivery():

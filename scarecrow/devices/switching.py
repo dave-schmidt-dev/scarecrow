@@ -145,9 +145,11 @@ def start_input_device(
                 f"Requested input device disappeared during switch: {device_name}"
             )
     recorder.set_device(resolved_device_id)
-    recorder.start()  # PortAudio open — blocking; raises on failure
     if mic_muted:
+        recorder.start(paused=True)
         recorder.pause()
+    else:
+        recorder.start()
     return resolved_device_id
 
 

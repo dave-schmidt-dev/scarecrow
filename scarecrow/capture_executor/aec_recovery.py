@@ -39,9 +39,11 @@ class AecRecoveryMixin:
         """
         token = self.current_operation_token
         with self._lock:
-            if not self._recording or self._paused or self._mic_muted:
+            if not self._recording or self._paused:
                 return False
             aec = self._aec_capture
+            if not self._aec_recovery_wanted_locked(aec):
+                return False
             obs = AECObservation(
                 now=self._monotonic(),
                 aec_present=aec is not None,
@@ -57,7 +59,9 @@ class AecRecoveryMixin:
         self._log_aec_outcome(outcome, obs)
         if outcome.warning is not None:
             self._runtime_status(outcome.warning, warning=True)
-        if outcome.decision is AECRecoveryDecision.NONE:
+        # IDLE is an alive capture whose tap has no audio yet (a quiet start
+        # or a quiet Resume): nothing to apply, so no lifecycle operation.
+        if outcome.decision in (AECRecoveryDecision.NONE, AECRecoveryDecision.IDLE):
             return False
         if token is not None:
             return self._recover_aec_admitted(token, aec, obs, outcome.decision)
@@ -76,6 +80,21 @@ class AecRecoveryMixin:
             return bool(outcome.ok and outcome.result)
         return False
 
+    def _aec_recovery_wanted_locked(self, aec: object | None) -> bool:
+        """Whether a dead capture is worth recovering. Caller holds the lock.
+
+        A muted mic needs no echo cancellation. The exception is a capture
+        whose stream did not restart after Pause: it also carries system
+        audio, so it is recovered while system audio is on and unmuted.
+        """
+        if not self._mic_muted:
+            return True
+        return (
+            getattr(aec, "resume_failed", False) is True
+            and self._sys_capture is not None
+            and not self._sys_muted
+        )
+
     def _recover_aec_admitted(
         self,
         token: OperationToken,
@@ -84,6 +103,17 @@ class AecRecoveryMixin:
         decision: AECRecoveryDecision,
     ) -> bool:
         """Apply one previously-admitted AEC recovery effect."""
+        with self._lock:
+            # Pause, Resume, a mute or a capture swap may have landed between
+            # the observation and admission. A paused owner must not reopen its
+            # stream, and a decision about an earlier stream start is stale.
+            if (
+                self._paused
+                or self._aec_capture is not aec
+                or self._aec_liveness_started_at != obs.aec_started_at
+                or not self._aec_recovery_wanted_locked(aec)
+            ):
+                return False
         if decision is AECRecoveryDecision.TIER1_RESTART:
             return self._aec_tier1_restart(aec, obs, token=token)
         if decision is AECRecoveryDecision.TIER2_REPLACE:

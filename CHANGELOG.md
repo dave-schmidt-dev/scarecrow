@@ -37,6 +37,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 - Live capture no longer shows an earlier-meeting prompt when no meaningful match exists.
 
 ### Changed
+- Pause now suspends audio capture and releases the microphone, while Mute keeps the stream running. Bluetooth microphones keep the microphone held while paused to prevent profile switches. When switching input devices while paused, the microphone indicator may light briefly as the new stream initializes. If nothing is playing when you resume, the recording uses the plain microphone until system audio starts. After 10 seconds of silence it shows the same system-audio message a quiet start does.
 - Project docs rewritten in plain English with no token growth.
 - Voiceprint storage now allows 64 references per person, so additional calls can be enrolled without replacing references at five. Matching thresholds are unchanged; the storage ceiling is not an accuracy recommendation.
 - All nine oversized Swift files now meet the global 800-line ceiling. Nearby protocol, speech capture, outbox persistence, and their Mac, shared, and iOS tests are split by role. Existing test identities, assertions, public declarations, Codable fields, signing bytes, and wire formats are preserved. The nine Swift exceptions were removed; source-contract checks scan each complete split family.

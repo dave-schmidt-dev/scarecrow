@@ -227,6 +227,26 @@ def test_idle_system_start_does_not_report_aec_failure(
         )
 
 
+def test_quiet_resume_does_not_report_aec_failure(liveness_fixture) -> None:
+    """After Resume the capture is alive with no callback and no reference."""
+    clock, owner, events = liveness_fixture
+    owner._aec_capture = _HeadlessResource()
+    owner._aec_capture.has_received_callback = False
+    owner._sys_capture = _ProgressResource(clock)
+    owner._reset_liveness()
+    clock.advance(60.0)
+    owner._audio_recorder.capture_progress.update(
+        first_frame_at=clock(),
+        last_frame_at=clock(),
+        frame_count=1,
+        last_write_at=clock(),
+        write_count=1,
+    )
+    owner._monitor_capture_liveness()
+    assert not any("AEC degraded" in message for message in _liveness_messages(events))
+    assert owner._raw_mic_healthy is True
+
+
 @pytest.mark.parametrize("rearmed", [False, True])
 def test_aec_startup_grace_begins_with_reference_frames(
     liveness_fixture, rearmed

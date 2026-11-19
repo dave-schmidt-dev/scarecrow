@@ -61,6 +61,7 @@ from .constants import log as log
 from .corpus import _CORPUS_OVERFLOW_WARN_EVERY as _CORPUS_OVERFLOW_WARN_EVERY
 from .corpus import _CORPUS_QUEUE_MAXSIZE as _CORPUS_QUEUE_MAXSIZE
 from .corpus import _corpus_sink_dir as _corpus_sink_dir
+from .suspend import SuspendMixin as SuspendMixin
 
 __all__ = [
     "APM_SAMPLE_RATE",
@@ -72,6 +73,7 @@ __all__ = [
     "_QUEUE_MAXSIZE",
     "EchoCancelledCapture",
     "FarFrameSinkHolder",
+    "SuspendMixin",
     "_StreamResampler",
     "_corpus_sink_dir",
     "log",

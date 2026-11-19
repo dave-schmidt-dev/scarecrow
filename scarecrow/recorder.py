@@ -257,8 +257,14 @@ class AudioRecorder(
                 # Buffer for batch transcription (post-gain, as Parakeet hears)
                 self._buffer_chunk(data_copy, rms, len(raw), queued, ticket)
 
-    def start(self) -> None:
-        """Opens sounddevice InputStream with callback, opens SoundFile for writing."""
+    def start(self, *, paused: bool = False) -> None:
+        """Opens sounddevice InputStream with callback, opens SoundFile for writing.
+
+        Args:
+            paused: Start already paused, so a callback that arrives before
+                ``pause()`` writes silence instead of archiving speech. Used
+                when a replacement recorder opens while muted or paused.
+        """
         import sounddevice as sd
         import soundfile as sf
 
@@ -351,7 +357,7 @@ class AudioRecorder(
 
             with self._lock:
                 self._recording = True
-                self._paused = False
+                self._paused = paused
 
             self._start_monotonic = time.monotonic()
             with self._progress_lock:

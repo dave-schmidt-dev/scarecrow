@@ -52,7 +52,7 @@ class SyntheticInputStream:
         self.start_count += 1
         self.active = True
 
-    def stop(self):
+    def stop(self, ignore_errors=False):
         self.stop_count += 1
         self.active = False
 
@@ -112,7 +112,7 @@ def inject_mic_burst(owner, *, amplitude, loud_chunks=5, silent_chunks=13):
         if aec._stream is not None:
             pcm = np.zeros((int(aec._handle.sample_rate) // 10, 2), np.float32)
             pcm[:, 0] = level / 32768.0
-            aec._stream.feed(pcm)
+            aec._stream.feed(pcm, in_flight=aec.is_suspended)
             _settle_aec(owner)
 
 
@@ -124,7 +124,7 @@ def inject_sys_burst(owner, *, amplitude, loud_chunks=10, silent_chunks=13):
     for level in [amplitude] * loud_chunks + [0] * silent_chunks:
         pcm = np.zeros((samples, 2), np.float32)
         pcm[:, 1] = level / 32768.0
-        aec._stream.feed(pcm)
+        aec._stream.feed(pcm, in_flight=aec.is_suspended)
         _settle_aec(owner)
 
 

@@ -471,3 +471,24 @@ def test_failed_reopen_switch_retains_the_owner_recorder_factory(tmp_path, monke
     assert runtime.dispatch(command("switch_input", "reopen", device_id=0)).ok
     assert owner.audio_recorder is chosen
     assert len(calls) == 1
+
+
+def test_start_input_device_mic_muted_controls_start_paused_and_pause_count() -> None:
+    """With mic_muted true, start_input_device calls the recorder's start with
+
+    paused=True and its pause count equals 1; with mic_muted false it calls
+    start with no arguments and the pause count equals 0.
+    """
+    from unittest.mock import MagicMock
+
+    from scarecrow.devices.switching import start_input_device
+
+    recorder_muted = MagicMock()
+    start_input_device(recorder_muted, mic_muted=True, device_id=1)
+    recorder_muted.start.assert_called_once_with(paused=True)
+    assert recorder_muted.pause.call_count == 1
+
+    recorder_unmuted = MagicMock()
+    start_input_device(recorder_unmuted, mic_muted=False, device_id=1)
+    recorder_unmuted.start.assert_called_once_with()
+    assert recorder_unmuted.pause.call_count == 0

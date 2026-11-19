@@ -43,6 +43,7 @@ from .corpus import (
 from .processing import ProcessingMixin
 from .query import QueryMixin
 from .support_archive import SupportArchive, exact_input_ratio
+from .suspend import SuspendMixin
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -52,7 +53,9 @@ if TYPE_CHECKING:
     from scarecrow.audio_tap import MicTapHandle
 
 
-class EchoCancelledCapture(CorpusWriterMixin, ProcessingMixin, QueryMixin):
+class EchoCancelledCapture(
+    CorpusWriterMixin, ProcessingMixin, QueryMixin, SuspendMixin
+):
     """Mic+tap aggregate capture with continuous AEC3 cleaning (Stage C).
 
     Duck-typed to the ``mic`` slot ``BatchCoordinator`` uses — see module
@@ -129,6 +132,9 @@ class EchoCancelledCapture(CorpusWriterMixin, ProcessingMixin, QueryMixin):
         self._mic_paused = False
         self._far_paused = False
         self._last_callback_time = 0.0
+        self._is_suspended = False
+        self._resume_failed = False
+        self._was_alive_at_suspend = False
         # Tracks whether at least one stream callback has arrived since the
         # current stream was (re)started -- mirrors AudioRecorder's
         # _first_callback_received (recorder.py). Needed because
@@ -232,6 +238,9 @@ class EchoCancelledCapture(CorpusWriterMixin, ProcessingMixin, QueryMixin):
                 self._processed_policy_epoch = None
                 self._first_callback_received = False
                 self._last_callback_time = 0.0
+                self._is_suspended = False
+                self._resume_failed = False
+                self._was_alive_at_suspend = False
                 self._apm = rtc.AudioProcessingModule(echo_cancellation=True)
                 self._near_resampler = _StreamResampler(
                     handle.sample_rate, APM_SAMPLE_RATE
@@ -266,6 +275,9 @@ class EchoCancelledCapture(CorpusWriterMixin, ProcessingMixin, QueryMixin):
                         raise RuntimeError("AEC startup superseded by termination")
                     self._callback_admission = True
                 stream.start()
+                self._is_suspended = False
+                self._resume_failed = False
+                self._was_alive_at_suspend = False
         except Exception as startup_error:
             if not admitted:
                 raise
@@ -505,6 +517,10 @@ class EchoCancelledCapture(CorpusWriterMixin, ProcessingMixin, QueryMixin):
         """
         if self._terminal_outcome is not None and not self._terminal_outcome.ok:
             raise AECTerminalError(self._terminal_outcome)
+        if getattr(self, "_resume_failed", False):
+            raise RuntimeError(
+                "EchoCancelledCapture.restart_stream refused: stream resume failed"
+            )
         if self._handle is None:
             raise RuntimeError(
                 "EchoCancelledCapture.restart_stream: no aggregate to reopen "
@@ -577,6 +593,7 @@ class EchoCancelledCapture(CorpusWriterMixin, ProcessingMixin, QueryMixin):
                 raise
             _phase("started")
             self._last_callback_time = time.monotonic()
+            self._is_suspended = False
             if self._support_archive is not None:
                 self._support_archive.record_event("stream_restart", phase="started")
 

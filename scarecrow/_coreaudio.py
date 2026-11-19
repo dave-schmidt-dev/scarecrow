@@ -39,6 +39,9 @@ PROP_NOMINAL_SAMPLE_RATE: int = int.from_bytes(b"nsrt", "big")
 PROP_BUFFER_FRAME_SIZE: int = int.from_bytes(b"fsiz", "big")
 PROP_TAP_FORMAT: int = int.from_bytes(b"tfmt", "big")
 PROP_TAP_DESCRIPTION: int = int.from_bytes(b"tdsc", "big")
+PROP_DEVICE_TRANSPORT_TYPE: int = int.from_bytes(b"tran", "big")
+TRANSPORT_BLUETOOTH: int = int.from_bytes(b"blue", "big")
+TRANSPORT_BLUETOOTH_LE: int = int.from_bytes(b"blea", "big")
 
 # Audio process properties
 PROP_PROCESS_OBJECT_LIST: int = int.from_bytes(
@@ -351,6 +354,25 @@ def devices_with_string_property(selector: int, value: str) -> Iterator[int]:
     for device_id in list_device_ids():
         if get_string_property(device_id, selector) == value:
             yield device_id
+
+
+def mic_is_bluetooth(mic_uid: str | None) -> bool:
+    """Return True only if the microphone uses a Bluetooth transport.
+
+    Reads the device transport type (``tran``) through ``get_uint32_property``
+    and returns True only for Bluetooth (``blue``) or Bluetooth LE (``blea``).
+    Unknown device or unreadable value returns False.
+    """
+    if not mic_uid:
+        return False
+    try:
+        device_id = next(devices_with_string_property(PROP_DEVICE_UID, mic_uid), None)
+        if device_id is None:
+            return False
+        transport = get_uint32_property(device_id, PROP_DEVICE_TRANSPORT_TYPE)
+        return transport in (TRANSPORT_BLUETOOTH, TRANSPORT_BLUETOOTH_LE)
+    except Exception:
+        return False
 
 
 # ---------------------------------------------------------------------------

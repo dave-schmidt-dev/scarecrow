@@ -103,17 +103,14 @@ def prepare_aec_replacement(
     try:
         if admission is not None:
             admission(fresh)
+        if mic_muted:
+            # Before start: a muted mic must not reach the first callbacks.
+            fresh.pause(mic=True, far=False)
         fresh.start()
         if admission is not None:
             admission(fresh)
         if not bool(getattr(fresh, "is_alive", False)):
             raise AECReplacementError("AEC replacement did not open a live stream")
-        if mic_muted:
-            if admission is not None:
-                admission(fresh)
-            fresh.pause(mic=True, far=False)
-            if admission is not None:
-                admission(fresh)
     except Exception as error:
         if retain_on_failure:
             raise AECReplacementError(
