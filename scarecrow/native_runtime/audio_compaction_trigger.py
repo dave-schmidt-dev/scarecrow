@@ -100,6 +100,10 @@ def _compact_guarded(runtime, store, address: str, *, announce: bool, warning=No
         logger.warning("audio compaction problems for %s: %s", target, result.problems)
         _emit_status(runtime, warning or KEPT_WARNING, warning=True)
 
+    elif result.compacted:
+        with contextlib.suppress(Exception):
+            runtime.emit_recording_audio_repaired(target)
+
 
 def compact_finished_recording(runtime, address: str) -> None:
     """Compact one freshly finished recording; fail closed, never raises.

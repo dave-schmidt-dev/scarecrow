@@ -1192,7 +1192,9 @@ at launch. Explicit native Recover binds the selected session and replays only
 that session's pending requests to the issuing live connection. A same-process
 reconnect can replay unresolved requests from the currently bound session with
 their original IDs. They retain `.active` protection until resolution or explicit
-archive. `pipeline_finished` is a
+archive. Successful audio compaction emits `recording_audio_repaired` with only
+`recording_address`, so the Mac library can reload that recording’s audio inventory.
+`pipeline_finished` is a
 separate event from the Stop response. A versioned `.native-pipeline.json`
 records completed post-processing steps. On bridge relaunch, Scarecrow stays
 idle and does not adopt a session or replay its durable decision journal. Explicit

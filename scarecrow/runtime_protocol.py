@@ -1,8 +1,6 @@
 """Wire-level runtime values shared by the TUI and native bridge.
 
-This module intentionally imports no capture, audio, or presentation code.  It
-owns only the stable enums and serializable value objects that cross the
-runtime boundary.
+Wire values are independent of capture, audio, and presentation code.
 """
 
 from __future__ import annotations
@@ -189,6 +187,7 @@ class EventName(StrEnum):
     DECISION_REQUEST = "decision_request"
     DECISION_RESULT = "decision_result"
     LIFECYCLE = "lifecycle"
+    RECORDING_AUDIO_REPAIRED = "recording_audio_repaired"
     PIPELINE_FINISHED = "pipeline_finished"
     RECORDING_LIVE = "recording_live"
     LIVE_SPEAKERS = "live_speakers"

@@ -890,6 +890,10 @@
               "processing_step"
             ],
             [
+              "RECORDING_AUDIO_REPAIRED",
+              "recording_audio_repaired"
+            ],
+            [
               "RECORDING_LIVE",
               "recording_live"
             ],

@@ -85,6 +85,7 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     }
     /// Admission is pending before the runtime can publish Processing.
     @Published public internal(set) var isCheckingLegacyRecording = false
+    let audioRepairs = PassthroughSubject<ScarecrowBridgeEvent, Never>()
     @Published public internal(set) var pipelineFinishedRevision = 0
     /// The last finished recording's address, set before `pipelineFinishedRevision` moves.
     /// Session resets leave it alone; the next finish overwrites it and the next Start clears it.
