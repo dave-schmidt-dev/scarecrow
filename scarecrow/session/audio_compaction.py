@@ -45,7 +45,7 @@ RECORD_NAME = AUDIO_COMPACTION.name
 RECORD_SCHEMA = "scarecrow.audio_compaction.v1"
 _LIFECYCLE_MARKERS = (".active", ".resume", ".discarded", ".incomplete")
 _PHONE_IMPORT_NAMES = ("phone_import.json", "iphone_events.jsonl")
-_UNFINISHED_SUFFIXES = (".incomplete", ".partial", ".tmp")
+UNFINISHED_SUFFIXES = (".incomplete", ".partial", ".tmp")
 _SUPPORTED_SUBTYPES = ("PCM_16", "PCM_24")
 _READ_BLOCK_FRAMES = 1 << 16
 _MAX_ASSET_BYTES = 16 * 1024**3
@@ -161,7 +161,7 @@ def _eligibility_refusal(session):
         names = [entry.name for entry in recording_entries(session)]
     except OSError:
         return "session unreadable"
-    if any(name.endswith(_UNFINISHED_SUFFIXES) for name in names):
+    if any(name.endswith(UNFINISHED_SUFFIXES) for name in names):
         return "unfinished audio marker"
     return None
 
