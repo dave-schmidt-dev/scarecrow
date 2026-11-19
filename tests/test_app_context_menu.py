@@ -146,7 +146,7 @@ async def test_context_menu_switch_rebuilds_on_selected_input_device():
 
 async def test_context_menu_switch_failure_clears_busy_without_native_success_event():
     async with native_pipeline(with_runtime=True, sys_audio=True) as owner:
-        original = owner.audio_recorder
+        opened_device = owner.audio_recorder._opened_device_id
         primary = RuntimeError("new recorder failed")
         requested = []
         factory = owner._factories.recorder_factory
@@ -162,7 +162,9 @@ async def test_context_menu_switch_failure_clears_busy_without_native_success_ev
                 response = command(owner, "switch_input", device_id=7)
             assert not response.ok and requested == [7]
             assert owner._runtime.lifecycle.active is None
-            assert owner.audio_recorder is original
+            stream = owner.audio_recorder._stream
+            assert stream is not None and not stream.closed and stream.active
+            assert stream.device == opened_device
             assert not any(
                 e.get("type") == "input_device_changed" for e in persisted(owner)
             )
@@ -281,8 +283,8 @@ async def test_raw_only_input_switch_commits_real_recorder_and_persisted_identit
 
 async def test_full_graph_input_switch_refuses_missing_fresh_aec():
     async with native_pipeline(with_runtime=True, sys_audio=True) as owner:
-        original, old_aec, system = (
-            owner.audio_recorder,
+        opened_device, old_aec, system = (
+            owner.audio_recorder._opened_device_id,
             owner.aec_capture,
             owner.sys_capture,
         )
@@ -303,7 +305,10 @@ async def test_full_graph_input_switch_refuses_missing_fresh_aec():
             assert (
                 not response.ok and "Replacement AEC is unavailable" in response.error
             )
-            assert owner.audio_recorder is original and owner.aec_capture is old_aec
+            stream = owner.audio_recorder._stream
+            assert stream is not None and not stream.closed and stream.active
+            assert stream.device == opened_device
+            assert owner.aec_capture is old_aec
             assert owner.sys_capture is system
             assert (
                 len(built) == 1

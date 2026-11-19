@@ -8,6 +8,8 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 ### Fixed
 
 - Audio repaired in the background now shows as available in the library right away.
+- A failed input switch now restores the backup microphone recording on the original device.
+- When an automatic title is skipped, the log records a safe reason code and never includes transcript text.
 - Scarecrow now resumes audio compression interrupted by a crash shortly after startup.
 - The cleanup tool leaves short recordings with half-written files in place and says why.
 - If the microphone fails to resume, the recording stays paused and shows the device error so you can reconnect it and try again.

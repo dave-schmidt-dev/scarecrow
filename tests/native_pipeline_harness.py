@@ -29,8 +29,9 @@ from tests.helpers import _read_jsonl, timeout_scale
 class SyntheticInputStream:
     """Hardware seam delivering caller-owned PCM to the production callback."""
 
-    def __init__(self, *, callback, dtype, channels, **_kwargs):
+    def __init__(self, *, callback, dtype, channels, device=None, **_kwargs):
         self.callback = callback
+        self.device = device
         self.dtype = dtype
         self.channels = channels
         self.active = False
@@ -194,8 +195,13 @@ async def native_pipeline(
     raw_only=False,
     aggregate_uid_prefix="synthetic-aggregate-",
     preferences_store=None,
+    input_names=("Synthetic PCM",),
 ):
     """Start/stop real native resources and remove all synthetic session bytes."""
+    inventory = [
+        {"default_samplerate": 48000, "max_input_channels": 2, "name": name}
+        for name in input_names
+    ]
     streams = []
     owned_threads = set()
     resources = []
@@ -270,19 +276,9 @@ async def native_pipeline(
             patch(
                 "sounddevice.query_devices",
                 side_effect=lambda *args, **kwargs: (
-                    {
-                        "default_samplerate": 48000,
-                        "max_input_channels": 2,
-                        "name": "Synthetic PCM",
-                    }
+                    inventory[args[0] if args and isinstance(args[0], int) else 0]
                     if args or kwargs
-                    else [
-                        {
-                            "default_samplerate": 48000,
-                            "max_input_channels": 2,
-                            "name": "Synthetic PCM",
-                        }
-                    ]
+                    else inventory
                 ),
             ),
             patch(

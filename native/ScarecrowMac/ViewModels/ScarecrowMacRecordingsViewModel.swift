@@ -494,7 +494,7 @@ extension ScarecrowMacRecordingsViewModel {
                       status["kind"] as? String == "title", let state = status["state"] as? String else { throw ScarecrowBridgeClientError.invalidFrame }
                 if state == "completed" { break }
                 guard ["running", "admitted", "deferred"].contains(state), ContinuousClock.now < deadline else {
-                    throw ScarecrowBridgeClientError.commandFailed("Automatic title was unavailable or cancelled.")
+                    throw ScarecrowBridgeClientError.commandFailed("Automatic title was unavailable or cancelled.", code: status["error"] as? String)
                 }
                 try await Task.sleep(for: .milliseconds(200))
                 status = try await titleCommand(state == "deferred" ? "archive_job_start" : "archive_job_status", payload: ["intent_id": intent], bridge: bridge)
@@ -520,7 +520,7 @@ extension ScarecrowMacRecordingsViewModel {
         } catch {
             if admitted { _ = try? await titleCommand("archive_job_cancel", payload: ["intent_id": intent], bridge: bridge) }
             // A failed or unavailable title keeps the default name quietly: no banner, only a content-free log line.
-            if !(error is CancellationError) { ScarecrowLog.shared.warning(ScarecrowLogCategory.ui, "Automatic title skipped (\(type(of: error)))") }
+            if !(error is CancellationError) { ScarecrowLog.shared.warning(ScarecrowLogCategory.ui, "Automatic title skipped (reason=\(automaticTitleFailureReason(error)))") }
             if generation == libraryGeneration { automaticTitleStatus = nil }
         }
     }
