@@ -26,6 +26,7 @@ from report import find_sessions, session_is_live  # noqa: E402
 
 import scarecrow.session as _scarecrow_session  # noqa: E402
 from scarecrow.session import Session  # noqa: E402
+from tests._session_layout_support import make_recording, write_transcript  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # INV-5 has ONE definition, in scarecrow.session — report.py (and
@@ -558,17 +559,25 @@ def test_discard_refuses_a_trash_quarantined_recording(tmp_path: Path) -> None:
     assert session.is_dir()
 
 
+def _short_cleanup_recording(root: Path, layout: str) -> Path:
+    if layout == "flat":
+        return _make_session(root)
+    session = make_recording(root, layout, _SESSION_NAME)
+    write_transcript(session)
+    return session
+
+
 @pytest.mark.parametrize("suffix", [".incomplete", ".partial", ".tmp"])
-@pytest.mark.parametrize("subdir", ["", "audio"], ids=["root", "nested"])
+@pytest.mark.parametrize("layout", ["flat", "hidden"], ids=["root", "nested"])
 @pytest.mark.parametrize("force", [False, True], ids=["normal", "forced"])
 def test_discard_refuses_staging_files(
-    tmp_path: Path, suffix: str, subdir: str, force: bool
+    tmp_path: Path, suffix: str, layout: str, force: bool
 ) -> None:
-    session = _make_session(tmp_path)
+    session = _short_cleanup_recording(tmp_path, layout)
     discarded = tmp_path / ".discarded"
     discarded.mkdir()
-    staging = session / subdir / f"chunk.wav{suffix}"
-    staging.parent.mkdir(exist_ok=True)
+    leaf = "chunk.wav" if layout == "flat" else ".scarecrow/archive_turn_spans.jsonl"
+    staging = session / f"{leaf}{suffix}"
     staging.write_bytes(b"unfinished")
 
     protection = cleanup_script.cleanup_protection(session, force=True)
@@ -582,8 +591,11 @@ def test_discard_refuses_staging_files(
     assert not (discarded / session.name).exists()
 
 
-def test_discard_moves_short_recording_without_staging_files(tmp_path: Path) -> None:
-    session = _make_session(tmp_path)
+@pytest.mark.parametrize("layout", ["flat", "hidden"])
+def test_discard_moves_short_recording_without_staging_files(
+    tmp_path: Path, layout: str
+) -> None:
+    session = _short_cleanup_recording(tmp_path, layout)
     discarded = tmp_path / ".discarded"
     discarded.mkdir()
 
