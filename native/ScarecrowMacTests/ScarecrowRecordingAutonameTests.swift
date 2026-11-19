@@ -3,6 +3,7 @@ import Darwin
 import AVFAudio
 import Foundation
 import XCTest
+import ScarecrowShared
 @testable import ScarecrowMac
 
 @MainActor
@@ -17,7 +18,7 @@ private final class TitleBridge: ScarecrowBridgeServing {
     var hold = false
     var release = false
     var staleProjection = false
-    var failStart = false
+    var startFailure: (code: String, message: String)?
     var beforeFinalSnapshot: (() -> Void)?
     private var snapshots = 0
     private var intent = ""
@@ -57,9 +58,9 @@ private final class TitleBridge: ScarecrowBridgeServing {
             value = status("admitted")
         case "archive_job_start", "archive_job_status":
             if name == "archive_job_start" { starts += 1 }
-            if failStart {
+            if let startFailure {
                 return .init(requestID: requestID, command: name, ok: false, state: "stopped",
-                             errorCode: "archive_model_load_failed", error: "The local model could not load.")
+                             errorCode: startFailure.code, error: startFailure.message)
             }
             if hold && !release { value = status("running") }
             else {
@@ -158,7 +159,8 @@ final class ScarecrowRecordingAutonameTests: XCTestCase {
         }
     }
     func testModelFailureKeepsDefaultNameWithoutBannerOrWrites() async throws {
-        let (root, defaults, library, bridge) = try fixture(); bridge.failStart = true
+        let (root, defaults, library, bridge) = try fixture()
+        bridge.startFailure = ("archive_model_load_failed", "The local model could not load.")
         library.automaticTitle(afterCompletion: address, bridge: bridge, preferences: .init(defaults: defaults))
         try await wait(library)
         XCTAssertEqual(bridge.starts, 1)
@@ -166,6 +168,36 @@ final class ScarecrowRecordingAutonameTests: XCTestCase {
         XCTAssertNil(library.automaticTitleUndo); XCTAssertNil(library.errorMessage)
         XCTAssertTrue(bridge.requests.contains("archive_job_cancel"))
         XCTAssertTrue(try ScarecrowMacRecordingMetadataStore(recordingsDirectory: root).load().isEmpty)
+    }
+    private func captureTitleFailure(code: String, message: String) async throws -> (skip: String, messages: [String]) {
+        let (_, defaults, library, bridge) = try fixture()
+        bridge.startFailure = (code, message)
+        let sink = ScarecrowMemoryLogSink()
+        ScarecrowLog.shared.replaceSinks([sink])
+        defer { ScarecrowLog.shared.replaceSinks([]) }
+
+        library.automaticTitle(afterCompletion: address, bridge: bridge, preferences: .init(defaults: defaults))
+        try await wait(library)
+        XCTAssertEqual(bridge.starts, 1)
+        let records = sink.drain()
+        let skip = try XCTUnwrap(records.first {
+            $0.category == ScarecrowLogCategory.ui && $0.level == .warning && $0.message.contains("Automatic title skipped")
+        })
+        return (skip.message, records.map(\.message))
+    }
+    func testAutomaticTitleSkipLogsKnownBridgeCode() async throws {
+        let log = try await captureTitleFailure(code: "archive_model_load_failed", message: "Synthetic model failure")
+        XCTAssertNotNil(log.skip.range(of: #"\barchive_model_load_failed\b"#, options: .regularExpression),
+                        "Expected archive_model_load_failed in '\(log.skip)'")
+    }
+    func testAutomaticTitleSkipLogsOtherAndHidesUnknownBridgeDetails() async throws {
+        let code = "unrecognized_fixture_code"
+        let marker = "MoonlitTurnip427"
+        let log = try await captureTitleFailure(code: code, message: "Synthetic transcript mentions \(marker).")
+        XCTAssertNotNil(log.skip.range(of: #"\bother\b"#, options: .regularExpression),
+                        "Expected other in '\(log.skip)'")
+        XCTAssertFalse(log.messages.contains { $0.contains(code) })
+        XCTAssertFalse(log.messages.contains { $0.contains(marker) })
     }
     func testOwnerRenameAfterGeneratedTitleWinsAndSecondRunIsNoOp() async throws {
         let (root, defaults, library, bridge) = try fixture()
