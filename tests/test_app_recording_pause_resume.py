@@ -51,20 +51,38 @@ async def test_pause_handles_stream_stop_failure() -> None:
         assert owner.audio_recorder.is_paused
 
 
+async def _check_resume_retry(owner, target, method, error):
+    assert _command(owner, CommandName.PAUSE).ok
+    assert owner._runtime.state is RuntimeState.PAUSED
+    with patch.object(target, method, side_effect=OSError(error)):
+        response = _command(owner, CommandName.RESUME)
+    assert not response.ok and error in response.error
+    assert owner._runtime.state is RuntimeState.PAUSED
+    assert owner._paused
+    assert not owner.audio_recorder._stream.active
+    assert owner.aec_capture.is_suspended
+    assert not owner.aec_capture._stream.active
+    assert owner.sys_capture._paused
+
+    assert _command(owner, CommandName.RESUME).ok
+    assert owner._runtime.state is RuntimeState.RECORDING
+    inject_mic_burst(owner, amplitude=_MIC_AMPLITUDE)
+    event = await wait_for_event(owner, is_transcript("mic"))
+    assert event is not None and event["text"] == _MIC_TEXT
+
+
 async def test_resume_handles_stream_start_failure() -> None:
-    """A native failed response replaces the TUI's swallowed exception."""
-    async with native_pipeline(with_runtime=True) as owner:
-        assert _command(owner, CommandName.PAUSE).ok
-        assert owner._runtime.state is RuntimeState.PAUSED
-        with patch.object(
-            owner.audio_recorder._stream, "start", side_effect=OSError("device gone")
-        ):
-            response = _command(owner, CommandName.RESUME)
-        assert not response.ok and "device gone" in response.error
-        assert owner._runtime.state is RuntimeState.ERROR
-        # Existing owner intent transitions before the failed hardware call.
-        assert not owner._paused and owner._recording
-        assert not owner.audio_recorder._stream.active
+    async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
+        await _check_resume_retry(
+            owner, owner.audio_recorder._stream, "start", "device gone"
+        )
+
+
+async def test_resume_handles_aec_resume_failure() -> None:
+    async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
+        await _check_resume_retry(
+            owner, owner.aec_capture, "resume", "AEC device disconnected"
+        )
 
 
 async def test_pause_flushes_remaining_audio_buffer() -> None:
