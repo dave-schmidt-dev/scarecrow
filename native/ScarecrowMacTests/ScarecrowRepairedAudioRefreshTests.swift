@@ -10,10 +10,7 @@ final class ScarecrowRepairedAudioRefreshTests: XCTestCase {
         let root = try temporaryDirectory(for: self).resolvingSymlinksInPath()
         let addresses = ["2026-11-11_10-00-00", "2026-11-11_10-00-01"]
         for address in addresses {
-            let session = root.appendingPathComponent(address, isDirectory: true)
-            try FileManager.default.createDirectory(at: session, withIntermediateDirectories: false)
-            try Data(#"{"type":"transcript","text":"synthetic"}"#.utf8)
-                .write(to: session.appendingPathComponent("transcript.jsonl"))
+            try writeMidCompactionSession(root.appendingPathComponent(address, isDirectory: true))
         }
         let catalog = ScarecrowMacRecordingCatalog(recordingsDirectory: root)
         let suite = "ScarecrowRepair.\(UUID().uuidString)"
@@ -27,11 +24,11 @@ final class ScarecrowRepairedAudioRefreshTests: XCTestCase {
         }
         let stale = try addresses.map(inventory)
         for (address, original) in zip(addresses, stale) {
-            XCTAssertNotNil(original.unavailableReason)
+            try assertStaleMic(original)
             let session = root.appendingPathComponent(address, isDirectory: true)
-            try writeAudio(to: session.appendingPathComponent("audio.wav"))
+            try finishRepair(in: session)
             let disk = ScarecrowMacRecordingAudioInventory.scan(session: session, libraryRoot: root)
-            XCTAssertGreaterThan(try XCTUnwrap(disk.channels.first?.duration), 0)
+            try assertRepairedMic(disk)
         }
 
         func deliver(_ name: String, sequence: Int) async throws {
@@ -50,8 +47,7 @@ final class ScarecrowRepairedAudioRefreshTests: XCTestCase {
         XCTAssertEqual(try addresses.map(inventory), stale)
         try await deliver("recording_audio_repaired", sequence: 2)
         let repaired = try inventory(addresses[0])
-        XCTAssertNil(repaired.unavailableReason)
-        XCTAssertGreaterThan(try XCTUnwrap(repaired.channels.first?.duration), 0)
+        try assertRepairedMic(repaired)
         XCTAssertEqual(try inventory(addresses[1]), stale[1])
     }
 
@@ -59,10 +55,7 @@ final class ScarecrowRepairedAudioRefreshTests: XCTestCase {
         let root = try temporaryDirectory(for: self).resolvingSymlinksInPath()
         let addresses = [LandingWire.folder, LandingWire.otherFolder]
         for address in addresses {
-            let session = root.appendingPathComponent(address, isDirectory: true)
-            try FileManager.default.createDirectory(at: session, withIntermediateDirectories: false)
-            try Data(#"{"type":"transcript","text":"synthetic"}"#.utf8)
-                .write(to: session.appendingPathComponent("transcript.jsonl"))
+            try writeMidCompactionSession(root.appendingPathComponent(address, isDirectory: true))
         }
 
         let suite = "ScarecrowRepair.\(UUID().uuidString)"
@@ -99,24 +92,56 @@ final class ScarecrowRepairedAudioRefreshTests: XCTestCase {
         }
         let otherBefore = try inventory(addresses[1])
         for address in addresses {
-            XCTAssertNotNil(try inventory(address).unavailableReason)
-            try writeAudio(to: root.appendingPathComponent(address).appendingPathComponent("audio.wav"))
+            try assertStaleMic(inventory(address))
+            try finishRepair(in: root.appendingPathComponent(address))
         }
         try bridge.emit("recording_audio_repaired", state: "stopped", ["recording_address": addresses[0]])
         await harness.drain(host)
 
         let repaired = try inventory(addresses[0])
-        XCTAssertNil(repaired.unavailableReason)
-        XCTAssertGreaterThan(try XCTUnwrap(repaired.channels.first?.duration), 0)
+        try assertRepairedMic(repaired)
         XCTAssertEqual(try inventory(addresses[1]), otherBefore)
+    }
+
+    private func assertStaleMic(_ inventory: ScarecrowMacRecordingAudioInventory) throws {
+        let mic = try XCTUnwrap(inventory.channels.first { $0.name == "mic" })
+        XCTAssertNotNil(mic.unavailableReason)
+        XCTAssertTrue(mic.segments.isEmpty)
+    }
+
+    private func assertRepairedMic(_ inventory: ScarecrowMacRecordingAudioInventory) throws {
+        let mic = try XCTUnwrap(inventory.channels.first { $0.name == "mic" })
+        XCTAssertNil(mic.unavailableReason)
+        XCTAssertEqual(mic.segments.count, 1)
+        let segment = try XCTUnwrap(mic.segments.first)
+        XCTAssertEqual(segment.url.lastPathComponent, "audio.flac")
+        XCTAssertGreaterThan(try XCTUnwrap(segment.duration), 0)
+    }
+
+    private func writeMidCompactionSession(_ session: URL) throws {
+        try FileManager.default.createDirectory(at: session, withIntermediateDirectories: false)
+        try Data(#"{"type":"transcript","text":"synthetic"}"#.utf8)
+            .write(to: session.appendingPathComponent("transcript.jsonl"))
+        try writeAudio(to: session.appendingPathComponent("audio.wav"))
+        try writeAudio(to: session.appendingPathComponent("audio.flac"))
+    }
+
+    private func finishRepair(in session: URL) throws {
+        try FileManager.default.removeItem(at: session.appendingPathComponent("audio.wav"))
     }
 
     private func writeAudio(to url: URL) throws {
         let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1))
-        let file = try AVAudioFile(forWriting: url, settings: format.settings)
-        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 160))
-        buffer.frameLength = 160
-        try XCTUnwrap(buffer.floatChannelData)[0].initialize(repeating: 0, count: 160)
+        let settings: [String: Any] = url.pathExtension == "flac" ? [
+            AVFormatIDKey: kAudioFormatFLAC,
+            AVSampleRateKey: 16_000,
+            AVNumberOfChannelsKey: 1
+        ] : format.settings
+        let file = try AVAudioFile(forWriting: url, settings: settings)
+        let frames: AVAudioFrameCount = url.pathExtension == "flac" ? 16_000 : 160
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames))
+        buffer.frameLength = frames
+        try XCTUnwrap(buffer.floatChannelData)[0].initialize(repeating: 0, count: Int(frames))
         try file.write(from: buffer)
     }
 }
