@@ -14,6 +14,9 @@ from types import TracebackType
 from scarecrow.capture_executor.capture_health import default_health_path
 from scarecrow.decision_runtime import DurableDecisionAdapter
 from scarecrow.native_runtime import RuntimeCoordinator, ScarecrowHeadlessCaptureOwner
+from scarecrow.native_runtime.audio_compaction_trigger import (
+    schedule_launch_compaction_repair,
+)
 from scarecrow.native_runtime.component_configuration import (
     production_component_configuration,
 )
@@ -154,6 +157,10 @@ class NativeBridgeServer(ConnectionMixin):
                 self._bind(directory, dir_fd)
             finally:
                 os.close(dir_fd)
+            try:
+                schedule_launch_compaction_repair(self.runtime)
+            except Exception:
+                log.debug("Could not schedule launch audio compression", exc_info=True)
 
     def _bind(self, directory: Path, dir_fd: int) -> None:
         name = self.socket_path.name

@@ -6,6 +6,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 ## [Unreleased]
 
 ### Fixed
+- Scarecrow now resumes audio compression interrupted by a crash shortly after startup.
 - The cleanup tool leaves short recordings with half-written files in place and says why.
 - If the microphone fails to resume, the recording stays paused and shows the device error so you can reconnect it and try again.
 - Local-model connection tests no longer spend their request deadlines looking up the test server’s owner on a busy Mac.
