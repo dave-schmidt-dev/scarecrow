@@ -52,6 +52,34 @@ final class ScarecrowProcessStepsPanelTests: XCTestCase {
                           "Inline progress reserves space instead of covering the transcript")
     }
 
+    func testPanelShowsCompressionRunningThenDoneAfterPublish() async throws {
+        enableAccessibility()
+        let order: [ScarecrowProcessingStep.Step] = [
+            .admission, .diarize, .speakerReview, .generate, .review, .publish, .compress,
+        ]
+        let states: [ScarecrowProcessingStep.State] = [.running, .done]
+        for state in states {
+            let steps = order.map { Self.step($0, $0 == .compress ? state : .done, elapsed: 8) }
+            let panel = ScarecrowProcessStepsPanel(
+                steps: steps, progress: nil, reduceMotion: true, showsCloseButton: true, onClose: {})
+            let host = NSHostingView(rootView: panel)
+            host.frame = NSRect(x: 0, y: 0, width: 480, height: 400)
+            let window = NSWindow(contentRect: host.bounds, styleMask: [.borderless],
+                                  backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = host
+            defer { window.close() }
+            await drain(host)
+            let found = await element(["scarecrow.processing.step.compress"], in: host)
+            let row = try XCTUnwrap(found)
+            let status = state == .running ? "in progress" : "done"
+            XCTAssertEqual(axValue(row, "accessibilityLabel") as? String,
+                           "Compress audio, step 7 of 7, \(status), 8 s")
+            try retainRender(host, environment: "SCARECROW_PROCESS_RENDER_DIR",
+                             filename: "compress-\(state.rawValue).png")
+        }
+    }
+
     func testThePanelHidesWhenSummaryReviewIsDisplayed() async throws {
         enableAccessibility()
         let mounted = try mount()
@@ -60,12 +88,12 @@ final class ScarecrowProcessStepsPanelTests: XCTestCase {
         mounted.model.runtimeState = .processing
         mounted.model.processingSteps = [
             Self.step(.admission, .running),
-            Self.step(.compress, .pending),
             Self.step(.diarize, .pending),
             Self.step(.speakerReview, .pending),
             Self.step(.generate, .done, elapsed: 12),
             Self.step(.review, .waiting, elapsed: 15),
             Self.step(.publish, .pending),
+            Self.step(.compress, .pending),
         ]
         mounted.model.pendingDecision = .init(
             id: "synthetic-summary-review", kind: "summary", prompt: "Review the synthetic summary",
@@ -306,8 +334,9 @@ final class ScarecrowProcessStepsPanelTests: XCTestCase {
     }
 
     /// Retains only this synthetic fixture when explicitly requested.
-    private func retainRender(_ host: NSView) throws {
-        guard let path = ProcessInfo.processInfo.environment["SCARECROW_PROCESS_PANEL_RENDER_DIR"] else { return }
+    private func retainRender(_ host: NSView, environment: String = "SCARECROW_PROCESS_PANEL_RENDER_DIR",
+                              filename: String = "r5-process-panel.png") throws {
+        guard let path = ProcessInfo.processInfo.environment[environment] else { return }
         XCTAssertTrue((path as NSString).isAbsolutePath)
         guard (path as NSString).isAbsolutePath else { return }
         let directory = URL(fileURLWithPath: path, isDirectory: true)
@@ -315,7 +344,7 @@ final class ScarecrowProcessStepsPanelTests: XCTestCase {
         let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
         host.effectiveAppearance.performAsCurrentDrawingAppearance { host.cacheDisplay(in: host.bounds, to: bitmap) }
         try XCTUnwrap(bitmap.representation(using: .png, properties: [:])).write(
-            to: directory.appendingPathComponent("r5-process-panel.png"), options: .atomic)
+            to: directory.appendingPathComponent(filename), options: .atomic)
     }
 
     private func mount() throws -> Mounted {

@@ -123,8 +123,8 @@ final class ScarecrowProcessStepsTests: XCTestCase {
         try bridge.step(.diarize, .done, elapsed: 9.2)
         XCTAssertEqual(model.processingSteps.map(\.step), Step.allCases)
         XCTAssertEqual(model.processingSteps.map(\.state),
-                       [.done, .pending, .done, .pending, .pending, .pending, .pending])
-        XCTAssertEqual(model.processingSteps[2].elapsed, 9.2)
+                       [.done, .done, .pending, .pending, .pending, .pending, .pending])
+        XCTAssertEqual(model.processingSteps[1].elapsed, 9.2)
     }
 
     func testDecisionsAndTheRunsEndKeepTheSteps() throws {
@@ -135,7 +135,7 @@ final class ScarecrowProcessStepsTests: XCTestCase {
             "options": ["Speaker 1"], "context": [String: Any]()])
         XCTAssertNotNil(model.pendingDecision)
         XCTAssertEqual(model.processingSteps.count, 7)
-        XCTAssertEqual(model.processingSteps[3].state, .waiting)
+        XCTAssertEqual(model.processingSteps[2].state, .waiting)
 
         try bridge.step(.speakerReview, .done, elapsed: 30.0)
         try bridge.step(.generate, .failed, elapsed: 12.0, error: "RuntimeError during generate")
@@ -147,7 +147,7 @@ final class ScarecrowProcessStepsTests: XCTestCase {
         try bridge.emit("state", state: "stopped", ["session_id": ""])
         XCTAssertEqual(model.runtimeState, .stopped)
         XCTAssertEqual(model.processingSteps, finished, "The outcome stays readable after the run")
-        XCTAssertEqual(finished.map(\.state), [.done, .done, .done, .done, .failed, .skipped, .skipped])
+        XCTAssertEqual(finished.map(\.state), [.done, .done, .done, .failed, .skipped, .skipped, .done])
     }
 
     func testOnlyTheNextRecordingStartClearsTheSteps() throws {
@@ -166,15 +166,15 @@ final class ScarecrowProcessStepsTests: XCTestCase {
     func testFailedStepRendersItsPlainError() async throws {
         var steps = Step.allCases.map { StepWire.model($0, .skipped, detail: "stop requested") }
         steps[0] = StepWire.model(.admission, .done, elapsed: 0.4)
-        steps[1] = StepWire.model(.compress, .done, elapsed: 3.0)
-        steps[2] = StepWire.model(.diarize, .failed, elapsed: 12.6, error: "RuntimeError during diarize")
+        steps[6] = StepWire.model(.compress, .done, elapsed: 3.0)
+        steps[1] = StepWire.model(.diarize, .failed, elapsed: 12.6, error: "RuntimeError during diarize")
         let host = mount(ScarecrowProcessStepsView(steps: steps, reduceMotion: false))
         await drain(host)
 
         let labels = await stepLabels(host, expecting: 7)
         XCTAssertEqual(labels["scarecrow.processing.step.diarize"],
-                       "Find speakers, step 3 of 7, failed, 12 s, This step didn’t finish, RuntimeError")
-        XCTAssertEqual(labels["scarecrow.processing.step.publish"], "Save recording, step 7 of 7, skipped, Stop requested")
+                       "Find speakers, step 2 of 7, failed, 12 s, This step didn’t finish, RuntimeError")
+        XCTAssertEqual(labels["scarecrow.processing.step.publish"], "Save recording, step 6 of 7, skipped, Stop requested")
         XCTAssertEqual(labels.keys.filter { $0.hasPrefix("scarecrow.processing.step.") }.count, 7)
         // The error line is drawn in the error colour, wider than the row's symbol.
         let failed = try StepPixels(host)
@@ -183,7 +183,7 @@ final class ScarecrowProcessStepsTests: XCTestCase {
                                   "The failed step must draw its error")
         XCTAssertGreaterThan(error.width, ScarecrowProcessStepRow.indicatorSize * 4)
 
-        steps[2] = StepWire.model(.diarize, .done, elapsed: 12.6)
+        steps[1] = StepWire.model(.diarize, .done, elapsed: 12.6)
         let clean = mount(ScarecrowProcessStepsView(steps: steps, reduceMotion: false))
         await drain(clean)
         XCTAssertNil(try StepPixels(clean).bounds(of: StepPixels.ink(.scarecrowError)),

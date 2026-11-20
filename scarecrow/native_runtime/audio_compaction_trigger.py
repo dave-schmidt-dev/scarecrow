@@ -14,7 +14,8 @@ import contextlib
 import logging
 from pathlib import Path
 
-from scarecrow.runtime_protocol import RuntimeState
+from scarecrow.processing_steps import NOT_NEEDED, ProcessingSteps
+from scarecrow.runtime_protocol import ProcessingStepName, RuntimeState
 from scarecrow.session.audio_compaction import (
     compact_recording,
     resume_candidates,
@@ -23,6 +24,7 @@ from scarecrow.session.audio_compaction import (
 logger = logging.getLogger(__name__)
 
 FINALIZING_STATUS = "Finalizing audio…"
+ORIGINAL_AUDIO_KEPT = "original audio kept"
 KEPT_WARNING = "Audio compression did not finish; the original audio was kept"
 
 
@@ -66,7 +68,15 @@ def _is_compactable_child(root: Path, directory: Path) -> bool:
     )
 
 
-def _compact_guarded(runtime, store, address: str, *, announce: bool, warning=None):
+def _compact_guarded(
+    runtime,
+    store,
+    address: str,
+    *,
+    announce: bool,
+    warning=None,
+    steps: ProcessingSteps | None = None,
+) -> str | None:
     """Run one admission-guarded compaction attempt; never raises.
 
     Args:
@@ -75,47 +85,63 @@ def _compact_guarded(runtime, store, address: str, *, announce: bool, warning=No
         address: The recording's directory name under the store root.
         announce: Emit the "Finalizing audio…" status before the work.
         warning: Substitute warning message naming the recording directory.
+        steps: Optional foreground tracker, started only after admission.
+
+    Returns:
+        A fixed skip reason, or None when audio was compacted.
     """
     target = address
+    admitted = False
     try:
         admission, target, directory = _resolve_admission(runtime, store, address)
         if admission is None or not _is_compactable_child(
             store.recordings_root, directory
         ):
-            return
+            return NOT_NEEDED
         with admission(target) as held:
             # The book yields a non-current resolution while holding nothing.
             if getattr(held, "status", "current") != "current":
-                return
+                return NOT_NEEDED
+            admitted = True
             if announce:
                 _emit_status(runtime, FINALIZING_STATUS)
+            if steps is not None:
+                steps.start(ProcessingStepName.COMPRESS)
             result = compact_recording(
                 directory, check=lambda: store.trash_fence.check(target)
             )
     except Exception as exc:
         logger.warning("audio compaction failed for %s: %s", target, type(exc).__name__)
         _emit_status(runtime, warning or KEPT_WARNING, warning=True)
-        return
+        return ORIGINAL_AUDIO_KEPT if admitted else NOT_NEEDED
     if result.problems:
         logger.warning("audio compaction problems for %s: %s", target, result.problems)
         _emit_status(runtime, warning or KEPT_WARNING, warning=True)
-
-    elif result.compacted:
+        return ORIGINAL_AUDIO_KEPT
+    if result.compacted:
         with contextlib.suppress(Exception):
             runtime.emit_recording_audio_repaired(target)
+        return None
+    return NOT_NEEDED
 
 
-def compact_finished_recording(runtime, address: str) -> None:
+def compact_finished_recording(
+    runtime, address: str, steps: ProcessingSteps | None = None
+) -> str | None:
     """Compact one freshly finished recording; fail closed, never raises.
 
     Args:
         runtime: The runtime coordinator owning the recording store.
         address: The recording's current directory name under the root.
+        steps: Optional foreground tracker.
+
+    Returns:
+        A fixed skip reason, or None when audio was compacted.
     """
     store = getattr(runtime, "document_store", None)
     if store is None:
-        return
-    _compact_guarded(runtime, store, address, announce=True)
+        return NOT_NEEDED
+    return _compact_guarded(runtime, store, address, announce=True, steps=steps)
 
 
 def schedule_launch_compaction_repair(runtime) -> None:

@@ -203,12 +203,12 @@ class ProcessingStepName(StrEnum):
     """Process steps, declared in their fixed display order."""
 
     ADMISSION = "admission"
-    COMPRESS = "compress"
     DIARIZE = "diarize"
     SPEAKER_REVIEW = "speaker_review"
     GENERATE = "generate"
     REVIEW = "review"
     PUBLISH = "publish"
+    COMPRESS = "compress"
 
 
 PROCESSING_STEP_ORDER = tuple(ProcessingStepName)

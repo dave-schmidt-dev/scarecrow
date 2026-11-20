@@ -331,12 +331,12 @@ def test_update_validation_and_exact_wire_payload() -> None:
     }
     assert [s.value for s in PROCESSING_STEP_ORDER] == [
         "admission",
-        "compress",
         "diarize",
         "speaker_review",
         "generate",
         "review",
         "publish",
+        "compress",
     ]
 
 
@@ -492,9 +492,6 @@ def test_native_run_emits_admission_then_compress_diarize_generate(
         *pending,
         ("admission", "running"),
         ("admission", "done"),
-        # The unread FLAC derivative step was removed (AUDIT-20261018-DATA-SAFETY);
-        # the wire step stays and reports skipped.
-        ("compress", "skipped"),
         ("diarize", "running"),
         ("diarize", "done"),
         ("speaker_review", "running"),
@@ -509,6 +506,8 @@ def test_native_run_emits_admission_then_compress_diarize_generate(
         ("review", "done"),
         ("publish", "running"),
         ("publish", "done"),
+        # The executor closes compression after the fixture callback returns.
+        ("compress", "skipped"),
     ]
     assert native_owner.decisions == [
         ("speaker", State.WAITING),
@@ -557,11 +556,12 @@ def test_summary_model_timeout_fails_generate_step_visibly(
     )
     (success, _error), _ = native_owner.start()
     assert success is False
-    assert native_owner.sink.transitions()[-4:] == [
+    assert native_owner.sink.transitions()[-5:] == [
         ("generate", "running"),
         ("generate", "failed"),
         ("review", "skipped"),
         ("publish", "skipped"),
+        ("compress", "skipped"),
     ]
     failed = [u for u in native_owner.sink.updates if u.state is State.FAILED]
     assert [u.error for u in failed] == ["SummaryTimeoutError during generate"]
@@ -587,9 +587,9 @@ def test_owner_skip_request_ends_steps_skipped_before_completion(
     assert (success, error) == (True, None) and flags["processing_skipped"]
     updates = native_owner.sink.updates
     assert all(u.state is not State.FAILED for u in updates)
-    tail = native_owner.sink.transitions()[-5:]
-    assert tail == [(step.value, "skipped") for step in PROCESSING_STEP_ORDER[2:]]
-    assert {u.detail for u in updates[-5:]} == {STOP_REQUESTED}
+    tail = native_owner.sink.transitions()[-6:]
+    assert tail == [(step.value, "skipped") for step in PROCESSING_STEP_ORDER[1:]]
+    assert {u.detail for u in updates[-6:]} == {STOP_REQUESTED}
     assert not heartbeat_threads()
 
 
@@ -692,7 +692,7 @@ def test_controls_across_pipeline_gap_fill_and_release_handoffs(
         assert source.is_dir() and not (source / PROCESSING_CONTROL_FILENAME).exists()
         assert flags["recording_address"] == source.name
     transitions = native_owner.sink.transitions()
-    assert transitions[-1] == ("publish", "skipped")
+    assert transitions[-2:] == [("publish", "skipped"), ("compress", "skipped")]
     assert (("publish", "running") in transitions) is (window == "release_hook")
     assert not heartbeat_threads()
 

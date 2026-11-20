@@ -165,10 +165,14 @@ class MonitoringMixin:
         # Keep policy unavailability visible and never suppress disk failures.
         if not policy_suppressed:
             if frame_count == 0 and now - started >= self._WARMUP_SECONDS:
-                frame_problem = (
-                    f"Capture failure: {source} delivered no frames within "
-                    f"{self._WARMUP_SECONDS:.0f}s"
-                )
+                # An idle system tap can stay silent while the echo-cancelled
+                # mic is alive.
+                aec = self._aec_capture
+                if not (source == "sys" and aec is not None and aec.is_alive):
+                    frame_problem = (
+                        f"Capture failure: {source} delivered no frames within "
+                        f"{self._WARMUP_SECONDS:.0f}s"
+                    )
             elif frame_count and now - last_frame >= self._CAPTURE_STALE_SECONDS:
                 frame_problem = (
                     f"Capture failure: {source} frames stalled for "
