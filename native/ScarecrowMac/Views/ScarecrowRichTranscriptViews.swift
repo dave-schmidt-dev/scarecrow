@@ -80,6 +80,7 @@ struct ScarecrowRichSummarySection: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .contentShape(Rectangle()).onTapGesture { detail.beginSummarySection(section.index) }
                         .focusable().onKeyPress(keys: [.space, .return]) { _ in detail.beginSummarySection(section.index); return .handled }
+                        .accessibilityIdentifier(detail.richTranscript.highlightedItem == item.id ? "scarecrow.rich.item.highlighted" : "")
                         .accessibilityAddTraits(.isButton).accessibilityAction { detail.beginSummarySection(section.index) }
                     ScarecrowRichSourceMark(detail: detail, item: item)
                 }

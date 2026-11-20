@@ -2,9 +2,9 @@ import AppKit
 import SwiftUI
 import ScarecrowShared
 
-// Placeholder until the wide detail layout is implemented.
 enum ScarecrowRecordingDetailLayout {
-    static func isSideBySide(width: CGFloat) -> Bool { false }
+    static let sideBySideWidth: CGFloat = 900
+    static func isSideBySide(width: CGFloat) -> Bool { width >= sideBySideWidth }
 }
 
 struct ScarecrowRecordingDetailView: View {
@@ -54,6 +54,12 @@ struct ScarecrowRecordingDetailView: View {
     var body: some View {
         ScrollViewReader { proxy in
             content
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .onGeometryChange(for: Bool.self) { geometry in
+                    ScarecrowRecordingDetailLayout.isSideBySide(width: geometry.size.width)
+                } action: { wide in
+                    if detail.isSideBySide != wide { detail.isSideBySide = wide }
+                }
                 .onChange(of: detail.richRequest, initial: true) { _, _ in detail.refreshRichTranscript() }
                 .onChange(of: detail.richTranscript.jumpGeneration) { _, _ in
                     guard let target = detail.richTranscript.target else { return }
@@ -128,17 +134,19 @@ struct ScarecrowRecordingDetailView: View {
                 if let retained = detail.retainedCorrections {
                     DisclosureGroup("Retained corrections") { Text(retained).scarecrowFont(.caption.monospaced()).textSelection(.enabled) }
                 }
-                HStack(spacing: ScarecrowDesign.Spacing.s) {
-                    ForEach(["Transcript", "Summary"], id: \.self) { option in
-                        Button(option) { detail.selectedTab = option }
-                            .buttonStyle(ScarecrowMacActionButtonStyle(
-                                emphasis: detail.selectedTab == option ? .prominent : .standard))
-                            .accessibilityAddTraits(detail.selectedTab == option ? [.isSelected] : [])
-                            .accessibilityIdentifier("scarecrow.recording.tab.\(option.lowercased())")
+                if !detail.isSideBySide {
+                    HStack(spacing: ScarecrowDesign.Spacing.s) {
+                        ForEach(["Transcript", "Summary"], id: \.self) { option in
+                            Button(option) { detail.selectedTab = option }
+                                .buttonStyle(ScarecrowMacActionButtonStyle(
+                                    emphasis: detail.selectedTab == option ? .prominent : .standard))
+                                .accessibilityAddTraits(detail.selectedTab == option ? [.isSelected] : [])
+                                .accessibilityIdentifier("scarecrow.recording.tab.\(option.lowercased())")
+                        }
                     }
+                    .accessibilityElement(children: .contain)
+                    .accessibilityLabel("Recording view")
                 }
-                .accessibilityElement(children: .contain)
-                .accessibilityLabel("Recording view")
                 if let inputDigest = document.inputDigest, let row = detail.row {
                     let origin = detail.summaryVersions.first(where: { $0.selected })?.origin
                     ScarecrowSummaryRegenerationStatus(coordinator: detail.summaryRegeneration,
@@ -151,7 +159,8 @@ struct ScarecrowRecordingDetailView: View {
                         cancel: { detail.cancelSummaryRegeneration() })
                 }
                 ScarecrowReferencesSection(model: detail.references) { item in
-                    detail.selectedTab = "Transcript"
+                    if !detail.isSideBySide { detail.selectedTab = "Transcript" }
+                    richTranscriptAnchor = item.sourceID
                     readingAnchor?.wrappedValue = item.sourceID
                 }
                 if let snapshot = detail.richTranscript.snapshot, snapshot.envelope.status == "uncited" {
@@ -165,36 +174,30 @@ struct ScarecrowRecordingDetailView: View {
                         Button("Retry source links") { detail.richTranscript.invalidate(); detail.refreshRichTranscript() }
                     }
                 }
-                if detail.selectedTab == "Summary" {
-                    ScrollView {
-                    VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.m) {
-                    if let provenance = detail.selectedSummaryProvenance {
-                        Text(provenance)
-                            .scarecrowFont(.caption).foregroundStyle(Color.scarecrowTextMuted)
+                if detail.isSideBySide {
+                    HStack(alignment: .top, spacing: ScarecrowDesign.Spacing.m) {
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.m) {
+                                ScarecrowRecordingTranscriptSection(detail: detail, highlightsLinkedRows: true)
+                                    .scrollTargetLayout()
+                                transcriptExtras(document)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 240, maxHeight: 600)
+                        .scrollPosition(id: readingAnchor ?? $richTranscriptAnchor, anchor: .top)
+                        .accessibilityIdentifier("scarecrow.recording.pane.transcript")
+                        summaryPane(document)
+                            .frame(maxWidth: .infinity)
+                            .accessibilityIdentifier("scarecrow.recording.pane.summary")
                     }
-                    if let summary = document.summaryText, !summary.isEmpty {
-                        ScarecrowRecordingSummarySectionsView(detail: detail, summary: summary)
-                    } else { Text("No summary is available. The transcript remains available.") }
-                    ScarecrowSummaryVersionsBrowser(detail: detail)
-                    }.scrollTargetLayout()
-                    }.frame(minHeight: 240, maxHeight: 600)
-                     .scrollPosition(id: $richSummaryAnchor, anchor: .center)
+                } else if detail.selectedTab == "Summary" {
+                    summaryPane(document)
                 } else {
                     ScrollView {
                         ScarecrowRecordingTranscriptSection(detail: detail).scrollTargetLayout()
                     }.frame(minHeight: 240, maxHeight: 600)
                      .scrollPosition(id: readingAnchor ?? $richTranscriptAnchor, anchor: .top)
-                    archivedParticipants
-                    if let voiceReview {
-                        ForEach(speakerLabels(document), id: \.self) { label in
-                            if let model = voiceReview(label) {
-                                VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
-                                    Text(label).scarecrowFont(.caption).foregroundStyle(Color.scarecrowTextMuted)
-                                    ScarecrowVoiceReviewView(model: model)
-                                }
-                            }
-                        }
-                    }
+                    transcriptExtras(document)
                 }
                 if showsHistory {
                     VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
@@ -257,6 +260,37 @@ struct ScarecrowRecordingDetailView: View {
                 .accessibilityIdentifier("scarecrow.recording.recovery.cancel")
         } message: { row in
             Text(Self.recoveryConfirmation(for: row))
+        }
+    }
+
+    private func summaryPane(_ document: ScarecrowRecordingDocument) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.m) {
+                if let provenance = detail.selectedSummaryProvenance {
+                    Text(provenance)
+                        .scarecrowFont(.caption).foregroundStyle(Color.scarecrowTextMuted)
+                }
+                if let summary = document.summaryText, !summary.isEmpty {
+                    ScarecrowRecordingSummarySectionsView(detail: detail, summary: summary)
+                } else { Text("No summary is available. The transcript remains available.") }
+                ScarecrowSummaryVersionsBrowser(detail: detail)
+            }.scrollTargetLayout()
+        }
+        .frame(minHeight: 240, maxHeight: 600)
+        .scrollPosition(id: $richSummaryAnchor, anchor: .center)
+    }
+
+    @ViewBuilder private func transcriptExtras(_ document: ScarecrowRecordingDocument) -> some View {
+        archivedParticipants
+        if let voiceReview {
+            ForEach(speakerLabels(document), id: \.self) { label in
+                if let model = voiceReview(label) {
+                    VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
+                        Text(label).scarecrowFont(.caption).foregroundStyle(Color.scarecrowTextMuted)
+                        ScarecrowVoiceReviewView(model: model)
+                    }
+                }
+            }
         }
     }
 

@@ -1,14 +1,21 @@
 import SwiftUI
 import ScarecrowShared
 
+private extension EnvironmentValues {
+    @Entry var transcriptRowHighlighted = false
+}
+
 struct ScarecrowRecordingTranscriptSection: View {
     @ObservedObject var detail: ScarecrowRecordingDetailViewModel
+
+    var highlightsLinkedRows = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.m) {
             if detail.entries.isEmpty { Text("No transcript entries.") }
             ForEach(detail.entries) { entry in
                 ScarecrowRecordingTranscriptRow(detail: detail, entry: entry)
+                    .environment(\.transcriptRowHighlighted, highlightsLinkedRows && detail.richTranscript.highlightedEntry == entry.id)
             }
             ScarecrowRecoveredIntervalsView(intervals: detail.document?.recoveredIntervals ?? [])
             annotations
@@ -46,6 +53,7 @@ struct ScarecrowRecordingTranscriptSection: View {
 private struct ScarecrowRecordingTranscriptRow: View {
     @ObservedObject var detail: ScarecrowRecordingDetailViewModel
     let entry: ScarecrowRecordingEntry
+    @Environment(\.transcriptRowHighlighted) private var highlighted
     @State private var isHovering = false
     @State private var editingSpeakers = false
     @FocusState private var removeFocused: Bool
@@ -58,6 +66,7 @@ private struct ScarecrowRecordingTranscriptRow: View {
                 let parts = detail.document?.speakerSplitParts(for: entry) ?? []
                 HStack {
                     Text(ScarecrowSpeakerTurnRow.elapsedLabel(entry.elapsed)).scarecrowFont(.caption.monospaced())
+                        .accessibilityIdentifier(highlighted ? "scarecrow.rich.entry.highlighted" : "")
                     if parts.isEmpty, let speaker = entry.speaker {
                         Text(speaker).scarecrowFont(.caption.weight(.medium))
                             .foregroundStyle(Color.scarecrowSpeakerColor(forName: speaker))
@@ -98,6 +107,10 @@ private struct ScarecrowRecordingTranscriptRow: View {
                     }
                 }
             }
+        }
+        .overlay {
+            if highlighted { RoundedRectangle(cornerRadius: CGFloat(ScarecrowDesign.Metrics.cardCornerRadius))
+                    .fill(Color.scarecrowAccent.opacity(0.12)).allowsHitTesting(false).accessibilityHidden(true) }
         }
         .overlay(alignment: .topTrailing) { removeLineButton }
         .contentShape(Rectangle())

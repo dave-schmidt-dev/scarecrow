@@ -82,10 +82,10 @@ final class ScarecrowRecordingRichTranscriptModel: ObservableObject {
     func locations(for item: ScarecrowRichItem) -> [ScarecrowRichLocation] {
         snapshot?.locations.filter { $0.itemID == item.id } ?? []
     }
-    func select(_ location: ScarecrowRichLocation, document: ScarecrowRecordingDocument?) -> Bool {
+    func select(_ location: ScarecrowRichLocation, document: ScarecrowRecordingDocument?, highlightItem: Bool = false) -> Bool {
         guard let snapshot, let document, matches(document), snapshot.locations.contains(location),
               let span = Self.span(location, snapshot: snapshot, document: document) else { return false }
-        highlightedEntry = span.entryID; highlightedItem = nil; highlightedRange = span.range
+        highlightedEntry = span.entryID; highlightedItem = highlightItem ? location.itemID : nil; highlightedRange = span.range
         target = "rich.transcript."+span.entryID; jumpGeneration &+= 1; return true
     }
     /// A backend location is actionable only when the currently captured projection agrees.
@@ -98,9 +98,15 @@ final class ScarecrowRecordingRichTranscriptModel: ObservableObject {
               ScarecrowRichWire.exact(String(String.UnicodeScalarView(Array(entry.text.unicodeScalars)[start..<end])), item.references[location.refIndex].quote) else { return nil }
         return (entry.id, start..<end)
     }
-    func select(_ item: ScarecrowRichItem) {
+    func select(_ item: ScarecrowRichItem, from entry: ScarecrowRecordingEntry? = nil) {
         guard snapshot?.artifact?.items.contains(item) == true else { return }
-        highlightedItem = item.id; highlightedEntry = nil; highlightedRange = nil
+        highlightedItem = item.id
+        highlightedEntry = entry?.id
+        highlightedRange = nil
+        if let entry, let citation = locations(for: item).first(where: { $0.entryID == entry.id && $0.canJump }),
+           let start = citation.start, let end = citation.end {
+            highlightedRange = start..<end
+        }
         target = item.section == "action_items" ? "rich.task."+item.id : "rich.item."+item.id
         jumpGeneration &+= 1
     }
