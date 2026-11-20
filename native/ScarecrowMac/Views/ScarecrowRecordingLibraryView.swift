@@ -16,6 +16,7 @@ struct ScarecrowRecordingLibraryView: View {
     let client: ScarecrowRecordingDocumentClient
     let capabilities: Set<String>
     @StateObject private var voiceCache = ScarecrowVoiceReviewCache()
+    let suggestTitle: (ScarecrowMacRecordingRow) -> Void
     let rename: (ScarecrowMacRecordingRow) -> Void
     let editDetails: (ScarecrowMacRecordingRow) -> Void
     let share: (ScarecrowMacRecordingRow) -> Void
@@ -31,11 +32,13 @@ struct ScarecrowRecordingLibraryView: View {
          autoRefresh: Bool = true, capabilities: Set<String> = [], runtimeState: ScarecrowBridgeRuntimeState = .idle,
          detail: ScarecrowRecordingDetailViewModel? = nil,
          audioExport: ScarecrowRecordingExportViewModel? = nil,
+         suggestTitle: @escaping (ScarecrowMacRecordingRow) -> Void = { _ in },
          rename: @escaping (ScarecrowMacRecordingRow) -> Void = { _ in },
          editDetails: @escaping (ScarecrowMacRecordingRow) -> Void = { _ in },
          share: @escaping (ScarecrowMacRecordingRow) -> Void = { _ in },
          recover: @escaping (ScarecrowMacRecordingRow) -> Void = { _ in }) {
         self.library = library; self.client = client; self.capabilities = capabilities; self.autoRefresh = autoRefresh; self.runtimeState = runtimeState
+        self.suggestTitle = suggestTitle
         self.rename = rename; self.editDetails = editDetails; self.share = share; self.recover = recover
         self.audioExport = audioExport ?? .inert
         _detail = StateObject(wrappedValue: detail ?? ScarecrowRecordingDetailViewModel(client: client))
@@ -221,7 +224,8 @@ struct ScarecrowRecordingLibraryView: View {
                 } else {
                     ScarecrowLibraryPlaybackControls(row: row, root: library.recordingsDirectory, playback: library.playback)
                 }
-                Text(row.processingState.libraryLabel).scarecrowFont(.caption).foregroundStyle(Color.scarecrowTextSecondary)
+                Text(row.libraryStatusLine).scarecrowFont(.caption).foregroundStyle(Color.scarecrowTextSecondary)
+                    .accessibilityIdentifier("scarecrow.recordings.status.\(row.canonicalDirectoryName)")
                 if case .noRecoverableAudio(let reason) = row.recoveryDisposition {
                     Text(reason).scarecrowFont(.caption).foregroundStyle(Color.scarecrowError)
                 }
@@ -246,6 +250,7 @@ struct ScarecrowRecordingLibraryView: View {
                         .accessibilityIdentifier(ScarecrowMacContentView.artifactButtonIdentifier(sessionID: row.id, kind: .summary))
                         .accessibilityLabel(ScarecrowMacContentView.artifactButtonAccessibilityLabel(sessionID: row.id, kind: .summary))
                     Spacer()
+                    suggestTitleButton(row).buttonStyle(ScarecrowMacArtifactChipStyle())
                     trashButton(row)
                 }
                 ForEach(row.artifacts.filter { $0.kind == .html || $0.kind == .pdf }) { artifact in
@@ -255,6 +260,7 @@ struct ScarecrowRecordingLibraryView: View {
             }
         }
         .contextMenu {
+            suggestTitleButton(row)
             if row.enabledActions.contains(.rename) { Button("Rename") { rename(row) }.disabled(exportPending) }
             if row.enabledActions.contains(.editDetails) { Button("Edit Details") { editDetails(row) }.disabled(exportPending) }
             if row.enabledActions.contains(.shareAudio) { Button("Share Audio", systemImage: "square.and.arrow.up") { share(row) }.disabled(exportPending) }
@@ -270,6 +276,14 @@ struct ScarecrowRecordingLibraryView: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("scarecrow.recording.\(row.id)")
+    }
+
+    @ViewBuilder
+    private func suggestTitleButton(_ row: ScarecrowMacRecordingRow) -> some View {
+        if library.canSuggestTitle(for: row) {
+            Button("Suggest title") { suggestTitle(row) }
+                .accessibilityIdentifier("scarecrow.recordings.suggestTitle.\(row.canonicalDirectoryName)")
+        }
     }
 
     /// Move to Trash beside the row it affects; the shared dialog confirms it.

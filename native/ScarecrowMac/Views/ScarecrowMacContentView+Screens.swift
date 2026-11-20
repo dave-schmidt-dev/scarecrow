@@ -17,6 +17,7 @@ extension ScarecrowMacContentView {
                     runtimeState: model.runtimeState,
                     detail: libraryDetail,
                     audioExport: exports.model,
+                    suggestTitle: { recordings.suggestTitle(for: $0, bridge: model.bridge, preferences: model.recordingDefaultsStore) },
                     rename: { metadataEditor.beginRename($0) },
                     editDetails: { metadataEditor.beginEditDetails($0) },
                     share: { row in

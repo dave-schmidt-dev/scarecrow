@@ -5,10 +5,16 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 
 ## [Unreleased]
 
+### Added
+
+- Each library card now shows the recording’s length next to its status.
+- For a finished recording without a title, choose “Suggest title” in Recordings to generate one the same way Scarecrow does after recording. Titles you typed are never replaced.
+
 ### Changed
 
 - Wide windows show the recording transcript and summary side by side. Following a link highlights both ends. Narrow windows keep the tabs.
 - After Publish, the processing list shows audio compression running, then done or skipped with a reason.
+
 ### Fixed
 
 - A quiet Mac no longer shows a false “Capture failure: sys delivered no frames” message while the echo-cancelled microphone is healthy.
