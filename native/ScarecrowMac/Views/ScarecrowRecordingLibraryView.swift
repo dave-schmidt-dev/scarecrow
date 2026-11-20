@@ -224,7 +224,8 @@ struct ScarecrowRecordingLibraryView: View {
                 } else {
                     ScarecrowLibraryPlaybackControls(row: row, root: library.recordingsDirectory, playback: library.playback)
                 }
-                Text(row.processingState.libraryLabel).scarecrowFont(.caption).foregroundStyle(Color.scarecrowTextSecondary)
+                Text(row.libraryStatusLine).scarecrowFont(.caption).foregroundStyle(Color.scarecrowTextSecondary)
+                    .accessibilityIdentifier("scarecrow.recordings.status.\(row.canonicalDirectoryName)")
                 if case .noRecoverableAudio(let reason) = row.recoveryDisposition {
                     Text(reason).scarecrowFont(.caption).foregroundStyle(Color.scarecrowError)
                 }
