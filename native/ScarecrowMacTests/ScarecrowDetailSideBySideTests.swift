@@ -40,9 +40,12 @@ final class ScarecrowDetailSideBySideTests: XCTestCase {
         let snapshot = try XCTUnwrap(detail.richTranscript.snapshot)
         let location = try XCTUnwrap(snapshot.locations.first)
         let entry = try XCTUnwrap(detail.document?.entries.first { $0.id == location.entryID })
-        let item = try XCTUnwrap(snapshot.artifact?.items.first {
-            $0.id != location.itemID && $0.section == "key_points"
+        let item = try XCTUnwrap(detail.richTranscript.items(for: entry.id).first)
+        let citation = try XCTUnwrap(snapshot.locations.first {
+            $0.itemID == item.id && $0.entryID == entry.id && $0.canJump
         })
+        let start = try XCTUnwrap(citation.start)
+        let end = try XCTUnwrap(citation.end)
         detail.selectedTab = "Summary"
         await settle(host)
         assertHighlights(host, present: false)
@@ -57,31 +60,16 @@ final class ScarecrowDetailSideBySideTests: XCTestCase {
 
         detail.selectedTab = "Transcript"
         detail.richTranscript.highlightedEntry = nil
+        detail.richTranscript.highlightedRange = nil
         detail.richTranscript.highlightedItem = nil
         await settle(host)
         assertHighlights(host, present: false)
-        if let mark = accessibilityElements(host).first(where: {
-            axValue($0, "accessibilityIdentifier") as? String == "scarecrow.rich.reverse.\(entry.id)"
-        }) as? NSAccessibilityProtocol, mark.accessibilityPerformPress() {
-            await settle(host)
-            let roots = [host] + (window.childWindows ?? []).compactMap(\.contentView)
-            let button = roots.flatMap { accessibilityElements($0) }.first { element in
-                axValue(element, "accessibilityRole") as? String == "AXButton" &&
-                    ["accessibilityTitle", "accessibilityLabel"].contains { key in
-                        axValue(element, key) as? String == item.text
-                    }
-            }
-            if let button = button as? NSAccessibilityProtocol {
-                XCTAssertTrue(button.accessibilityPerformPress())
-            } else {
-                detail.navigateRichItem(item, from: entry)
-            }
-        } else {
-            detail.navigateRichItem(item, from: entry)
-        }
+        XCTAssertNil(detail.richTranscript.highlightedRange)
+        detail.navigateRichItem(item, from: entry)
         await settle(host)
         XCTAssertEqual(detail.selectedTab, "Transcript")
         XCTAssertEqual(detail.richTranscript.highlightedEntry, entry.id)
+        XCTAssertEqual(detail.richTranscript.highlightedRange, start..<end)
         XCTAssertEqual(detail.richTranscript.highlightedItem, item.id)
         assertHighlights(host, present: true)
     }
