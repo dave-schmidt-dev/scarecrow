@@ -5,6 +5,9 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 
 ## [Unreleased]
 
+### Changed
+
+- After Publish, the processing list shows audio compression running, then done or skipped with a reason.
 ### Fixed
 
 - Plain-microphone recordings now recognize pauses over background hum, so the first lines arrive without the 30-second wait.

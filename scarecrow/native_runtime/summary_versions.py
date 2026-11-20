@@ -502,6 +502,7 @@ def _run_native_pipeline(
         session_dir,
         progress_callback=progress_callback,
         summarize_fn=resumable_summarize,
+        defer_compress=True,
         skip_summary=skip_summary,
         diarize_fn=resumable_diarize,
         speaker_review_hook=resumable_speaker_review,

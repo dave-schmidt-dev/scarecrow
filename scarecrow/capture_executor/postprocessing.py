@@ -151,6 +151,7 @@ class PostprocessingMixin:
 
                 # Inert until the native path is known; the legacy branch
                 # reports no steps.
+                self.processing_steps = None
                 steps = ProcessingSteps()
                 step_error: BaseException | None = None
                 step_stopped = False
@@ -188,6 +189,7 @@ class PostprocessingMixin:
                             getattr(runtime, "emit_processing_step", None),
                             stop_errors=(NativePipelineControlRequestedError,),
                         )
+                        self.processing_steps = steps
                         steps.announce()
                     if not skip_summary and not legacy_default:
                         from scarecrow.native_runtime.summary_admission import (
@@ -353,23 +355,31 @@ class PostprocessingMixin:
                         )
                 finally:
                     # Every step ends terminal before pipeline_finished.
-                    steps.close(step_error, stopped=step_stopped)
+                    hold = success and not (
+                        discarded or processing_skipped or review_timed_out
+                    )
+                    held_steps = (Step.COMPRESS,) if hold else ()
+                    steps.close(step_error, stopped=step_stopped, hold=held_steps)
                     with self._lock:
                         self._pipeline_thread = None
                         retry = self._pipeline_retry_requested and not success
                         self._pipeline_retry_requested = False
-                    on_complete(
-                        success,
-                        error,
-                        summary_skipped=summary_skipped,
-                        processing_skipped=processing_skipped,
-                        discarded=discarded,
-                        review_timed_out=review_timed_out,
-                        # Read now: a stop-time rename moves session_dir.
-                        recording_address=(
-                            None if discarded else session.session_dir.name
-                        ),
-                    )
+                    try:
+                        on_complete(
+                            success,
+                            error,
+                            summary_skipped=summary_skipped,
+                            processing_skipped=processing_skipped,
+                            discarded=discarded,
+                            review_timed_out=review_timed_out,
+                            # Read now: a stop-time rename moves session_dir.
+                            recording_address=(
+                                None if discarded else session.session_dir.name
+                            ),
+                        )
+                    finally:
+                        steps.close()
+                        self.processing_steps = None
                     if retry:
                         self.begin_postprocessing(on_complete)
 

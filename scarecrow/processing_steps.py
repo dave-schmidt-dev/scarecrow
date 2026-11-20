@@ -7,12 +7,13 @@ where that work runs.  It hands the tracker down as ``step_callback`` through
 ``run_native_post_session_pipeline`` and ``run_native_pipeline``
 (``scarecrow/native_runtime/summary_versions.py``) to
 :func:`scarecrow.pipeline.run_post_session_pipeline`, which reports
-``compress``, ``diarize``, ``speaker_review``, ``generate`` and ``review``.
+``diarize``, ``speaker_review``, ``generate`` and ``review``.
 ``run_native_pipeline`` also flips the active step to ``waiting`` for the
 duration of every human decision.  ``publish`` covers the release of the
 recording's processing marker (``complete_postprocessing``), the point at which
 the recording stops being protected and shows as complete; the ordered runner
-itself has no publish work of its own.
+itself has no publish work of its own. The native completion callback reports
+``compress`` last, while shrinking the published recording's audio.
 
 Wire shape
 ----------
@@ -24,8 +25,8 @@ runtime event::
      "state": <runtime state, normally "processing">,
      "timestamp": <unix seconds, float>,
      "payload": {
-         "step": "admission" | "compress" | "diarize" | "speaker_review"
-                 | "generate" | "review" | "publish",
+         "step": "admission" | "diarize" | "speaker_review"
+                 | "generate" | "review" | "publish" | "compress",
          "state": "pending" | "running" | "waiting" | "done" | "failed"
                   | "skipped",
          "index": <int, 1-based position in the fixed order above>,
@@ -206,6 +207,9 @@ class ProcessingSteps:
             if self._states[step] in TERMINAL_STEP_STATES:
                 return
             thread = self._end_with_error_locked(step, error)
+            self._skip_unfinished_locked(
+                STOP_REQUESTED if isinstance(error, self._stop_errors) else ""
+            )
         self._join(thread)
 
     def skip(self, *names: ProcessingStepName | str, detail: str = "") -> None:
@@ -225,18 +229,23 @@ class ProcessingSteps:
             self._join(thread)
 
     def close(
-        self, error: BaseException | None = None, *, stopped: bool = False
+        self,
+        error: BaseException | None = None,
+        *,
+        stopped: bool = False,
+        hold: Iterable[ProcessingStepName] = (),
     ) -> None:
         """End the run: finish the active step and skip every unfinished step.
 
         Idempotent.  With ``error`` (or ``stopped``) the active step ends as
         failed (or skipped); without either it ends as failed with the
-        content-free class ``Incomplete``.
+        content-free class ``Incomplete``. Steps in ``hold`` retain their state.
         """
+        held = frozenset(hold)
         with self._lock:
             thread = None
             stop = stopped or isinstance(error, self._stop_errors)
-            if self._active is not None:
+            if self._active is not None and self._active not in held:
                 if stop:
                     thread = self._end_locked(
                         self._active,
@@ -245,7 +254,7 @@ class ProcessingSteps:
                     )
                 else:
                     thread = self._end_with_error_locked(self._active, error)
-            self._skip_unfinished_locked(STOP_REQUESTED if stop else "")
+            self._skip_unfinished_locked(STOP_REQUESTED if stop else "", held)
         self._join(thread)
 
     @contextlib.contextmanager
@@ -289,26 +298,24 @@ class ProcessingSteps:
         self, step: ProcessingStepName, error: BaseException | None
     ) -> threading.Thread | None:
         if isinstance(error, self._stop_errors):
-            thread = self._end_locked(
+            return self._end_locked(
                 step, ProcessingStepState.SKIPPED, detail=STOP_REQUESTED
             )
-            self._skip_unfinished_locked(STOP_REQUESTED)
-            return thread
         kind = type(error).__name__ if error is not None else "Incomplete"
         self._errors[step] = _clip(f"{kind} during {step.value}")
         # Only typed errors carry a reason phrase; never the running detail.
         reason = getattr(error, "step_detail", "")
-        thread = self._end_locked(
+        return self._end_locked(
             step,
             ProcessingStepState.FAILED,
             detail=reason if isinstance(reason, str) else "",
         )
-        self._skip_unfinished_locked("")
-        return thread
 
-    def _skip_unfinished_locked(self, detail: str) -> None:
+    def _skip_unfinished_locked(
+        self, detail: str, held: frozenset[ProcessingStepName] = frozenset()
+    ) -> None:
         for step in self._order:
-            if self._states[step] not in TERMINAL_STEP_STATES:
+            if step not in held and self._states[step] not in TERMINAL_STEP_STATES:
                 self._end_locked(step, ProcessingStepState.SKIPPED, detail=detail)
 
     def _end_locked(
