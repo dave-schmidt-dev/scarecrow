@@ -299,3 +299,71 @@ def test_muted_system_does_not_trigger_aec_startup_warning(liveness_fixture) -> 
     )
     owner._monitor_capture_liveness()
     assert _liveness_messages(events) == []
+
+
+@pytest.mark.parametrize("resumed", [False, True], ids=["start", "resume"])
+def test_quiet_system_with_healthy_aec_reports_no_failure(
+    liveness_fixture, resumed
+) -> None:
+    clock, owner, events = liveness_fixture
+    owner._sys_capture = _ProgressResource(clock)
+    owner._aec_capture = _HeadlessResource()
+    # On quiet hardware the mic can be alive before its first callback.
+    owner._aec_capture.has_received_callback = False
+    if resumed:
+        owner._reset_liveness()
+    clock.advance(15.0)
+    owner._audio_recorder.capture_progress.update(
+        first_frame_at=owner._started_at,
+        last_frame_at=clock(),
+        frame_count=15,
+        last_write_at=clock(),
+        write_count=15,
+    )
+    owner._monitor_capture_liveness()
+    assert _liveness_messages(events) == []
+
+
+def test_quiet_system_with_dead_aec_reports_missing_frames(liveness_fixture) -> None:
+    clock, owner, events = liveness_fixture
+    owner._sys_capture = _ProgressResource(clock)
+    owner._aec_capture = _HeadlessResource(alive=False)
+    clock.advance(15.0)
+    owner._audio_recorder.capture_progress.update(
+        first_frame_at=owner._started_at,
+        last_frame_at=clock(),
+        frame_count=15,
+        last_write_at=clock(),
+        write_count=15,
+    )
+    owner._monitor_capture_liveness()
+    assert "Capture failure: sys delivered no frames within 10s" in _liveness_messages(
+        events
+    )
+
+
+def test_stalled_system_with_healthy_aec_reports_stall(liveness_fixture) -> None:
+    clock, owner, events = liveness_fixture
+    owner._sys_capture = _ProgressResource(clock)
+    owner._aec_capture = _HeadlessResource()
+    owner._aec_capture.has_received_callback = False
+    owner._sys_capture.capture_progress.update(
+        first_frame_at=clock(),
+        last_frame_at=clock(),
+        frame_count=1,
+        last_write_at=clock(),
+        write_count=1,
+    )
+    clock.advance(3.0)
+    owner._audio_recorder.capture_progress.update(
+        first_frame_at=owner._started_at,
+        last_frame_at=clock(),
+        frame_count=3,
+        last_write_at=clock(),
+        write_count=3,
+    )
+    owner._monitor_capture_liveness()
+    assert any(
+        message.startswith("Capture failure: sys frames stalled for ")
+        for message in _liveness_messages(events)
+    )
