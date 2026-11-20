@@ -7,6 +7,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 
 ### Fixed
 
+- A quiet Mac no longer shows a false “Capture failure: sys delivered no frames” message while the echo-cancelled microphone is healthy.
 - Plain-microphone recordings now recognize pauses over background hum, so the first lines arrive without the 30-second wait.
 
 ## [4.0.1] - 2026-11-19
