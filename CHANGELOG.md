@@ -5,6 +5,10 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 
 ## [Unreleased]
 
+### Fixed
+
+- Plain-microphone recordings now recognize pauses over background hum, so the first lines arrive without the 30-second wait.
+
 ## [4.0.1] - 2026-11-19
 
 ### Fixed

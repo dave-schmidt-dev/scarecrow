@@ -5,6 +5,8 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
+DEFAULT_VAD_NOISE_MULTIPLIER = 2.5
+
 
 def _parse_recordings_dir(value: str | None) -> Path:
     """Resolve DEFAULT_RECORDINGS_DIR from SCARECROW_DEFAULT_RECORDINGS_DIR.
@@ -253,6 +255,9 @@ class Config:
     # built-in mic (scarecrow/mic_call_mode.py); set live by the capture monitor.
     MIC_CALL_MODE_GAIN: float = 1.0
     VAD_SILENCE_THRESHOLD: float = 0.003  # RMS below this counts as silence
+    MIC_VAD_FLOOR_HISTORY_SECONDS: float = 30.0
+    MIC_VAD_MAX_THRESHOLD: float = 0.010
+    MIC_VAD_NOISE_MULTIPLIER: float = DEFAULT_VAD_NOISE_MULTIPLIER
     VAD_MIN_SILENCE_MS: int = 1250  # consecutive silence before triggering drain
     VAD_MAX_BUFFER_SECONDS: int = 30  # hard drain if no silence found by this point
     # Signal-level AEC (scarecrow/aec_capture.py, default-on) cancels speaker
