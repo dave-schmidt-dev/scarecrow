@@ -12,6 +12,8 @@ from dataclasses import dataclass
 from numbers import Real
 from typing import Any
 
+from scarecrow.config import DEFAULT_VAD_NOISE_MULTIPLIER
+
 log = logging.getLogger("scarecrow.batch_policy")
 
 
@@ -126,7 +128,7 @@ class BatchGatePolicy:
     """Evaluate VAD and absolute-energy gates without owning capture state."""
 
     _SYS_EMPTY_NOISE_FLOOR = 0.0008
-    _SYS_NOISE_MULTIPLIER = 2.5
+    _SYS_NOISE_MULTIPLIER = DEFAULT_VAD_NOISE_MULTIPLIER
     _SYS_ABSOLUTE_SILENCE_FLOOR = 0.0010
     # Fixed synthetic 100 ms fixtures separate the music-like proxy (<2) from
     # labeled quiet speech (>2); this is not a physical-audio qualification.
@@ -168,12 +170,25 @@ class BatchGatePolicy:
         """Bounded noise-relative threshold for system audio."""
         base_threshold = getattr(cfg, "SYS_VAD_SILENCE_THRESHOLD", 0.002)
         max_threshold = getattr(cfg, "SYS_VAD_MAX_THRESHOLD", 0.010)
+        return cls.noise_relative_threshold(
+            energies, base_threshold, max_threshold, cls._SYS_NOISE_MULTIPLIER
+        )
+
+    @classmethod
+    def noise_relative_threshold(
+        cls,
+        energies: Sequence[object] | None,
+        base_threshold: float,
+        max_threshold: float,
+        multiplier: float,
+    ) -> float:
+        """Bound the noise-relative silence threshold for either capture path."""
         if energies is None or len(energies) == 0:
             return base_threshold
         noise = cls.estimate_noise_floor(energies)
         return max(
             base_threshold,
-            min(max_threshold, noise * cls._SYS_NOISE_MULTIPLIER),
+            min(max_threshold, noise * multiplier),
         )
 
     def system_profile(

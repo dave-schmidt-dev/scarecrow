@@ -8,6 +8,7 @@ import os
 import queue
 import threading
 import time
+from collections import deque
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -15,6 +16,7 @@ import numpy as np
 
 from scarecrow import config
 from scarecrow.audio_util import ChunkBuffer
+from scarecrow.batch_policy.policies import BatchGatePolicy
 from scarecrow.capture_gain import CaptureGainAccumulator, WriterQueueItem
 from scarecrow.config import Config
 from scarecrow.recorder_clock import RecorderSourceClockMixin
@@ -67,6 +69,10 @@ class AudioRecorder(
         self._buffer = ChunkBuffer(
             self._sample_rate, self._stt_sample_rate, input_format="int16"
         )
+        # End-frame positions bound the history even with variable callback sizes.
+        self._floor_history: deque[tuple[int, float]] = deque()
+        self._floor_end_frame = 0
+        self._floor_window = int(sample_rate * _cfg.MIC_VAD_FLOOR_HISTORY_SECONDS)
         # Peak level for audio meter (updated in callback)
         self._peak_level: float = 0.0
         self._held_peak: float = 0.0
@@ -254,6 +260,11 @@ class AudioRecorder(
                 rms = level * float(
                     np.sqrt(np.mean((raw.astype(np.float32) / 32768.0) ** 2))
                 )
+                self._floor_end_frame += len(raw)
+                self._floor_history.append((self._floor_end_frame, rms))
+                cutoff = self._floor_end_frame - self._floor_window
+                while self._floor_history and self._floor_history[0][0] <= cutoff:
+                    self._floor_history.popleft()
                 # Buffer for batch transcription (post-gain, as Parakeet hears)
                 self._buffer_chunk(data_copy, rms, len(raw), queued, ticket)
 
@@ -356,6 +367,8 @@ class AudioRecorder(
             self._default_at_open = current_default
 
             with self._lock:
+                self._floor_history.clear()
+                self._floor_end_frame = 0
                 self._recording = True
                 self._paused = paused
 
@@ -421,6 +434,16 @@ class AudioRecorder(
         """Flush-all drain paired atomically with its frozen source span map."""
         return self._resolve_clock(self._buffer.drain_buffer_with_spans())
 
+    def _room_silence_threshold(self) -> float:
+        with self._lock:
+            energies = [energy for _, energy in self._floor_history]
+        return BatchGatePolicy.noise_relative_threshold(
+            energies,
+            self._cfg.VAD_SILENCE_THRESHOLD,
+            self._cfg.MIC_VAD_MAX_THRESHOLD,
+            self._cfg.MIC_VAD_NOISE_MULTIPLIER,
+        )
+
     def drain_to_silence_with_spans(
         self,
         silence_threshold: float | None = None,
@@ -429,7 +452,7 @@ class AudioRecorder(
     ):
         """``drain_to_silence`` returning a ``SourceDrain`` (audio + span map)."""
         if silence_threshold is None:
-            silence_threshold = self._cfg.VAD_SILENCE_THRESHOLD
+            silence_threshold = self._room_silence_threshold()
         if min_silence_ms is None:
             min_silence_ms = self._cfg.VAD_MIN_SILENCE_MS
         if max_buffer_seconds is None:
@@ -461,7 +484,7 @@ class AudioRecorder(
         cannot drift from this behavior.
         """
         if silence_threshold is None:
-            silence_threshold = self._cfg.VAD_SILENCE_THRESHOLD
+            silence_threshold = self._room_silence_threshold()
         if min_silence_ms is None:
             min_silence_ms = self._cfg.VAD_MIN_SILENCE_MS
         if max_buffer_seconds is None:
