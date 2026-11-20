@@ -198,6 +198,7 @@ def run_post_session_pipeline(
     progress_callback: Callable[[str], None],
     summarize_fn: Callable[[], Path | None],
     compress_fn: Callable[[], None] | None = None,
+    defer_compress: bool = False,
     skip_summary: bool = False,
     diarize_fn: Callable[[], tuple[bool, list[dict], float]] | None = None,
     speaker_review_hook: Callable[[list[dict]], None] | None = None,
@@ -221,7 +222,8 @@ def run_post_session_pipeline(
     ``step_callback`` is the run's ``ProcessingSteps`` tracker (wire shape in
     :mod:`scarecrow.processing_steps`; ``None`` reports nothing).  Each step
     reports ``running`` then ``done`` (compress, diarize, speaker_review,
-    generate, review); a step this call does not run is ``skipped``.  On the
+    generate, review). Without a compression hook, compression is skipped
+    unless ``defer_compress=True`` leaves it pending for the caller. On the
     way out, an escaping hook exception marks its step failed (or skipped for
     an owner stop) and every unfinished step skipped.
 
@@ -234,7 +236,7 @@ def run_post_session_pipeline(
     if compress_fn is not None:
         with steps.step(Step.COMPRESS):
             compress_fn()
-    else:
+    elif not defer_compress:
         steps.skip(Step.COMPRESS, detail=NOT_NEEDED)
 
     if skip_summary:

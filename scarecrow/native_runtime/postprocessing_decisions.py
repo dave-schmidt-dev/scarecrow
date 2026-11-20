@@ -15,12 +15,14 @@ from scarecrow.decision_runtime import (
     QueueDecisionAdapter,
     parse_decision_result,
 )
+from scarecrow.processing_steps import NOT_NEEDED
 from scarecrow.runtime_protocol import (
     MAX_DECISION_WAIT_SECONDS,
     DecisionKind,
     DecisionRequest,
     DecisionResult,
     EventName,
+    ProcessingStepName,
     RuntimeErrorCode,
     RuntimeState,
     _bounded_text,
@@ -61,6 +63,8 @@ class PostprocessingDecisionsMixin:
             recording_address: str | None = None,
             review_timed_out: bool = False,
         ) -> None:
+            steps = getattr(self.capture, "processing_steps", None)
+            reason = NOT_NEEDED
             if (
                 fresh
                 and success
@@ -70,7 +74,13 @@ class PostprocessingDecisionsMixin:
                 and isinstance(recording_address, str)
                 and recording_address
             ):
-                compact_finished_recording(self, recording_address)
+                reason = compact_finished_recording(self, recording_address, steps)
+            if steps is not None:
+                if reason is None:
+                    steps.done(ProcessingStepName.COMPRESS)
+                else:
+                    steps.skip(ProcessingStepName.COMPRESS, detail=reason)
+                steps.close()
             with self._lock:
                 if success:
                     self._transition(

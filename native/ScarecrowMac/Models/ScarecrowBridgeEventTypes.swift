@@ -122,9 +122,9 @@ public struct ScarecrowLegacyRecoveryNotice: Equatable, Sendable {
 /// `scarecrow/processing_steps.py`; `detail` and `error` are content-free by contract.
 public struct ScarecrowProcessingStep: Equatable, Sendable, Identifiable {
     public enum Step: String, CaseIterable, Sendable {
-        case admission, compress, diarize
+        case admission, diarize
         case speakerReview = "speaker_review"
-        case generate, review, publish
+        case generate, review, publish, compress
     }
 
     public enum State: String, CaseIterable, Sendable {
