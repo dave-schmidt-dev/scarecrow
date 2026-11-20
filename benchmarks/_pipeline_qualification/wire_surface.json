@@ -468,12 +468,12 @@
           "PROCESSING_STEP_ORDER",
           [
             "admission",
-            "compress",
             "diarize",
             "speaker_review",
             "generate",
             "review",
-            "publish"
+            "publish",
+            "compress"
           ]
         ],
         [
