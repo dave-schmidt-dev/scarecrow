@@ -1,3 +1,5 @@
+import AppKit
+import SwiftUI
 import CryptoKit
 import Darwin
 import AVFAudio
@@ -129,6 +131,115 @@ final class ScarecrowRecordingAutonameTests: XCTestCase {
         for _ in 0..<300 where library.isAutomaticallyTitling { try await Task.sleep(for: .milliseconds(10)) }
         XCTAssertFalse(library.isAutomaticallyTitling)
     }
+    private func catalogRow(in root: URL) throws -> ScarecrowMacRecordingRow {
+        try XCTUnwrap(ScarecrowMacRecordingCatalog(recordingsDirectory: root).load().first {
+            $0.canonicalDirectoryName == address
+        })
+    }
+
+    func testSuggestTitleRetriesFailedAutomaticTitle() async throws {
+        let (root, defaults, library, bridge) = try fixture()
+        let prefs = ScarecrowRecordingDefaults(defaults: defaults)
+        let store = ScarecrowMacRecordingMetadataStore(recordingsDirectory: root)
+        bridge.failure = .polled(error: "archive_model_load_failed")
+        library.automaticTitle(afterCompletion: address, bridge: bridge, preferences: prefs)
+        try await wait(library)
+        XCTAssertEqual(bridge.starts, 1)
+        XCTAssertTrue(bridge.requests.contains("archive_job_status"))
+        XCTAssertTrue(try store.load().isEmpty)
+
+        let row = try catalogRow(in: root)
+        XCTAssertTrue(library.canSuggestTitle(for: row))
+        bridge.failure = nil
+        library.suggestTitle(for: row, bridge: bridge, preferences: prefs)
+        XCTAssertFalse(library.canSuggestTitle(for: row), "A pending title hides the retry action")
+        try await wait(library)
+        XCTAssertEqual(bridge.starts, 2)
+        let metadata = try XCTUnwrap(store.load()[address])
+        XCTAssertEqual(metadata.displayTitle, "2026-10-15 Local Project Planning")
+        XCTAssertEqual(metadata.titleOrigin, "generated")
+        XCTAssertFalse(library.canSuggestTitle(for: try catalogRow(in: root)))
+    }
+
+    func testSuggestTitlePreservesOwnerTitleEvenWithStaleRow() async throws {
+        let (root, defaults, library, bridge) = try fixture()
+        let untitled = try catalogRow(in: root)
+        let saved = await library.saveMetadata(sessionID: address, displayTitle: "Owner typed name", details: nil)
+        XCTAssertTrue(saved)
+        let titled = try catalogRow(in: root)
+        XCTAssertFalse(library.canSuggestTitle(for: titled))
+        for row in [titled, untitled] {
+            library.suggestTitle(for: row, bridge: bridge, preferences: .init(defaults: defaults))
+            try await wait(library)
+            let metadata = try XCTUnwrap(ScarecrowMacRecordingMetadataStore(recordingsDirectory: root).load()[address])
+            XCTAssertEqual(metadata.displayTitle, "Owner typed name")
+            XCTAssertEqual(metadata.titleOrigin, "manual")
+        }
+    }
+
+    func testSuggestTitleWorksWithAutomaticTitlesDisabled() async throws {
+        let (root, defaults, library, bridge) = try fixture()
+        let prefs = ScarecrowRecordingDefaults(defaults: defaults)
+        prefs.saveAutomaticTitles(false)
+        let row = try catalogRow(in: root)
+        XCTAssertTrue(library.canSuggestTitle(for: row))
+        library.suggestTitle(for: row, bridge: bridge, preferences: prefs)
+        try await wait(library)
+        XCTAssertEqual(bridge.starts, 1)
+        XCTAssertEqual(try catalogRow(in: root).displayTitle, "2026-10-15 Local Project Planning")
+    }
+
+    func testMountedSuggestTitleButtonInvokesRowAndDisappearsAfterRename() async throws {
+        let (root, _, library, bridge) = try fixture()
+        let row = try catalogRow(in: root)
+        library.refresh()
+        for _ in 0..<300 where library.isRefreshing { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(library.rows.map(\.canonicalDirectoryName), [address])
+        let client = ScarecrowRecordingDocumentClient(bridge: bridge, recordingsDirectory: root)
+        var invoked: [String] = []
+        let view = ScarecrowRecordingLibraryView(library: library, client: client, autoRefresh: false,
+            suggestTitle: { invoked.append($0.canonicalDirectoryName) })
+        typealias AX = ScarecrowHostingAccessibility
+        AX.enable(for: self)
+        let bounds = NSRect(x: 0, y: 0, width: 1100, height: 680)
+        let window = NSWindow(contentRect: bounds, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let host = NSHostingView(rootView: view)
+        host.frame = bounds
+        window.contentView = host
+        let identifier = "scarecrow.recordings.suggestTitle." + address
+        let found = await AX.element(identifier, in: host)
+        let button = try XCTUnwrap(found)
+        XCTAssertEqual(AX.value(button, "accessibilityRole") as? String, "AXButton")
+        XCTAssertTrue(["accessibilityLabel", "accessibilityTitle"].contains {
+            AX.value(button, $0) as? String == "Suggest title"
+        })
+        try retainSuggestTitleRender(host)
+        XCTAssertEqual(AX.performPress(button), true)
+        await AX.drain(host)
+        XCTAssertEqual(invoked, [row.canonicalDirectoryName])
+
+        let saved = await library.saveMetadata(sessionID: address, displayTitle: "Owner typed name", details: nil)
+        XCTAssertTrue(saved)
+        await AX.drain(host)
+        XCTAssertTrue(AX.text(in: host).contains("Owner typed name"))
+        let hidden = await AX.element(identifier, in: host, timeout: 0.2)
+        XCTAssertNil(hidden)
+        XCTAssertFalse(AX.text(in: host).contains("Suggest title"))
+    }
+
+    private func retainSuggestTitleRender(_ host: NSView) throws {
+        guard let path = ProcessInfo.processInfo.environment["SCARECROW_SUGGEST_TITLE_RENDER_DIR"] else { return }
+        guard (path as NSString).isAbsolutePath else { return XCTFail("Expected an absolute render directory") }
+        let directory = URL(fileURLWithPath: path, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+        host.effectiveAppearance.performAsCurrentDrawingAppearance { host.cacheDisplay(in: host.bounds, to: bitmap) }
+        try XCTUnwrap(bitmap.representation(using: .png, properties: [:])).write(
+            to: directory.appendingPathComponent("suggest-title-action.png"), options: .atomic)
+    }
+
     func testDisabledPreferenceInvokesNoJobAndLegacyUnknownTitleWins() async throws {
         let (root, defaults, library, bridge) = try fixture()
         let prefs = ScarecrowRecordingDefaults(defaults: defaults)

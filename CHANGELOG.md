@@ -5,9 +5,14 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 
 ## [Unreleased]
 
+### Added
+
+- For a finished recording without a title, choose “Suggest title” in Recordings to generate one the same way Scarecrow does after recording. Titles you typed are never replaced.
+
 ### Changed
 
 - After Publish, the processing list shows audio compression running, then done or skipped with a reason.
+
 ### Fixed
 
 - A quiet Mac no longer shows a false “Capture failure: sys delivered no frames” message while the echo-cancelled microphone is healthy.

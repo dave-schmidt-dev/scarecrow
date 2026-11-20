@@ -1,5 +1,6 @@
 """Archive UI composition contracts supporting causal native state/render tests."""
 
+import re
 from pathlib import Path
 
 from tests.helpers import suite_test_files
@@ -29,6 +30,20 @@ def test_library_composes_archive_client_without_capture_subscription_mutation()
     assert "searchIncomplete" in library
     assert "row.canonicalDirectoryName" in library
     assert "onEvent =" not in screens + library
+
+
+def test_recordings_screen_wires_suggest_title_to_the_recordings_model():
+    screens = (MAC / "Views/ScarecrowMacContentView+Screens.swift").read_text()
+    arguments = screens.split("ScarecrowRecordingLibraryView(", 1)[1].split(
+        ".id(shareExporter", 1
+    )[0]
+    assert re.search(
+        r"\bsuggestTitle\s*:\s*\{\s*(?:(?P<row>\w+)\s+in\s+)?"
+        r"recordings\.suggestTitle\s*\(\s*for\s*:\s*(?(row)(?P=row)|\$0)\s*,\s*"
+        r"bridge\s*:\s*model\.bridge\s*,\s*"
+        r"preferences\s*:\s*model\.recordingDefaultsStore\s*\)\s*\}",
+        arguments,
+    )
 
 
 def test_detail_mutation_receipts_drafts_and_snapshot_rendering_are_connected():
