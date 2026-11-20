@@ -2,7 +2,7 @@
 
 import os
 
-__version__ = "4.0.1"
+__version__ = "4.1.0"
 
 # Scarecrow is local-only: no third-party library may report usage off the
 # machine. pyannote 4 builds an OTLP exporter to otel.pyannote.ai at import

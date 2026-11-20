@@ -1,6 +1,6 @@
 [project]
 name = "scarecrow"
-version = "4.0.1"
+version = "4.1.0"
 description = "Native recording runtime and maintenance CLI"
 requires-python = ">=3.12"
 dependencies = [

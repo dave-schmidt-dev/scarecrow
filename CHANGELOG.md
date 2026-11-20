@@ -5,6 +5,8 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 
 ## [Unreleased]
 
+## [4.1.0] - 2026-11-20
+
 ### Added
 
 - Each library card now shows the recording’s length next to its status.

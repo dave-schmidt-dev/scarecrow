@@ -418,7 +418,7 @@ def test_public_package_version_and_optional_prototype_dependencies() -> None:
 
     root = Path(__file__).resolve().parents[1]
     metadata = tomllib.loads((root / "pyproject.toml").read_text())
-    assert metadata["project"]["version"] == scarecrow.__version__ == "4.0.1"
+    assert metadata["project"]["version"] == scarecrow.__version__ == "4.1.0"
     dependencies = metadata["project"]["dependencies"]
     development = metadata["dependency-groups"]["dev"]
     assert not any("textual" in item.lower() for item in dependencies + development)
