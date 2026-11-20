@@ -7,6 +7,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 
 ### Added
 
+- Each library card now shows the recording’s length next to its status.
 - For a finished recording without a title, choose “Suggest title” in Recordings to generate one the same way Scarecrow does after recording. Titles you typed are never replaced.
 
 ### Changed
