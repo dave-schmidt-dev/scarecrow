@@ -308,6 +308,8 @@ def test_quiet_system_with_healthy_aec_reports_no_failure(
     clock, owner, events = liveness_fixture
     owner._sys_capture = _ProgressResource(clock)
     owner._aec_capture = _HeadlessResource()
+    # On quiet hardware the mic can be alive before its first callback.
+    owner._aec_capture.has_received_callback = False
     if resumed:
         owner._reset_liveness()
     clock.advance(15.0)
@@ -344,6 +346,7 @@ def test_stalled_system_with_healthy_aec_reports_stall(liveness_fixture) -> None
     clock, owner, events = liveness_fixture
     owner._sys_capture = _ProgressResource(clock)
     owner._aec_capture = _HeadlessResource()
+    owner._aec_capture.has_received_callback = False
     owner._sys_capture.capture_progress.update(
         first_frame_at=clock(),
         last_frame_at=clock(),
