@@ -56,8 +56,29 @@ final class ScarecrowDetailSideBySideTests: XCTestCase {
         try retainRender(host, filename: "wide-link-followed.png")
 
         detail.selectedTab = "Transcript"
+        detail.richTranscript.highlightedEntry = nil
+        detail.richTranscript.highlightedItem = nil
         await settle(host)
-        detail.navigateRichItem(item, from: entry)
+        assertHighlights(host, present: false)
+        if let mark = accessibilityElements(host).first(where: {
+            axValue($0, "accessibilityIdentifier") as? String == "scarecrow.rich.reverse.\(entry.id)"
+        }) as? NSAccessibilityProtocol, mark.accessibilityPerformPress() {
+            await settle(host)
+            let roots = [host] + (window.childWindows ?? []).compactMap(\.contentView)
+            let button = roots.flatMap { accessibilityElements($0) }.first { element in
+                axValue(element, "accessibilityRole") as? String == "AXButton" &&
+                    ["accessibilityTitle", "accessibilityLabel"].contains { key in
+                        axValue(element, key) as? String == item.text
+                    }
+            }
+            if let button = button as? NSAccessibilityProtocol {
+                XCTAssertTrue(button.accessibilityPerformPress())
+            } else {
+                detail.navigateRichItem(item, from: entry)
+            }
+        } else {
+            detail.navigateRichItem(item, from: entry)
+        }
         await settle(host)
         XCTAssertEqual(detail.selectedTab, "Transcript")
         XCTAssertEqual(detail.richTranscript.highlightedEntry, entry.id)

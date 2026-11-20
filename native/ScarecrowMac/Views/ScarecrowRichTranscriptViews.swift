@@ -111,7 +111,7 @@ struct ScarecrowRichReverseMarks: View {
                         VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
                             Text("Cited in summary").scarecrowFont(.headline)
                             ForEach(items) { item in
-                                Button(item.text) { showsItems = false; detail.navigateRichItem(item) }
+                                Button(item.text) { showsItems = false; detail.navigateRichItem(item, from: entry) }
                             }
                         }.padding()
                         }.frame(width: 360, height: 360)
