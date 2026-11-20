@@ -136,7 +136,7 @@ public final class ScarecrowMacRecordingsViewModel: ObservableObject {
     private var catalog: ScarecrowMacRecordingCatalog
     @Published public private(set) var automaticTitleStatus: String?
     @Published public private(set) var automaticTitleUndo: AutomaticTitleUndo?
-    private var automaticTitleTasks: [String: (UUID, Task<Void, Never>)] = [:]
+    @Published private var automaticTitleTasks: [String: (UUID, Task<Void, Never>)] = [:]
     private var metadataStore: ScarecrowMacRecordingMetadataStore
     @Published public internal(set) var recoveryNoticeDismissal: ScarecrowRecoveryNoticeDismissal
     var recoveryDismissalStore: ScarecrowRecoveryNoticeDismissalStore
@@ -430,12 +430,28 @@ extension ScarecrowMacRecordingsViewModel {
     public func cancelAutomaticTitles() { for (_, task) in automaticTitleTasks.values { task.cancel() } }
     public func automaticTitle(afterCompletion address: String?, bridge: any ScarecrowBridgeServing,
                                preferences: ScarecrowRecordingDefaults) {
-        guard preferences.automaticTitles, let address, let folder = Self.folderName(address), automaticTitleTasks[folder] == nil else { return }
+        guard preferences.automaticTitles, let address, let folder = Self.folderName(address) else { return }
+        startTitle(folder, bridge: bridge, preferences: preferences, explicit: false)
+    }
+
+    func canSuggestTitle(for row: ScarecrowMacRecordingRow) -> Bool {
+        row.processingState == .complete && row.displayTitle == nil && automaticTitleTasks[row.canonicalDirectoryName] == nil
+    }
+
+    func suggestTitle(for row: ScarecrowMacRecordingRow, bridge: any ScarecrowBridgeServing,
+                      preferences: ScarecrowRecordingDefaults) {
+        guard canSuggestTitle(for: row) else { return }
+        startTitle(row.canonicalDirectoryName, bridge: bridge, preferences: preferences, explicit: true)
+    }
+
+    private func startTitle(_ folder: String, bridge: any ScarecrowBridgeServing,
+                            preferences: ScarecrowRecordingDefaults, explicit: Bool) {
+        guard automaticTitleTasks[folder] == nil else { return }
         let token = UUID(); let generation = libraryGeneration
         automaticTitleTasks[folder] = (token, Task { [weak self] in
             guard let self else { return }
             defer { if automaticTitleTasks[folder]?.0 == token { automaticTitleTasks.removeValue(forKey: folder) } }
-            await generateAutomaticTitle(folder, bridge: bridge, preferences: preferences, generation: generation)
+            await generateAutomaticTitle(folder, bridge: bridge, preferences: preferences, generation: generation, explicit: explicit)
         })
     }
     private func titleCommand(_ name: String, payload: [String: Any], bridge: any ScarecrowBridgeServing) async throws -> [String: Any] {
@@ -454,7 +470,7 @@ extension ScarecrowMacRecordingsViewModel {
         return (source, projection)
     }
     private func generateAutomaticTitle(_ address: String, bridge: any ScarecrowBridgeServing,
-                                        preferences: ScarecrowRecordingDefaults, generation: Int) async {
+                                        preferences: ScarecrowRecordingDefaults, generation: Int, explicit: Bool) async {
         let store = metadataStore; let root = recordingsDirectory; let catalog = catalog
         let intent = UUID().uuidString.lowercased()
         var admitted = false
@@ -476,7 +492,7 @@ extension ScarecrowMacRecordingsViewModel {
             dateFormatter.calendar = Calendar(identifier: .gregorian); dateFormatter.dateFormat = "yyyy-MM-dd"
             let date = dateFormatter.string(from: row.recordedAt)
             try Task.checkCancellation()
-            guard generation == libraryGeneration, preferences.automaticTitles else { throw CancellationError() }
+            guard generation == libraryGeneration, explicit || preferences.automaticTitles else { throw CancellationError() }
             let request: [String: Any] = ["recording_id": address, "expected_revision": document.revision,
                 "expected_source_sha256": preview.0, "expected_projection_digest": preview.1,
                 "intent_id": intent, "kind": "title", "system": "Return one descriptive local title.",
@@ -489,7 +505,7 @@ extension ScarecrowMacRecordingsViewModel {
             let deadline = ContinuousClock.now + .seconds(150)
             while true {
                 try Task.checkCancellation()
-                guard generation == libraryGeneration, preferences.automaticTitles else { throw CancellationError() }
+                guard generation == libraryGeneration, explicit || preferences.automaticTitles else { throw CancellationError() }
                 guard status["intent_id"] as? String == intent, status["intent_digest"] as? String == digest,
                       status["kind"] as? String == "title", let state = status["state"] as? String else { throw ScarecrowBridgeClientError.invalidFrame }
                 if state == "completed" { break }
@@ -507,7 +523,7 @@ extension ScarecrowMacRecordingsViewModel {
             let current = try await titleSnapshot(address, revision: document.revision, bridge: bridge)
             guard current == preview else { throw ScarecrowBridgeClientError.commandFailed("Recording changed before title publication.") }
             try Task.checkCancellation()
-            guard generation == libraryGeneration, preferences.automaticTitles else { throw CancellationError() }
+            guard generation == libraryGeneration, explicit || preferences.automaticTitles else { throw CancellationError() }
             automaticTitleStatus = "Saving automatic title…"
             let child = Task.detached {
                 try store.applyGenerated(sessionID: address, title: title, intentID: intent, projectionDigest: preview.1, guard: expected)

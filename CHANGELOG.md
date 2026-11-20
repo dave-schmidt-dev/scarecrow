@@ -5,6 +5,10 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 
 ## [Unreleased]
 
+### Added
+
+- For a finished recording without a title, choose “Suggest title” in Recordings to generate one the same way Scarecrow does after recording. Titles you typed are never replaced.
+
 ### Fixed
 
 - Plain-microphone recordings now recognize pauses over background hum, so the first lines arrive without the 30-second wait.
