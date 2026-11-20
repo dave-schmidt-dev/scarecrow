@@ -45,16 +45,17 @@ extension ScarecrowRecordingDetailViewModel {
         }
     }
     func navigateRichSource(_ location: ScarecrowRichLocation) {
-        guard verifiedRichArtifact != nil, richTranscript.select(location, document: document) else { return }
-        selectedTab = "Transcript"
+        guard verifiedRichArtifact != nil, richTranscript.select(location, document: document, highlightItem: isSideBySide) else { return }
+        if !isSideBySide { selectedTab = "Transcript" }
     }
-    func navigateRichItem(_ item: ScarecrowRichItem) {
+    // The reverse link will retain its originating transcript entry on wide windows.
+    func navigateRichItem(_ item: ScarecrowRichItem, from entry: ScarecrowRecordingEntry? = nil) {
         guard verifiedRichArtifact != nil else { return }
         if item.kind == "task" {
             guard taskRows.indices.contains(where: { verifiedTaskItem($0)?.id == item.id }) else { return }
-            selectedTab = "Transcript"
-        } else { selectedTab = "Summary" }
-        richTranscript.select(item)
+            if !isSideBySide { selectedTab = "Transcript" }
+        } else if !isSideBySide { selectedTab = "Summary" }
+        richTranscript.select(item, from: isSideBySide ? entry : nil)
     }
     func verifiedReferences(for entry: ScarecrowRecordingEntry) -> [ScarecrowReference] {
         guard inlineDraft == nil, !hasDraft, let document, let snapshot = references.snapshot,

@@ -12,6 +12,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 
 ### Changed
 
+- Wide windows show the recording transcript and summary side by side. Following a link highlights both ends. Narrow windows keep the tabs.
 - After Publish, the processing list shows audio compression running, then done or skipped with a reason.
 
 ### Fixed
