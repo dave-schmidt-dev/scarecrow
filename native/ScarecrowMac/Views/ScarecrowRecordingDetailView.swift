@@ -2,6 +2,11 @@ import AppKit
 import SwiftUI
 import ScarecrowShared
 
+// Placeholder until the wide detail layout is implemented.
+enum ScarecrowRecordingDetailLayout {
+    static func isSideBySide(width: CGFloat) -> Bool { false }
+}
+
 struct ScarecrowRecordingDetailView: View {
     @ObservedObject var detail: ScarecrowRecordingDetailViewModel
     let back: () -> Void

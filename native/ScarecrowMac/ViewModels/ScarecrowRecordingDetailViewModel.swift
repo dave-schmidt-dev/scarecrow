@@ -34,6 +34,8 @@ final class ScarecrowRecordingDetailViewModel: ObservableObject {
     }
     @Published var nonundoableExplanation: String?
     var acknowledgedEdit: Edit?; var acknowledgesNonundoable = false
+    // Width state reserved for the adaptive detail layout.
+    @Published var isSideBySide = false
     @Published var selectedTab = "Transcript"
     @Published var row: ScarecrowMacRecordingRow?
     @Published var document: ScarecrowRecordingDocument? {
