@@ -2,7 +2,7 @@
 
 One session at the Mac on the installed release candidate. Supersedes running
 `docs/attend-checklist.md` separately: every ATTEND item is folded in below
-(marked `ATTEND n`). Mark each line pass, or note what you saw; an agent files
+(marked `ATTEND n`). This is the historical build-49 checklist: for a later candidate, derive a new list from that candidate's CHANGELOG entries. Mark each line pass, or note what you saw; an agent files
 failures as blockers or `## Next release` lines.
 
 - **Version:** Scarecrow 4.0.0 (Mac app 0.6.0, build 49).
@@ -37,7 +37,7 @@ failures as blockers or `## Next release` lines.
 11. ATTEND 11: at wide and narrow widths, recording and paused, controls use the width before compacting; Pause/Resume does not move.
 12. ATTEND 4: close the window while recording (keeps recording), reopen from the Dock, Cmd-Q asks and Cancel keeps recording.
 13. **Live status (Task 6):** while recording, an agent runs `uv run python scripts/capture_status.py` and reports device, levels and state (already verified in the 15:17 owner run; repeat only if convenient).
-14. Known, deferred to next release: if nothing plays on the system when you Start, an "AEC degraded" warning (and possibly a system capture warning) can appear after about 10 s. Note it only if mic lines stop.
+14. Known, deferred to next release: if nothing plays on the system when you Start, an "AEC degraded" warning (and possibly a system capture warning) can appear after about 10 s. Note it only if mic lines stop. (4.1.0: the system capture warning no longer appears while the echo-cancelled microphone is healthy.)
 
 ## 3. Live transcript and speakers
 

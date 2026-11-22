@@ -18,7 +18,7 @@ intentionally absent from public clones. Two heading forms are used in practice:
 - `### [BUG-<slug>]`: formal bug entries. The pre-commit hook enforces that any such entry marked `- Status: squashed` must include a `- Regression test:` line referencing a test path (`tests/`) or test node (`::`).
 - `### [bug] <description>`: lightweight bug entries (lowercase); not enforced by the hook but follow the same documentation conventions.
 
-The project is closed-loop: [`INVARIANTS.md`](INVARIANTS.md) holds the system contracts (INV-1…INV-8 plus INV-9: exactly one live CoreAudio Process Tap per session, added 2026-08-07) and [`ledger.yaml`](ledger.yaml) tracks their gate-test coverage. A bug entry in an invariant's `area:` should cite it as `inv: INV-<id>` alongside `| files:` so the harvest tool can map it.
+The project is closed-loop: [`INVARIANTS.md`](INVARIANTS.md) holds the system contracts (INV-1…INV-9 and INV-11…INV-18; INV-10 is retired; INV-9: exactly one live CoreAudio Process Tap per session, added 2026-08-07) and [`ledger.yaml`](ledger.yaml) tracks their gate-test coverage. A bug entry in an invariant's `area:` should cite it as `inv: INV-<id>` alongside `| files:` so the harvest tool can map it.
 
 Future fixes in a maintainer checkout must follow these rules:
 
@@ -162,12 +162,12 @@ uv run --with textual python scripts/live_caption_prototype.py
 
 ### 2.0 output compatibility
 
-Prepared CLI/package **4.1.0** and Mac **0.6.0** identify this candidate. iOS remains
+CLI/package **4.1.0** (tag `v4.1.0`, released 2026-11-20) and Mac **0.6.0** identify the repository release. iOS remains
 **0.1.0** and its native build number remains **1**. Canonical Mac install builds
 reserve monotonically increasing integer build numbers (`CURRENT_PROJECT_VERSION`,
 consuming the number on each build attempt) with persistent state in `.build/mac_build_number`. Install from the canonical
 checkout. Linked worktrees are rejected to prevent duplicate counters.
-Final shipment validation is pending for the resulting candidate.
+A repository release is not an installed-app qualification: what the installed build still needs from the owner is tracked in `TASKS.md` (Awaiting milestone check), and final shipment validation is pending for each installed candidate.
 
 Schema 1 reads preserve their bytes. Accepted mutations write schema 2. Edit
 receipt retries must match the exact original request intent. Original recording
@@ -353,7 +353,7 @@ After Stop, the post-stop summary remains authoritative and receives a bounded r
 
 The post-stop model selection is frozen when Capture starts and applies only to that recording. Processing qualifies and immutably admits that exact asset on a background worker, with visible progress and the original failure reason while Capture commands remain responsive. When no model was selected at Start, post-stop resolution uses the configured Gemma 4 26B summarizer; it does not inherit the separate live-summary model. Recovery of another native recording uses that recording's protected marker selection or the normal default path. Pinned native recovery without a checkpoint reads the marker and audio/control metadata without synthesizing a legacy version-1 checkpoint; existing version-1 checkpoints retain the explicit-admission error. Intentional legacy reprocessing checks for an explicitly qualified selection before transcript/audio validation, default-model discovery or full-file hashing, so it returns promptly when that selection is absent.
 
-Previous build 15 remediation checkpoint: the fresh Mac headless gate passed 584 tests, with 3 existing skips and no failures. Fifteen focused popover tests, nine focused processing files and four focused summary files passed. A fictional-data 12B probe validates Context semantic framing, structured AP/Matt attribution and speaker-marker validation. Consult `.logs/live-walkthrough-2026-10-10/delivery.json` and the remediation receipts under `.logs/owner-build13-repair-2026-10-11/` for candidate-bound gate, review and installation status; actual interview retest remains pending. These synthetic checks do not establish real interview speaker accuracy; GGUF header inspection does not establish a full-file hash or model load.
+Gate counts and receipts for the build 13-15 remediation are in `HISTORY.md` (2026-10-11); candidate-bound status is in `.logs/live-walkthrough-2026-10-10/delivery.json` and `.logs/owner-build13-repair-2026-10-11/`. Synthetic checks do not establish real interview speaker accuracy, and GGUF header inspection does not establish a full-file hash or model load.
 
 ### Local catalog references
 
@@ -1554,16 +1554,16 @@ PII; secret scanning and human review remain separate responsibilities.
 
 ### Model download failures / offline mode
 
-Scarecrow runs with `HF_HUB_OFFLINE=1` to avoid network stalls on launch. This applies to the local summarizer and diarizer models, which must already be cached locally. The speech daemon manages its own Parakeet model separately. If you see a local model-not-found error:
+Scarecrow's Python processes run with `HF_HUB_OFFLINE=1` to avoid network stalls (`scarecrow/runtime.py`). This applies to the local summarizer and diarizer models, which must already be cached locally. The speech daemon manages its own Parakeet model separately. If you see a local model-not-found error:
 
-1. Run once without offline mode to download the local models: `HF_HUB_OFFLINE=0 scarecrow` (or set the env var before launching).
-2. Or download manually to `~/.cache/huggingface/hub/`.
+1. Check the Models view in Mac Settings for the missing model.
+2. Place the file in the standard local-models directory (see the GGUF backend above) or in `~/.cache/huggingface/hub/`.
+
+Running `scarecrow` with no arguments downloads nothing: the retired recorder entry point exits before any model setup.
 
 ### Microphone permission errors (macOS)
 
-If the mic fails to open, grant Terminal or iTerm2 microphone access:
-
-**System Settings > Privacy & Security > Microphone**: enable the terminal app you use.
+Recording runs in the native Mac app, so the microphone permission belongs to Scarecrow, not to Terminal or iTerm2. If the mic fails to open, the app shows "Microphone access is off. Allow Scarecrow in System Settings." Open **System Settings > Privacy & Security > Microphone** and enable Scarecrow.
 
 ### Debug logs
 
