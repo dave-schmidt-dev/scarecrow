@@ -33,6 +33,7 @@ from pathlib import Path
 from scarecrow.atomic_io import atomic_write_text, fsync_directory, rename_noreplace
 from scarecrow.recording_document import DocumentNotFoundError
 from scarecrow.recording_root_summary import is_owned_copy, reconcile_root_summary
+from scarecrow.session.audio_compaction import UNFINISHED_SUFFIXES
 from scarecrow.session_layout import (
     ARCHIVE_TURN_SPANS_INCOMPLETE,
     AUDIO_COMPACTION_DIR,
@@ -58,7 +59,7 @@ _OWN_TEMP = re.compile(
     r"|\.summary\.md\.[0-9a-f]{32}\.staged"
 )
 _MAX_ENTRY_DEPTH = 16
-_UNFINISHED_SUFFIXES = (".incomplete", ".partial", ".tmp")
+_UNFINISHED_SUFFIXES = UNFINISHED_SUFFIXES
 _PHONE_IMPORT_NAMES = ("phone_import.json", "iphone_events.jsonl")
 _ROOT_SUMMARY_NAME = "summary.md"
 _MAX_MARKER_BYTES = 32

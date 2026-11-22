@@ -22,10 +22,12 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT / "scripts"))
 
 import cleanup as cleanup_script  # noqa: E402
+from _migrate_session_layout_steps import RefusedError, inspect_recording  # noqa: E402
 from report import find_sessions, session_is_live  # noqa: E402
 
 import scarecrow.session as _scarecrow_session  # noqa: E402
-from scarecrow.session import Session  # noqa: E402
+from scarecrow.session import Session, audio_compaction  # noqa: E402
+from scarecrow.session.audio_compaction import UNFINISHED_SUFFIXES  # noqa: E402
 from tests._session_layout_support import make_recording, write_transcript  # noqa: E402
 
 # ---------------------------------------------------------------------------
@@ -567,7 +569,7 @@ def _short_cleanup_recording(root: Path, layout: str) -> Path:
     return session
 
 
-@pytest.mark.parametrize("suffix", [".incomplete", ".partial", ".tmp"])
+@pytest.mark.parametrize("suffix", UNFINISHED_SUFFIXES)
 @pytest.mark.parametrize(
     ("layout", "leaf"),
     [
@@ -597,6 +599,50 @@ def test_discard_refuses_staging_files(
     assert session.is_dir()
     assert staging.is_file()
     assert not (discarded / session.name).exists()
+
+
+@pytest.mark.parametrize("suffix", UNFINISHED_SUFFIXES)
+@pytest.mark.parametrize(
+    ("layout", "leaf"),
+    [
+        pytest.param("flat", "audio.wav", id="flat-root"),
+        pytest.param("hidden", "audio.wav", id="hidden-root"),
+        pytest.param(
+            "hidden", ".scarecrow/archive_turn_spans.jsonl", id="hidden-nested"
+        ),
+    ],
+)
+def test_unfinished_file_at_either_level_refuses_cleanup_compression_and_migration(
+    tmp_path: Path, suffix: str, layout: str, leaf: str
+) -> None:
+    session = make_recording(tmp_path, layout, "rec")
+    write_transcript(session)
+    (session / "audio.wav").write_bytes(
+        b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00"
+        b"\x80>\x00\x00\x00}\x00\x00\x02\x00\x10\x00data\x00\x00\x00\x00"
+    )
+    staging = session / f"{leaf}{suffix}"
+    staging.parent.mkdir(parents=True, exist_ok=True)
+    staging.write_bytes(b"unfinished")
+
+    # 1. Cleanup refuses / skips
+    protection = cleanup_script.cleanup_protection(session, force=True)
+    assert protection is not None and "staging files present" in protection
+    discarded = tmp_path / ".discarded"
+    discarded.mkdir()
+    reason = cleanup_script.discard_session(tmp_path, session, force=True)
+    assert reason is not None and "staging files present" in reason
+    assert not (discarded / session.name).exists()
+
+    # 2. Compression refuses / skips
+    assert audio_compaction._session_eligibility(session) == "unfinished audio marker"
+    result = audio_compaction.compact_recording(session)
+    assert result.skipped == {"audio": "unfinished audio marker"}
+
+    # 3. Folder mover refuses
+    target_dir = "hidden" if layout == "flat" else "flat"
+    with pytest.raises(RefusedError, match="unfinished file present"):
+        inspect_recording(session, target_dir, root=tmp_path)
 
 
 @pytest.mark.parametrize("layout", ["flat", "hidden"])
