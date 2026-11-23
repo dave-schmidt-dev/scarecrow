@@ -1,0 +1,192 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Scarecrow threshing activity indicator</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+:root{--ink:#daa520}
+*{box-sizing:border-box}
+body{margin:0;background:#101010;color:#e9e3d8;font:13px/1.45 -apple-system,BlinkMacSystemFont,"SF Pro Text",system-ui,sans-serif;padding:24px;max-width:980px;margin-inline:auto}
+h1{font-size:15px;font-weight:600;margin:0 0 4px}
+p.sub{margin:0 0 18px;color:#9b9283}
+h2{font-size:11px;text-transform:uppercase;letter-spacing:.8px;color:#9b9283;font-weight:600;margin:0 0 10px}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+.surf{border-radius:12px;padding:16px 18px;border:1px solid #2e2820}
+.dark{--ink:#daa520;--fg:#e9e3d8;--dim:#9b9283;background:#181512;color:var(--fg)}
+.light{--ink:#a87408;--fg:#2a241b;--dim:#7a6f5f;background:#f3ebdd;color:var(--fg);border-color:#ddd2bd}
+.light h2,.dark h2{color:var(--dim)}
+.ic{color:var(--ink);display:inline-block;line-height:0;flex:none}
+.ic svg{display:block;overflow:visible}
+.row{display:flex;align-items:center;gap:8px;margin:0 0 10px;font-size:13px}
+.row .m{color:var(--dim)}
+.steps{list-style:none;margin:0;padding:0;display:grid;gap:10px;color:var(--dim)}
+.steps li.run{color:var(--fg);display:flex;gap:12px;align-items:center}
+.steps li.run .tx small{display:block;color:var(--dim);font-size:12px}
+.cmp{display:flex;gap:26px;align-items:flex-end;margin-top:8px;color:var(--dim);font-size:11px}
+.cmp div{display:grid;gap:6px;justify-items:center}
+.ctl{display:flex;gap:10px;align-items:center;margin:0 0 18px;flex-wrap:wrap}
+button{background:#25211b;color:#e9e3d8;border:1px solid #3a3228;border-radius:7px;padding:5px 11px;font:inherit;cursor:pointer}
+button[aria-pressed=true]{background:#3a2f17;border-color:#daa520;color:#e8c84a}
+input[type=range]{flex:1;min-width:200px;accent-color:#daa520}
+.t{font-variant-numeric:tabular-nums;color:#9b9283;min-width:80px;text-align:right}
+.rmnote{display:none;color:#e8c84a;margin:0 0 12px}
+body.reduced .rmnote{display:block}
+.note{color:var(--dim);font-size:12px;margin:10px 0 0}
+.sheet{display:grid;grid-template-columns:repeat(8,1fr);gap:8px}
+.sheet .c{border:1px solid #2e2820;border-radius:8px;overflow:hidden;font-size:10px;color:#9b9283;text-align:center}
+.sheet .c>div{padding:6px 0;display:flex;justify-content:center;align-items:center;gap:8px;min-height:34px}
+.sheet .c .d{background:#181512;--ink:#daa520}
+.sheet .c .l{background:#f3ebdd;--ink:#a87408}
+.sheet .c .big{padding:10px 0;min-height:0}
+</style>
+</head>
+<body>
+<h1>Scarecrow threshing activity indicator</h1>
+<p class="sub">1.4 s seamless loop, one stroke per loop. One flat ink colour (currentColor), transparent, inline SVG. <code>render(timeMs)</code> is deterministic.</p>
+<div id="app">
+ <div class="ctl">
+  <button id="pp">Pause</button>
+  <input id="scrub" type="range" min="0" max="1399" step="1" value="0" aria-label="Scrub loop time">
+  <span class="t" id="tl">0 ms</span>
+  <span id="spd"><button data-s="0.25">0.25x</button> <button data-s="0.5">0.5x</button> <button data-s="1" aria-pressed="true">1x</button></span>
+ </div>
+ <div class="rmnote">Reduced motion is on: showing one still frame (flail on the wheat, grain leaving). The scrubber still works.</div>
+ <div class="grid">
+  <div class="surf dark" id="sd"><h2>Dark surface #181512, ink #daa520</h2>
+   <div class="row"><span class="ic" data-px="20"></span><span>Processing <span class="m">&middot; Find speakers 25 s</span></span></div>
+   <div class="row"><span class="ic" data-px="24"></span><span>Processing <span class="m">&middot; Find speakers 25 s</span></span></div>
+   <ul class="steps" style="margin-top:14px"><li class="run"><span class="ic" data-px="64"></span><span class="tx">Find speakers<small>25 s elapsed</small></span></li></ul>
+   <div class="cmp"><div><span class="ic" data-px="48"></span>48</div><div><span class="ic" data-px="32"></span>32</div><div><span class="ic" data-px="24"></span>24</div><div><span class="ic" data-px="20"></span>20</div><div><span class="spin" data-px="20" style="color:#e9e3d8"></span>stock-style spinner</div></div>
+  </div>
+  <div class="surf light" id="sl"><h2>Light surface #f3ebdd, ink #a87408</h2>
+   <div class="row"><span class="ic" data-px="20"></span><span>Processing <span class="m">&middot; Find speakers 25 s</span></span></div>
+   <div class="row"><span class="ic" data-px="24"></span><span>Processing <span class="m">&middot; Find speakers 25 s</span></span></div>
+   <ul class="steps" style="margin-top:14px"><li class="run"><span class="ic" data-px="64"></span><span class="tx">Find speakers<small>25 s elapsed</small></span></li></ul>
+   <div class="cmp"><div><span class="ic" data-px="48"></span>48</div><div><span class="ic" data-px="32"></span>32</div><div><span class="ic" data-px="24"></span>24</div><div><span class="ic" data-px="20"></span>20</div><div><span class="spin" data-px="20" style="color:#2a241b"></span>stock-style spinner</div></div>
+  </div>
+ </div>
+ <p class="note" style="color:#9b9283">The spinner is a drawn 12-spoke approximation of the AppKit indicator, for size and visual-weight comparison only. #daa520 on #f3ebdd is about 1.9:1, so the light theme uses a darker gold (#a87408, about 3.4:1).</p>
+</div>
+<script>
+(function(){
+"use strict";
+const L=1400, UI=.30, TIMP=L*UI, XS=10, SPC=9, GY=45, C0=((XS-SPC*UI)%SPC+SPC)%SPC;
+const rad=Math.PI/180, mod=(a,n)=>((a%n)+n)%n, cl=(x,a=0,b=1)=>Math.min(b,Math.max(a,x)), lerp=(a,b,t)=>a+(b-a)*t;
+const f=n=>Math.round(n*100)/100;
+const E={io:t=>t<.5?4*t*t*t:1-Math.pow(-2*t+2,3)/2,in:t=>Math.pow(t,2.1),out:t=>1-Math.pow(1-t,3)};
+const hs=n=>{const s=Math.sin(n*127.1+311.7)*43758.5453;return s-Math.floor(s)};
+/* pose: [lean deg, hand x, hand y, handle angle deg] */
+const R=[-5,26,17,55],R2=[-9,27,15,66],S=[13,21,31,-35],B=[7,23,26,-8],S3=[10,22,29,-22];
+const KEYS=[{u:0,p:R},{u:.12,p:R2,e:'io'},{u:UI,p:S,e:'in'},{u:.42,p:B,e:'out'},{u:.54,p:S3,e:'io'},{u:1,p:R,e:'io'}];
+function pose(u){u=mod(u,1);let i=1;while(i<KEYS.length-1&&u>KEYS[i].u)i++;
+ const a=KEYS[i-1],b=KEYS[i],k=E[b.e](cl((u-a.u)/(b.u-a.u)));return a.p.map((v,j)=>lerp(v,b.p[j],k));}
+const HL=9,BL=7,FLOOR=36.8;
+const TB=new Float64Array(L);
+(function(){let be=pose(0)[3]*rad,bv=0;const dt=.001;
+ for(let pass=0;pass<6;pass++)for(let ms=0;ms<L;ms++){const P=pose(ms/L),a=P[3]*rad,w=30,z=.3;
+  bv+=(-w*w*(be-a)-2*z*w*bv)*dt;be+=bv*dt;
+  const tipy=P[2]-HL*Math.sin(a);
+  if(tipy-BL*Math.sin(be)>FLOOR){be=Math.asin(cl((tipy-FLOOR)/BL,-1,1));if(bv<0)bv=-bv*.15;}
+  TB[ms]=be/rad;}})();
+function tab(ms){ms=mod(ms,L);const i=Math.floor(ms),j=(i+1)%L;return lerp(TB[i],TB[j],ms-i);}
+function flail(t){
+ const P=pose(mod(t,L)/L),a=P[3],d=[-Math.cos(a*rad),-Math.sin(a*rad)];
+ const H=[P[1],P[2]],tip=[H[0]+d[0]*HL,H[1]+d[1]*HL],be=tab(t),bd=[-Math.cos(be*rad),-Math.sin(be*rad)];
+ const b0=[tip[0]+bd[0]*1.6,tip[1]+bd[1]*1.6];
+ return {lean:P[0],H,d,tip,b0,end:[tip[0]+bd[0]*(BL+1.6),tip[1]+bd[1]*(BL+1.6)],a};
+}
+function bodyPt(lean,x,y){const th=-lean*rad,dx=x-30,dy=y-34;return [30+dx*Math.cos(th)-dy*Math.sin(th),34+dx*Math.sin(th)+dy*Math.cos(th)];}
+function arm(S,Hp,l1,l2){const dx=Hp[0]-S[0],dy=Hp[1]-S[1],d=Math.hypot(dx,dy)||1,ux=dx/d,uy=dy/d,dd=Math.min(d,l1+l2-.05);
+ const a=(l1*l1-l2*l2+dd*dd)/(2*dd),hh=Math.sqrt(Math.max(0,l1*l1-a*a));
+ return {e:[S[0]+ux*a+uy*hh,S[1]+uy*a-ux*hh],h:[S[0]+ux*dd,S[1]+uy*dd]};}
+
+/* detail 0 = row sizes (<=24 px), 1 = step list sizes */
+function frame(t,detail){
+ t=mod(t,L);const sw=detail?2.6:3.3,fl=flail(t);
+ const lean=fl.lean;let o='';
+ const stroke=(d,w,extra)=>`<path d="${d}" fill="none" stroke="currentColor" stroke-width="${w}" stroke-linecap="round" stroke-linejoin="round"${extra||''}/>`;
+ /* wheat row (scrolls right; heads are shed at the strike point) */
+ const sc=SPC*t/L,vel=SPC/L;
+ for(let k=-3;k<=5;k++){
+  const x=k*SPC+C0+sc;if(x<-6||x>36)continue;
+  const tau=(x-XS)/vel,fadeIn=cl((x+4)/9);
+  const sway=1.6*Math.sin(2*Math.PI*t/L+k*0+0);
+  if(tau<0){
+   const near=Math.exp(-Math.pow((x-XS)/10,2));
+   const a=(sway*(1-near)-near*2)*rad,tx=x+Math.sin(a)*8,ty=GY-Math.cos(a)*8;
+   o+=`<g opacity="${f(fadeIn)}">`+stroke(`M${f(x)} ${GY}L${f(tx)} ${f(ty)}`,detail?1.6:2.2)+
+    `<path d="M${f(tx)} ${f(ty+1.6)}Q${f(tx+(detail?2.3:2.9))} ${f(ty-2)} ${f(tx)} ${f(ty-7)}Q${f(tx-(detail?2.3:2.9))} ${f(ty-2)} ${f(tx)} ${f(ty+1.6)}Z" transform="rotate(${f(a/rad)} ${f(tx)} ${f(ty)})" fill="currentColor"/>`+
+    (detail?`<path d="M${f(tx)} ${f(ty-1)}l-2.6 -3M${f(tx)} ${f(ty-1)}l2.6 -3" stroke="currentColor" stroke-width=".8" stroke-linecap="round" opacity=".0"/>`:'')+`</g>`;
+  }else{
+   const k1=E.out(cl(tau/110)),fo=1-cl((x-XS-2)/16),h=lerp(8,3.2,k1);
+   const a=(28*k1)*rad;
+   o+=`<g opacity="${f(Math.max(0,fo)*.85)}">`+stroke(`M${f(x)} ${GY}L${f(x+Math.sin(a)*h)} ${f(GY-Math.cos(a)*h)}`,detail?1.6:2.2)+`</g>`;
+  }
+ }
+ /* grain: three dots */
+ const tau=mod(t-TIMP,L);
+ if(tau<420){const ts=tau/1000,n=detail?4:3;
+  for(let i=0;i<n;i++){const vx=-9+hs(i+3)*30,vy=-(17+hs(i+8)*20),x=XS+(i-1)*1.5+vx*ts,y=GY-9+vy*ts+.5*130*ts*ts;
+   o+=`<circle cx="${f(x)}" cy="${f(y)}" r="${detail?1.15:1.45}" fill="currentColor" opacity="${f(1-cl((tau-220)/200))}"/>`;}}
+ /* legs */
+ o+=stroke(`M29 34L26.6 ${GY-.5}M31 34L33.8 ${GY-.5}`,sw);
+ /* far arm is omitted: one arm reads cleaner at icon size */
+ /* upper body (hat, head, torso) */
+ o+=`<g transform="rotate(${f(-lean)} 30 34)">`;
+ o+=`<rect x="26.6" y="22.6" width="6.8" height="12" rx="3.2" fill="currentColor"/>`;
+ o+=`<circle cx="30" cy="17" r="3.4" fill="currentColor"/>`;
+ o+=`<path d="M25.6 12Q25.4 5 30 5Q34.6 5 34.4 12Z" fill="currentColor"/>`;
+ o+=stroke(`M23.4 12.4H36.6`,sw*.8);
+ if(detail)o+=stroke(`M33.6 10.4Q36.6 7 37.2 4`,1.1)+`<ellipse cx="37.3" cy="2.8" rx="1.2" ry="2.4" fill="currentColor"/>`;
+ o+=`</g>`;
+ /* gap ring so head separates from hat/torso: handled with cut-out strokes in background colour is avoided; spacing used instead */
+ /* arm */
+ const sh=bodyPt(lean,29,26),ar=arm(sh,fl.H,5.6,5.6);
+ o+=stroke(`M${f(sh[0])} ${f(sh[1])}L${f(ar.e[0])} ${f(ar.e[1])}L${f(ar.h[0])} ${f(ar.h[1])}`,sw);
+ /* flail */
+ const P0=[fl.H[0]-fl.d[0]*3,fl.H[1]-fl.d[1]*3];
+ o+=stroke(`M${f(P0[0])} ${f(P0[1])}L${f(fl.tip[0])} ${f(fl.tip[1])}`,detail?2:2.4);
+ o+=stroke(`M${f(fl.b0[0])} ${f(fl.b0[1])}L${f(fl.end[0])} ${f(fl.end[1])}`,detail?3.4:4);
+ o+=`<circle cx="${f(fl.tip[0])}" cy="${f(fl.tip[1])}" r="${detail?1.1:1.3}" fill="currentColor"/>`;
+ return o;}
+
+function icon(px,t){
+ return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="${px}" height="${px}" role="img" aria-label="Processing">${frame(t,px>=40?1:0)}</svg>`;}
+function spinner(px,t){
+ let s='';const head=Math.floor(mod(t,1000)/1000*12);
+ for(let i=0;i<12;i++){const age=mod(head-i,12),op=Math.max(.18,1-age*.08);
+  s+=`<rect x="22.5" y="3" width="3" height="11" rx="1.5" fill="currentColor" opacity="${f(op)}" transform="rotate(${i*30} 24 24)"/>`;}
+ return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="${px}" height="${px}" aria-hidden="true">${s}</svg>`;}
+
+const q=new URLSearchParams(location.search);
+const rm=q.has('rm')||(window.matchMedia&&matchMedia('(prefers-reduced-motion: reduce)').matches);
+const STILL=TIMP+40;
+function render(t){
+ t=mod(+t||0,L);
+ document.querySelectorAll('.ic[data-px]').forEach(e=>{e.innerHTML=icon(+e.dataset.px,t);});
+ document.querySelectorAll('.spin[data-px]').forEach(e=>{e.innerHTML=spinner(+e.dataset.px,t*(1000/L)*(L/1000));});
+}
+window.render=render;window.LOOP_MS=L;window.STILL_MS=STILL;window.ICON=icon;
+
+if(q.has('sheet')){
+ const TS=q.get('ts')?q.get('ts').split(',').map(Number):null,n=TS?TS.length:(+q.get('sheet')||16),app=document.getElementById('app');
+ app.innerHTML='<div class="sheet" id="sh"></div>';const sh=document.getElementById('sh');
+ for(let i=0;i<n;i++){const t=TS?TS[i]:i*L/n;const c=document.createElement('div');c.className='c';
+  c.innerHTML=`<div class="d big"><span class="ic">${icon(96,t)}</span></div><div class="d"><span class="ic">${icon(24,t)}</span><span class="ic">${icon(20,t)}</span></div><div class="l"><span class="ic">${icon(24,t)}</span><span class="ic">${icon(20,t)}</span></div><div style="background:#101010">${Math.round(t)} ms</div>`;
+  c.querySelectorAll('.ic').forEach(e=>e.style.color='var(--ink)');sh.appendChild(c);}
+}else{
+ let playing=!rm,speed=1,t=rm?STILL:0,last=0;const pp=document.getElementById('pp'),sc=document.getElementById('scrub'),tl=document.getElementById('tl');
+ function show(){render(t);sc.value=Math.floor(mod(t,L));tl.textContent=Math.round(mod(t,L))+' ms';pp.textContent=playing?'Pause':'Play';}
+ function tick(now){if(playing){t+=(now-last)*speed;show();}last=now;requestAnimationFrame(tick);}
+ pp.onclick=()=>{playing=!playing;show();};
+ sc.oninput=()=>{playing=false;t=+sc.value;show();};
+ document.querySelectorAll('#spd button').forEach(b=>b.onclick=()=>{speed=+b.dataset.s;document.querySelectorAll('#spd button').forEach(x=>x.setAttribute('aria-pressed',x===b));});
+ if(q.has('t')){playing=false;t=+q.get('t');}
+ if(rm)document.body.classList.add('reduced');
+ show();requestAnimationFrame(n=>{last=n;tick(n);});
+}
+})();
+</script>
+</body>
+</html>

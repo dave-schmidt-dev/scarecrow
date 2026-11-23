@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Scarecrow threshing motif, v1</title>
+<style>
+  :root { --bg:#161617; --surface:#1f1f21; --border:#333336; --text:#ececec; --muted:#9a9aa0; }
+  body { margin:0; padding:28px; background:var(--bg); color:var(--text); font:14px -apple-system, system-ui, sans-serif; }
+  h1 { font-size:18px; margin:0 0 4px; } p { color:var(--muted); margin:0 0 18px; max-width:760px; }
+  .stage { display:flex; gap:28px; align-items:flex-end; flex-wrap:wrap; }
+  .card { background:var(--surface); border:1px solid var(--border); border-radius:12px; padding:16px; }
+  figure { margin:0; text-align:center; color:var(--muted); font-size:11px; }
+  figure svg { display:block; margin:0 auto 6px; }
+  .controls { display:flex; gap:10px; align-items:center; margin:16px 0; }
+  button, select { background:#2a2b2e; color:var(--text); border:1px solid var(--border); border-radius:6px; padding:5px 10px; }
+  input[type=range] { width:320px; }
+  .row { display:flex; align-items:center; gap:8px; padding:8px 10px; border-radius:8px; background:var(--bg); font-size:12px; width:360px; }
+  .row .grow { flex:1; } .row .muted { color:var(--muted); }
+  .sheet { display:grid; grid-template-columns:repeat(6, 150px); gap:8px; margin-top:18px; }
+  .sheet figure { background:var(--surface); border-radius:8px; padding:6px; }
+  body.capture { padding:12px; } body.capture .hide-in-capture { display:none; }
+</style>
+</head>
+<body>
+<h1 class="hide-in-capture">Scarecrow threshing motif — revision 2026-11-12 v1</h1>
+<p class="hide-in-capture">The brand-mark scarecrow swings a flail onto a sheaf. The swingle is a simulated pendulum hung from the handle, so it trails on the lift and whips into the strike; kernels and chaff burst on impact; the hat bounces late. 1.8 s loop. Reduce Motion shows the raised pose.</p>
+<div class="stage hide-in-capture">
+  <div class="card"><figure><svg id="big" width="360" height="360" viewBox="45 212 900 900"></svg>360 px</figure></div>
+  <div class="card"><figure><svg id="m64" width="64" height="64" viewBox="45 212 900 900"></svg>64 px</figure></div>
+  <div class="card"><figure><svg id="m20" width="20" height="20" viewBox="45 212 900 900"></svg>20 px</figure></div>
+  <div class="card"><div class="row"><svg id="row" width="20" height="20" viewBox="45 212 900 900"></svg><span class="grow">Processing</span><span class="muted">Find speakers&nbsp;&nbsp;25 s</span></div></div>
+</div>
+<div class="controls hide-in-capture">
+  <button id="play">Pause</button>
+  <input id="scrub" type="range" min="0" max="1799" value="0">
+  <span id="time" style="font-variant-numeric:tabular-nums;width:60px">0 ms</span>
+  <select id="speed"><option value="1">1×</option><option value="0.5">0.5×</option><option value="0.25">0.25×</option></select>
+</div>
+<div class="sheet" id="sheet"></div>
+<script src="motion.js"></script>
+<script>
+  const { render, DURATION } = window.threshing;
+  const live = ["big", "m64", "m20", "row"].map((id) => document.getElementById(id));
+  const params = new URLSearchParams(location.search);
+  if (params.has("capture")) document.body.classList.add("capture");
+  // Contact sheet: twelve exact frames across the loop.
+  const sheet = document.getElementById("sheet");
+  for (let i = 0; i < 12; i++) {
+    const ms = Math.round((i * DURATION) / 12);
+    const fig = document.createElement("figure");
+    fig.innerHTML = `<svg width="138" height="138" viewBox="45 212 900 900"></svg>${ms} ms`;
+    sheet.appendChild(fig);
+    render(fig.querySelector("svg"), ms);
+  }
+  let playing = !params.has("capture") && !matchMedia("(prefers-reduced-motion: reduce)").matches;
+  let clock = 0, last = performance.now(), speed = 1;
+  const scrub = document.getElementById("scrub"), time = document.getElementById("time");
+  const draw = () => { live.forEach((svg) => render(svg, clock)); scrub.value = Math.floor(clock); time.textContent = `${Math.floor(clock)} ms`; };
+  if (!playing) clock = 720;
+  draw();
+  const tick = (now) => { if (playing) { clock = (clock + (now - last) * speed) % DURATION; draw(); } last = now; requestAnimationFrame(tick); };
+  requestAnimationFrame(tick);
+  document.getElementById("play").onclick = (e) => { playing = !playing; e.target.textContent = playing ? "Pause" : "Play"; };
+  scrub.oninput = () => { playing = false; document.getElementById("play").textContent = "Play"; clock = +scrub.value; draw(); };
+  document.getElementById("speed").onchange = (e) => { speed = +e.target.value; };
+</script>
+</body>
+</html>

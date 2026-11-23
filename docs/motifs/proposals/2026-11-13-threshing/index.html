@@ -1,0 +1,395 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Scarecrow threshing loop</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+:root{color-scheme:dark;--bg:#161617;--panel:#1d1a16;--line:#2e2820;--gold:#daa520;--gold2:#e8c84a;--tan:#d2b48c;--txt:#e9e3d8;--dim:#9b9283}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--txt);font:13px/1.45 -apple-system,BlinkMacSystemFont,"SF Pro Text",system-ui,sans-serif;padding:24px;max-width:1040px;margin-inline:auto}
+h1{font-size:15px;font-weight:600;margin:0 0 4px;letter-spacing:.2px}
+p.sub{margin:0 0 16px;color:var(--dim)}
+h2{font-size:11px;text-transform:uppercase;letter-spacing:.8px;color:var(--dim);font-weight:600;margin:0 0 10px}
+.hero{border:1px solid var(--line);border-radius:12px;overflow:hidden;background:var(--panel)}
+.hero svg{display:block;width:100%;height:auto}
+.ctl{display:flex;gap:10px;align-items:center;margin:12px 0 22px;flex-wrap:wrap}
+button{background:#25211b;color:var(--txt);border:1px solid #3a3228;border-radius:7px;padding:5px 11px;font:inherit;cursor:pointer}
+button:hover{border-color:var(--gold)}button[aria-pressed=true]{background:#3a2f17;border-color:var(--gold);color:var(--gold2)}
+input[type=range]{flex:1;min-width:220px;accent-color:var(--gold)}
+.t{font-variant-numeric:tabular-nums;color:var(--dim);min-width:92px;text-align:right}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:16px}
+.card{border:1px solid var(--line);border-radius:12px;background:var(--panel);padding:14px 16px}
+.steps{list-style:none;margin:0;padding:0;display:grid;gap:9px}
+.steps li{display:flex;align-items:center;gap:10px;color:var(--dim)}
+.steps li.done::before{content:"\2713";color:var(--gold);width:16px;text-align:center}
+.steps li.todo::before{content:"";width:16px;height:2px;margin:0 0;background:#3a3228;display:block}
+.steps li.run{color:var(--txt);align-items:flex-start;flex-direction:column;gap:8px}
+.steps li.run .lbl{display:flex;gap:10px;align-items:center}
+.steps li.run .lbl::before{content:"";width:6px;height:6px;border-radius:50%;background:var(--gold);margin:0 5px}
+.slot{border-radius:9px;overflow:hidden;border:1px solid var(--line);background:#1b1814;line-height:0;margin-left:26px}
+.row{display:flex;align-items:center;gap:8px;padding:9px 12px;border:1px solid var(--line);border-radius:9px;background:#1b1814;margin-bottom:10px}
+.row svg{flex:none;display:block}
+.row .m{color:var(--dim)}
+.sizes{display:flex;gap:18px;align-items:flex-end;margin-top:6px;color:var(--dim);font-size:11px}
+.sizes div{display:grid;gap:4px;justify-items:center}
+.note{color:var(--dim);margin:14px 0 0;font-size:12px}
+.rmnote{display:none;color:var(--gold2);margin:8px 0}
+body.reduced .rmnote{display:block}
+.sheet{display:grid;gap:10px;grid-template-columns:repeat(4,1fr)}
+.sheet figure{margin:0;background:var(--panel);border:1px solid var(--line);border-radius:6px;overflow:hidden}
+.sheet figcaption{padding:2px 6px;font-size:11px;color:var(--dim)}
+.sheet svg{display:block;width:100%;height:auto}
+.ssheet{display:grid;grid-template-columns:repeat(6,1fr);gap:8px}
+.ssheet .c{background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:8px;display:grid;gap:6px;justify-items:center}
+.ssheet .c div{display:flex;gap:10px;align-items:flex-end}
+</style>
+</head>
+<body>
+<h1>Scarecrow threshing loop</h1>
+<p class="sub">2.4 s seamless loop, two strokes per loop. Inline SVG, deterministic <code>render(timeMs)</code>.</p>
+<div id="app">
+ <div class="hero" id="hero"></div>
+ <div class="ctl">
+  <button id="pp" aria-label="Pause">Pause</button>
+  <input id="scrub" type="range" min="0" max="2399" step="1" value="0" aria-label="Scrub loop time">
+  <span class="t" id="tl">0 ms</span>
+  <span id="spd"><button data-s="0.25">0.25x</button> <button data-s="0.5">0.5x</button> <button data-s="1" aria-pressed="true">1x</button></span>
+ </div>
+ <div class="rmnote">Reduced motion is on: showing one still frame (grain leaving the wheat at the moment of impact). Use the scrubber to explore.</div>
+ <div class="grid">
+  <div class="card"><h2>Expanded step list (large slot, 192 x 120)</h2>
+   <ul class="steps">
+    <li class="done">Transcribe</li>
+    <li class="run"><span class="lbl">Find speakers 25 s</span><div class="slot" id="slotL"></div></li>
+    <li class="todo">Summarize</li>
+   </ul>
+   <h2 style="margin-top:16px">Compact large slot (128 x 80)</h2>
+   <div class="slot" id="slotM" style="margin-left:0;display:inline-block"></div>
+  </div>
+  <div class="card"><h2>Processing row (20 px icon)</h2>
+   <div class="row"><span id="ic20"></span><span>Processing <span class="m">&middot; Find speakers 25 s</span></span></div>
+   <h2>Cropped icon at other sizes</h2>
+   <div class="sizes">
+    <div><span id="ic24"></span>24</div><div><span id="ic32"></span>32</div><div><span id="ic40"></span>40</div><div><span id="ic56"></span>56</div>
+   </div>
+   <p class="note">The small variant is a crop of hat, flail and the wheat at the strike point, redrawn with heavier strokes and no fine detail.</p>
+  </div>
+ </div>
+</div>
+<script>
+(function(){
+"use strict";
+const L=2400, SP=1200, UI=0.19, TIMP=SP*UI, XS=94, GY=127, VEL=28/SP, C0=XS-10.5-28*UI;
+const rad=Math.PI/180;
+const H=n=>{const s=Math.sin(n*127.1+311.7)*43758.5453;return s-Math.floor(s)};
+const lerp=(a,b,t)=>a+(b-a)*t, cl=(x,a=0,b=1)=>Math.min(b,Math.max(a,x));
+const E={io:t=>t<.5?4*t*t*t:1-Math.pow(-2*t+2,3)/2,in:t=>Math.pow(t,2.2),out:t=>1-Math.pow(1-t,3)};
+const f=n=>Math.round(n*100)/100;
+const mod=(a,n)=>((a%n)+n)%n;
+
+/* ---------- pose: [lean deg, hip dip, hand x, hand y, handle angle deg] ---------- */
+const R=[-6,0,132,42,62], R2=[-12,1,138,38,86], S=[15,3.5,122,77,-35], B=[9,1.5,126,66,-8], S3=[12,2.6,123,73,-22];
+const KEYS=[{u:0,p:R},{u:.10,p:R2,e:'io'},{u:UI,p:S,e:'in'},{u:.31,p:B,e:'out'},{u:.43,p:S3,e:'io'},{u:1,p:R,e:'io'}];
+function pose(u){u=mod(u,1);let i=1;while(i<KEYS.length-1&&u>KEYS[i].u)i++;
+ const a=KEYS[i-1],b=KEYS[i],k=E[b.e](cl((u-a.u)/(b.u-a.u)));return a.p.map((v,j)=>lerp(v,b.p[j],k));}
+const HL=22, BL=24, FLOOR=100;
+/* spring tables (beater angle, hat lag), 5 warm-up passes so the stroke is periodic */
+const TB=new Float64Array(SP), TH=new Float64Array(SP), TS=new Float64Array(SP);
+(function(){
+ let be=pose(0)[4]*rad,bv=0,hx=pose(0)[0],hv=0,sx=0,sv=0;const dt=.001;
+ for(let pass=0;pass<6;pass++)for(let ms=0;ms<SP;ms++){
+  const P=pose(ms/SP),a=P[4]*rad,w=34,z=.38;
+  bv+=(-w*w*(be-a)-2*z*w*bv)*dt;be+=bv*dt;
+  const tipy=P[3]-HL*Math.sin(a);
+  if(tipy-BL*Math.sin(be)>FLOOR){be=Math.asin(cl((tipy-FLOOR)/BL,-1,1));if(bv<0)bv=-bv*.18;}
+  const w2=16,z2=.22;hv+=(-w2*w2*(hx-P[0])-2*z2*w2*hv)*dt;hx+=hv*dt;
+  const w3=26,z3=.18;sv+=(-w3*w3*(sx-P[3])-2*z3*w3*sv)*dt;sx+=sv*dt;
+  TB[ms]=be/rad;TH[ms]=hx-P[0];TS[ms]=sx-P[3];
+ }})();
+function tab(T,ms){ms=mod(ms,SP);const i=Math.floor(ms),j=(i+1)%SP;return lerp(T[i],T[j],ms-i);}
+function state(t){
+ const ms=mod(t,SP),P=pose(ms/SP),a=P[4],d=[-Math.cos(a*rad),-Math.sin(a*rad)];
+ const Hh=[P[2],P[3]],tip=[Hh[0]+d[0]*HL,Hh[1]+d[1]*HL],be=tab(TB,ms);
+ const bd=[-Math.cos(be*rad),-Math.sin(be*rad)],end=[tip[0]+bd[0]*BL,tip[1]+bd[1]*BL];
+ return {lean:P[0],dip:P[1],H:Hh,a,d,tip,be,bd,end,hat:tab(TH,ms),spr:tab(TS,ms)};
+}
+const bodyPt=(s,x,y)=>{const th=-s.lean*rad,dx=x-150,dy=y-92;
+ return [150+dx*Math.cos(th)-dy*Math.sin(th),92+dx*Math.sin(th)+dy*Math.cos(th)+s.dip];};
+function arm(Sh,Hp,l1,l2){let dx=Hp[0]-Sh[0],dy=Hp[1]-Sh[1],d=Math.hypot(dx,dy)||1;
+ const ux=dx/d,uy=dy/d,dd=Math.min(d,l1+l2-.05),a=(l1*l1-l2*l2+dd*dd)/(2*dd),hh=Math.sqrt(Math.max(0,l1*l1-a*a));
+ return {e:[Sh[0]+ux*a+uy*hh,Sh[1]+uy*a-ux*hh],h:[Sh[0]+ux*dd,Sh[1]+uy*dd]};}
+
+/* ---------- palette ---------- */
+const K={ink:'#241a10',straw:'#e8c84a',gold:'#daa520',pale:'#d2b48c',sack:'#d9bd86',sackD:'#b89a62',jacket:'#a1532f',jacketL:'#bf6a3b',patch:'#d8a23c',
+ pants:'#66767d',pantsD:'#4e5c63',wood:'#b08046',woodD:'#7d5330',hat:'#c9a265',hatD:'#9c7a43',band:'#5c3b1d',boot:'#6b4a2b',stalk:'#c9a642'};
+
+/* ---------- building blocks ---------- */
+function defs(p){
+ let g='';
+ for(let k=0;k<7;k++){const y=-(2+k*1.9);
+  g+=`<ellipse cx="-1.3" cy="${f(y)}" rx="1.2" ry="2.3" transform="rotate(-26 -1.3 ${f(y)})" fill="${k%2?K.gold:K.straw}"/>`+
+     `<ellipse cx="1.3" cy="${f(y-.9)}" rx="1.2" ry="2.3" transform="rotate(26 1.3 ${f(y-.9)})" fill="${k%2?K.straw:K.gold}"/>`;}
+ g+=`<ellipse cx="0" cy="-16.2" rx="1.1" ry="2.3" fill="${K.straw}"/>`;
+ g+=`<path d="M-1 -14 L-3.6 -25 M0 -15 L0 -27 M1 -14 L3.6 -25 M-1.8 -11 L-5.4 -21 M1.8 -11 L5.4 -21" stroke="#f1d96a" stroke-width=".5" stroke-linecap="round" fill="none" opacity=".75"/>`;
+ return `<defs>
+<linearGradient id="${p}sky" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#171517"/><stop offset=".72" stop-color="#2c2319"/><stop offset="1" stop-color="#3a2c1b"/></linearGradient>
+<linearGradient id="${p}soil" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2f251a"/><stop offset="1" stop-color="#1a1511"/></linearGradient>
+<radialGradient id="${p}moon" cx=".5" cy=".5" r=".5"><stop offset="0" stop-color="${K.straw}" stop-opacity=".30"/><stop offset=".45" stop-color="${K.straw}" stop-opacity=".10"/><stop offset="1" stop-color="${K.straw}" stop-opacity="0"/></radialGradient>
+<linearGradient id="${p}eg" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#000"/><stop offset=".09" stop-color="#fff"/><stop offset=".9" stop-color="#fff"/><stop offset="1" stop-color="#000"/></linearGradient>
+<mask id="${p}em" maskUnits="userSpaceOnUse" x="0" y="0" width="240" height="150"><rect width="240" height="150" fill="url(#${p}eg)"/></mask>
+<g id="${p}ear">${g}</g>
+</defs>`;}
+
+function tuft(x,y,ang,len,n,spread,t,col,w){ // fan of straw spikes
+ let d='';for(let j=0;j<n;j++){const a=(ang+(j-(n-1)/2)*spread+Math.sin(t*.0026+j*1.7)*3)*rad,l=len*(.75+.25*H(j+x));
+  d+=`M${f(x)} ${f(y)}L${f(x+Math.cos(a)*l)} ${f(y+Math.sin(a)*l)}`;}
+ return `<path d="${d}" stroke="${col}" stroke-width="${w||1.5}" stroke-linecap="round" fill="none"/>`;}
+
+function stalk(p,x,hgt,ang,earS,earA,col,sw,cv){sw=sw||1.15; // ang in deg, + leans right
+ const a=ang*rad,tx=x+Math.sin(a)*hgt,ty=GY-Math.cos(a)*hgt,ca=a*(cv||.35),cx=x+Math.sin(ca)*hgt*.55,cy=GY-Math.cos(ca)*hgt*.55;
+ let s=`<path d="M${f(x)} ${GY+1}Q${f(cx)} ${f(cy)} ${f(tx)} ${f(ty)}" stroke="${col}" stroke-width="${sw}" fill="none" stroke-linecap="round"/>`;
+ if(sw<1.5)s+=`<path d="M${f(x)} ${GY-2}q${f(-5)} ${f(-6)} ${f(-8)} ${f(-8)}" stroke="${col}" stroke-width=".8" fill="none" stroke-linecap="round" opacity=".7"/>`;
+ if(earA>.01)s+=`<use href="#${p}ear" transform="translate(${f(tx)} ${f(ty+1)}) rotate(${f(ang*1.1)}) scale(${f(earS)})" opacity="${f(earA)}"/>`;
+ return s;}
+
+function wheat(p,t){
+ let s='';const sc=t/L*56,scG=28*t/SP;
+ const nMin=Math.floor((-20-C0-56)/7),nMax=Math.ceil((250-C0)/7);
+ for(let n=nMin;n<=nMax;n++){
+  const m=mod(n,8),g=Math.floor(n/4),xg=g*28+10.5+C0+scG,tau=(xg-XS)/VEL-H(m+.3)*18;
+  for(let q=0;q<2;q++){
+   const x=n*7+C0+sc+(q?2.6:-1.8)+H(m*2+q)*1.2;
+   if(x<-12||x>252)continue;
+   const base=(q?27:34)+H(m*3+q+1)*7;
+   const sway=2.3*Math.sin(2*Math.PI*(2*t/L+m/8+q*.12));
+   if(tau<0){
+    const near=Math.exp(-Math.pow((xg-XS)/46,2));
+    s+=stalk(p,x,base,sway*(1+near*.2)-near*2,1,1,K.stalk);
+   }else{
+    const k=E.out(cl(tau/190)),k2=cl(tau/900);
+    const ang=(34+H(m*5+q)*22+14*k2)*k+sway*.4*(1-k),hh=base*lerp(1,.26+H(m+q)*.12,k);
+    const burst=cl(tau/90);
+    s+=stalk(p,x,hh,ang,1+burst*.25,(1-burst)*.7,'#c2a76c',1.7,.85);
+   }
+  }
+ }
+ return `<g mask="url(#${p}em)">${s}</g>`;}
+
+function farWheat(t){
+ const sc=t/L*28;let d='',e='';
+ for(let n=-8;n<=70;n++){const x=n*4+sc-28,m=mod(n,7),h=11+H(m)*5,sw=Math.sin(2*Math.PI*(t/L+m/7))*1.2;
+  d+=`M${f(x)} ${GY-1}L${f(x+sw)} ${f(GY-h)}`;e+=`M${f(x+sw)} ${f(GY-h-.5)}l${f(sw*.2)} -3.4`;}
+ return `<path d="${d}" stroke="#4a3b24" stroke-width=".8" fill="none"/><path d="${e}" stroke="#7a6230" stroke-width="2" stroke-linecap="round" fill="none"/>`;}
+
+function ground(p,t){
+ let d='';const sc=t/L*56;
+ for(let n=-6;n<=22;n++){const x=n*14+sc-14;d+=`M${f(x)} ${GY+3}l${f(-6)} ${f(18)}`;}
+ return `<rect x="0" y="${GY-.5}" width="240" height="${151-GY}" fill="url(#${p}soil)"/><path d="M0 ${GY-.5}H240" stroke="#54432b" stroke-width="1"/>`+
+  `<path d="${d}" stroke="#3b2f20" stroke-width="1.4" stroke-linecap="round" fill="none" opacity=".8"/>`;}
+
+function legs(s){
+ const hy=92+s.dip;let o='';
+ const L1=[[141,hy],[150,hy],[145,125],[135,125]], L2=[[150,hy],[159,hy],[165,125],[157,125]];
+ for(const [lg,c] of [[L2,K.pantsD],[L1,K.pants]]){
+  const d='M'+lg.map(q=>f(q[0])+' '+f(q[1])).join('L')+'Z';
+  o+=`<path d="${d}" fill="${c}" stroke="${K.ink}" stroke-width="1.2" stroke-linejoin="round"/>`;}
+ o+=`<path d="M138.6 ${f(hy+16)}h6.4v6.6h-6.8z" fill="${K.patch}" stroke="${K.ink}" stroke-width=".6" transform="rotate(-6 141 ${f(hy+19)})"/>`;
+ // boots
+ o+=`<path d="M133 125.5q0-4 6-4h6.4v7.5h-13z" fill="${K.boot}" stroke="${K.ink}" stroke-width="1.1" stroke-linejoin="round"/><path d="M131 128.5h13.6" stroke="#8a6338" stroke-width="1.4"/>`;
+ o+=`<path d="M156 125.5q0-4 6-4h6.4v7.5h-13z" fill="#5a3d22" stroke="${K.ink}" stroke-width="1.1" stroke-linejoin="round"/>`;
+ return o;}
+
+function limb(a,w,col){ // upper arm + forearm as a tapered pair of strokes with outline
+ const pts=`M${f(a.S[0])} ${f(a.S[1])}L${f(a.e[0])} ${f(a.e[1])}L${f(a.h[0])} ${f(a.h[1])}`;
+ return `<path d="${pts}" fill="none" stroke="${K.ink}" stroke-width="${w+2.2}" stroke-linecap="round" stroke-linejoin="round"/><path d="${pts}" fill="none" stroke="${col}" stroke-width="${w}" stroke-linecap="round" stroke-linejoin="round"/>`;}
+
+function handBit(a,t,d){
+ const v=[a.h[0]-a.e[0],a.h[1]-a.e[1]],ang=Math.atan2(v[1],v[0])/rad;
+ return tuft(a.h[0]-v[0]*.12,a.h[1]-v[1]*.12,ang+180+180,3.5,5,28,t,K.straw,1.3).replace('/>','/>')+
+  `<circle cx="${f(a.h[0])}" cy="${f(a.h[1])}" r="3.2" fill="${K.sack}" stroke="${K.ink}" stroke-width="1"/>`;}
+
+function flailShape(s,alpha,col,wH,wB){
+ const P0=[s.H[0]-s.d[0]*13,s.H[1]-s.d[1]*13];
+ return `<path d="M${f(P0[0])} ${f(P0[1])}L${f(s.tip[0])} ${f(s.tip[1])}" stroke="${K.ink}" stroke-width="${wH+1.8}" stroke-linecap="round" opacity="${alpha}"/>`+
+  `<path d="M${f(P0[0])} ${f(P0[1])}L${f(s.tip[0])} ${f(s.tip[1])}" stroke="${col[0]}" stroke-width="${wH}" stroke-linecap="round" opacity="${alpha}"/>`+
+  `<path d="M${f(s.tip[0])} ${f(s.tip[1])}L${f(s.end[0])} ${f(s.end[1])}" stroke="${K.ink}" stroke-width="${wB+1.8}" stroke-linecap="round" opacity="${alpha}"/>`+
+  `<path d="M${f(s.tip[0])} ${f(s.tip[1])}L${f(s.end[0])} ${f(s.end[1])}" stroke="${col[1]}" stroke-width="${wB}" stroke-linecap="round" opacity="${alpha}"/>`;}
+
+function scarecrow(t,s){
+ const sh1=bodyPt(s,144,61),sh2=bodyPt(s,156,60);
+ const a2=arm(sh2,[s.H[0]-s.d[0]*11,s.H[1]-s.d[1]*11],16,16);a2.S=sh2;
+ const a1=arm(sh1,s.H,16,16);a1.S=sh1;
+ let o=legs(s);
+ // far arm (behind torso)
+ o+=limb(a2,6.6,'#7e3f23');o+=handBit(a2,t);
+ // body group
+ const tr=`translate(0 ${f(s.dip)}) rotate(${f(-s.lean)} 150 92)`;
+ const hatRot=-(s.hat)*.9;
+ let b=`<g transform="${tr}">`;
+ // torso
+ b+=`<path d="M138.6 62q-1.6-6 4.4-7.4l16-.2q6 1.2 4 8l-1.6 30.2h-21.6z" fill="${K.jacket}" stroke="${K.ink}" stroke-width="1.3" stroke-linejoin="round"/>`;
+ b+=`<path d="M157 56l4.4 6.6-1.6 29.4h-5.6z" fill="#7e3f23" opacity=".55"/>`;
+ b+=`<path d="M142 73.5h8.5v8.6H142z" fill="${K.patch}" stroke="${K.ink}" stroke-width=".7" transform="rotate(-5 146 78)"/><path d="M143.4 75l5.4 5.4M148.8 75l-5.4 5.4" stroke="${K.ink}" stroke-width=".6" transform="rotate(-5 146 78)"/>`;
+ b+=`<path d="M139 87.2q10.4 2.6 21 0" stroke="${K.pale}" stroke-width="2.4" fill="none" stroke-linecap="round"/><path d="M139 87.2q10.4 2.6 21 0" stroke="${K.band}" stroke-width=".6" stroke-dasharray="1.4 1.6" fill="none"/>`;
+ b+=`<path d="M146 58l4 6 4-6" stroke="${K.ink}" stroke-width=".8" fill="none" opacity=".6"/>`;
+ b+=tuft(150,56.5,-90,7,7,20,t,K.straw,1.6)+tuft(148,57,-130,6,4,22,t,K.gold,1.4);
+ // hem tufts
+ b+=tuft(143,92,90,4.5,3,22,t,K.straw,1.3)+tuft(157,92,90,4.5,3,22,t,K.straw,1.3);
+ // head
+ b+=tuft(134.5,37,196,7,6,13,t,K.straw,1.7)+tuft(133.5,40,214,5.5,4,14,t,K.gold,1.5)+tuft(160,39,-16,7,5,14,t,K.straw,1.7);
+ b+=`<circle cx="146.5" cy="42" r="11.6" fill="${K.sack}" stroke="${K.ink}" stroke-width="1.3"/>`;
+ b+=`<path d="M154.6 34.4a11.6 11.6 0 0 1-2.4 15.6a9 9 0 0 0 0-15.6z" fill="${K.sackD}" opacity=".85"/>`;
+ b+=`<path d="M153 38v11" stroke="${K.sackD}" stroke-width=".8" stroke-dasharray="1.2 1.4"/>`;
+ b+=`<circle cx="140.3" cy="41.6" r="2" fill="${K.ink}"/><circle cx="148" cy="41.2" r="2" fill="${K.ink}"/><circle cx="140.9" cy="41" r=".6" fill="#f3e6c4"/><circle cx="148.6" cy="40.6" r=".6" fill="#f3e6c4"/>`;
+ b+=`<path d="M139.5 36.6q2.4-1.8 4.6-.4M147 36.2q2.2-1.4 4.2.2" stroke="${K.ink}" stroke-width=".9" fill="none" stroke-linecap="round" opacity=".7"/>`;
+ b+=`<circle cx="138.4" cy="45.6" r="2.4" fill="#d27c4a" opacity=".5"/>`;
+ b+=`<path d="M140 48.2q4.4 3 9.2-.6" stroke="${K.ink}" stroke-width="1.1" fill="none" stroke-linecap="round"/><path d="M142.2 48.4v2M144.8 49.3v1.9M147.2 48.8v1.9" stroke="${K.ink}" stroke-width=".7" stroke-linecap="round"/>`;
+
+ b+=`<path d="M135.6 37.6q10.9 5.6 22 0v3.6q-11 4.6-22 0z" fill="${K.ink}" opacity=".16"/>`;
+ // hat
+ b+=`<g transform="rotate(${f(hatRot)} 147 34)">`;
+ b+=`<path d="M134.8 33C134 19 139 12.6 148 12.4c8 0 12.6 6 12 20.6z" fill="${K.hat}" stroke="${K.ink}" stroke-width="1.3" stroke-linejoin="round"/>`;
+ b+=`<path d="M154 15.6c3.4 3.2 4.6 9 4.4 16.6l-4.8.4c.3-6.2-.2-12.4.4-17z" fill="${K.hatD}" opacity=".7"/>`;
+ b+=`<path d="M135 26.6h25.2l.3 6.4H134.7z" fill="${K.band}"/>`;
+ b+=`<path d="M141.6 13.8q4.8 3.4 9.6 0" stroke="${K.hatD}" stroke-width="1" fill="none" stroke-linecap="round"/>`;
+ b+=`<path d="M127.2 34q0-5.6 20.6-5.6t20.4 5.6q-1 4.4-20.4 4.4t-20.6-4.4z" fill="${K.hat}" stroke="${K.ink}" stroke-width="1.3" stroke-linejoin="round"/>`;
+ b+=`<path d="M129.6 35.8q18 4 36.4 0" stroke="${K.hatD}" stroke-width="1.2" fill="none" stroke-linecap="round"/>`;
+ b+=`<rect x="152" y="29" width="4.4" height="3.4" fill="${K.patch}" stroke="${K.ink}" stroke-width=".5" transform="rotate(8 154 31)"/>`;
+ // wheat sprig in band, swings with hat lag
+ const sw=s.hat*1.6+Math.sin(2*Math.PI*t/SP*1)*1.2;
+ for(const [dx,ang,len] of [[0,16,17],[2,30,15],[-2,2,14]]){
+  const a2=(ang+sw)*rad,x0=158.4+dx*.4,y0=28;
+  b+=`<path d="M${x0} ${y0}q${f(Math.sin(a2)*len*.4)} ${f(-len*.6)} ${f(Math.sin(a2)*len)} ${f(-Math.cos(a2)*len)}" stroke="${K.stalk}" stroke-width=".9" fill="none" stroke-linecap="round"/>`+
+     `<use href="#${P}ear" transform="translate(${f(x0+Math.sin(a2)*len)} ${f(y0-Math.cos(a2)*len+1)}) rotate(${f(ang+sw)}) scale(.52)"/>`;}
+ b+=`</g></g>`;
+ o+=b;
+ // flail (ghost trail, handle, beater)
+ const prev=[state(t-7),state(t-14),state(t-21)];
+ const spd=(prev[0].a-s.a)/7;
+ if(spd>1.5){const al=cl(spd/9)*.5;[0,1,2].forEach(i=>{const g=prev[i];o+=`<path d="M${f(g.tip[0])} ${f(g.tip[1])}L${f(g.end[0])} ${f(g.end[1])}" stroke="${K.straw}" stroke-width="${f(3.2-i*.6)}" stroke-linecap="round" opacity="${f(al*(.5-i*.15))}"/>`;});}
+ o+=flailShape(s,1,[K.wood,K.woodD],3.4,5.6);
+ // beater highlight + hinge
+ o+=`<path d="M${f(s.tip[0]+s.bd[0]*3)} ${f(s.tip[1]+s.bd[1]*3-.9)}L${f(s.end[0]-s.bd[0]*1)} ${f(s.end[1]-.9)}" stroke="#a3744a" stroke-width="1" stroke-linecap="round"/>`;
+ o+=`<circle cx="${f(s.tip[0])}" cy="${f(s.tip[1])}" r="2.1" fill="none" stroke="${K.pale}" stroke-width="1.3"/>`;
+ // near arm (front)
+ o+=limb(a1,7,K.jacket)+handBit(a1,t);
+ o+=`<circle cx="${f(a1.h[0])}" cy="${f(a1.h[1])}" r="3.4" fill="${K.sack}" stroke="${K.ink}" stroke-width="1"/><path d="M${f(a1.h[0]-1.4)} ${f(a1.h[1]-.8)}l2.6 1.6" stroke="${K.ink}" stroke-width=".6"/>`;
+ return o;}
+
+function fx(t,s){
+ const tau=mod(t-TIMP,SP);let o='';
+ if(tau<900){
+  const ts=tau/1000;
+  for(let i=0;i<18;i++){
+   const vx=-12+H(i+4)*80,vy=-(40+H(i+9)*105),sx=XS+(H(i)-.5)*14,sy=99+H(i+2)*4;
+   let x=sx+vx*ts,y=sy+vy*ts+.5*270*ts*ts;const land=y>GY-1;if(land)y=GY-1+H(i+5)*1.5;
+   const al=1-cl((tau-520)/380),ang=Math.atan2(vy+270*ts,vx)/rad;
+   o+=`<ellipse cx="${f(x)}" cy="${f(y)}" rx="${f(1.55)}" ry="${f(.95)}" fill="${i%3?K.straw:K.gold}" transform="rotate(${f(land?H(i)*60:ang)} ${f(x)} ${f(y)})" opacity="${f(al)}"/>`;
+  }
+  for(let i=0;i<12;i++){
+   const vx=-30+H(i+20)*90,vy=-(25+H(i+30)*70),k=2.6,sx=XS+(H(i+11)-.5)*18,sy=98+H(i+7)*4;
+   const x=sx+vx*(1-Math.exp(-k*ts))/k+Math.sin(ts*9+i)*2,y=sy+vy*(1-Math.exp(-k*ts))/k+55*ts*ts;
+   const al=(1-cl((tau-400)/500))*.85,a=(ts*260*(H(i+3)>.5?1:-1)+H(i)*90);
+   o+=`<path d="M-2.4 0L2.4 0" stroke="${K.pale}" stroke-width="1" stroke-linecap="round" transform="translate(${f(x)} ${f(y)}) rotate(${f(a)})" opacity="${f(al)}"/>`;
+  }
+  if(tau<190){const k=E.out(tau/190);
+   o+=`<ellipse cx="${XS-2}" cy="${GY-22}" rx="${f(4+18*k)}" ry="${f(2+5*k)}" fill="none" stroke="${K.straw}" stroke-width="${f(1.4*(1-k)+.2)}" opacity="${f(.75*(1-k))}"/>`;
+   o+=`<path d="M${XS-13} ${GY-30}l-4 -3.4M${XS-8} ${GY-35}l-1 -5M${XS+2} ${GY-33}l3 -4.2" stroke="${K.straw}" stroke-width="1.3" stroke-linecap="round" opacity="${f(.9*(1-k))}" transform="translate(${f(-4*k)} ${f(-3*k)})"/>`;}
+ }
+ return o;}
+
+/* ---------- full scene ---------- */
+let P='a_';
+function scene(p,t){
+ P=p;const s=state(t);
+ let o=defs(p)+`<rect width="240" height="150" fill="url(#${p}sky)"/>`;
+ o+=`<circle cx="204" cy="38" r="34" fill="url(#${p}moon)"/><circle cx="204" cy="38" r="13" fill="${K.straw}" opacity=".16"/>`;
+ o+=`<path d="M0 110q40-14 80-4t90-6 70 6V128H0z" fill="#1b1612"/>`;
+ o+=`<g mask="url(#${p}em)">${farWheat(t)}</g>`;
+ o+=ground(p,t);
+ o+=`<ellipse cx="151" cy="${GY+3}" rx="26" ry="3.6" fill="#0e0b08" opacity=".55"/>`;
+ o+=wheat(p,t);
+ o+=scarecrow(t,s);
+ o+=fx(t,s);
+ return o;}
+
+/* lite variant: heavier strokes, no detail; crop square */
+function lite(p,t){
+ P=p;const s=state(t);
+ const sh1=bodyPt(s,144,61),a1=arm(sh1,s.H,16,16);a1.S=sh1;
+ const hat=-(s.hat)*.9;
+ let o=`<rect x="80" y="2" width="104" height="104" fill="#1b1814"/>`;
+ // wheat at strike point (ears only, bold)
+ const sc=28*t/SP;let w='';
+ for(let g=-3;g<=3;g++){const xg=g*28+10.5+C0+sc,tau=(xg-XS)/VEL;
+  for(let q=0;q<3;q++){const x=xg+(q-1)*7;if(x<76||x>130)continue;
+   if(tau<0){w+=`<path d="M${f(x)} ${GY}L${f(x)} 98" stroke="${K.gold}" stroke-width="2.4" stroke-linecap="round"/><ellipse cx="${f(x)}" cy="92" rx="3.3" ry="8" fill="${K.straw}" stroke="#7a5a12" stroke-width=".9"/>`;}
+   else{const k=E.out(cl(tau/190));w+=`<path d="M${f(x)} ${GY}l${f(14*k)} ${f(-22)}" stroke="${K.pale}" stroke-width="2.4" stroke-linecap="round"/>`;}}}
+ o+=`<path d="M80 ${GY}H184" stroke="#54432b" stroke-width="2"/>`+w;
+ const tr=`translate(0 ${f(s.dip)}) rotate(${f(-s.lean)} 150 92)`;
+ o+=`<path d="M148 92v36M154 92v36" stroke="${K.pants}" stroke-width="9" opacity="0"/>`;
+ o+=`<g transform="${tr}"><path d="M138.6 62q-1.6-6 4.4-7.4l16-.2q6 1.2 4 8l-1.6 30.2h-21.6z" fill="${K.jacketL}" stroke="${K.ink}" stroke-width="2"/>`+
+  `<circle cx="146.5" cy="42" r="11.6" fill="${K.sack}" stroke="${K.ink}" stroke-width="2"/><circle cx="141" cy="41.5" r="2.4" fill="${K.ink}"/><circle cx="149" cy="41.2" r="2.4" fill="${K.ink}"/>`+
+  `<g transform="rotate(${f(hat)} 147 34)"><path d="M134.8 33C134 19 139 12.6 148 12.4c8 0 12.6 6 12 20.6z" fill="${K.hat}" stroke="${K.ink}" stroke-width="2"/><path d="M126 34q0-6 21.4-6t21.2 6q-1 5-21.2 5t-21.4-5z" fill="${K.hat}" stroke="${K.ink}" stroke-width="2"/><path d="M135 26.6h25.2l.3 4.4H134.7z" fill="${K.band}"/></g></g>`;
+ o+=limb(a1,8,K.jacketL).replace(new RegExp(K.ink,'g'),K.ink);
+ o+=flailShape(s,1,['#e0b46a',K.straw],5,7.4);
+ o+=`<circle cx="${f(a1.h[0])}" cy="${f(a1.h[1])}" r="4.2" fill="${K.sack}" stroke="${K.ink}" stroke-width="1.6"/>`;
+ // grain burst
+ const tau=mod(t-TIMP,SP);
+ if(tau<420){const ts=tau/1000;for(let i=0;i<7;i++){const vx=-10+H(i+4)*70,vy=-(40+H(i+9)*90);const x=XS+vx*ts,y=99+vy*ts+135*ts*ts*2;
+   o+=`<circle cx="${f(x)}" cy="${f(y)}" r="2.1" fill="${K.straw}" opacity="${f(1-cl((tau-250)/170))}"/>`;}}
+ return o;}
+
+/* ---------- mounting ---------- */
+const mounts=[]; // {el, kind, id}
+function mount(el,kind,vb,w,h){
+ const id='m'+mounts.length+'_';
+ el.innerHTML=`<svg xmlns="http://www.w3.org/2000/svg" viewBox="${vb}" width="${w}" height="${h}" role="img" aria-label="A scarecrow threshing an endless row of wheat"></svg>`;
+ mounts.push({svg:el.firstChild,kind,id});}
+function render(t){
+ t=mod(+t||0,L);
+ for(const m of mounts)m.svg.innerHTML=m.kind==='lite'?lite(m.id,t):scene(m.id,t);
+}
+window.render=render;window.LOOP_MS=L;window.STILL_MS=TIMP+30;window.SCENE=scene;window.LITE=lite;
+
+/* ---------- page wiring ---------- */
+const q=new URLSearchParams(location.search);
+const rm=q.has('rm')||(window.matchMedia&&matchMedia('(prefers-reduced-motion: reduce)').matches);
+function sheet(){
+ const TS=q.get('ts')?q.get('ts').split(',').map(Number):null,n=TS?TS.length:(+q.get('sheet')||16),app=document.getElementById('app');
+ if(q.get('small')){
+  app.innerHTML='<div class="ssheet" id="ss"></div>';const ss=document.getElementById('ss');
+  for(let i=0;i<n;i++){const t=i*L/n;const c=document.createElement('div');c.className='c';
+   c.innerHTML=`<div></div><span style="font-size:10px;color:#9b9283">${Math.round(t)} ms</span>`;ss.appendChild(c);
+   for(const px of [20,28,40]){const sp=document.createElement('span');c.firstChild.appendChild(sp);
+    sp.innerHTML=`<svg xmlns="http://www.w3.org/2000/svg" viewBox="80 2 104 104" width="${px}" height="${px}">${lite('s'+i+'_'+px,t)}</svg>`;}}
+  return;}
+ app.innerHTML='<div class="sheet" id="sh"></div>';const sh=document.getElementById('sh');
+ for(let i=0;i<n;i++){const t=TS?TS[i]:i*L/n+(+q.get('off')||0);const fg=document.createElement('figure');
+  fg.innerHTML=`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 150">${scene('f'+i+'_',t)}</svg><figcaption>${Math.round(t)} ms</figcaption>`;sh.appendChild(fg);}
+}
+if(q.has('sheet')){document.addEventListener('DOMContentLoaded',sheet);}
+else{
+ const $=id=>document.getElementById(id);
+ mount($('hero'),'scene','0 0 240 150','100%','');
+ mount($('slotL'),'scene','0 0 240 150',192,120);
+ mount($('slotM'),'scene','0 0 240 150',128,80);
+ const lv='80 2 104 104';
+ [['ic20',20],['ic24',24],['ic32',32],['ic40',40],['ic56',56]].forEach(([id,px])=>{mount($(id),'lite',lv,px,px);});
+ let playing=!rm,speed=1,t=rm?STILL():0,last=0;
+ function STILL(){return window.STILL_MS;}
+ const pp=$('pp'),sc=$('scrub'),tl=$('tl');
+ function show(){render(t);sc.value=Math.floor(mod(t,L));tl.textContent=Math.round(mod(t,L))+' ms';pp.textContent=playing?'Pause':'Play';pp.setAttribute('aria-label',playing?'Pause':'Play');}
+ function tick(now){if(playing){t+=(now-last)*speed;show();}last=now;requestAnimationFrame(tick);}
+ pp.onclick=()=>{playing=!playing;show();};
+ sc.oninput=()=>{playing=false;t=+sc.value;show();};
+ document.querySelectorAll('#spd button').forEach(b=>b.onclick=()=>{speed=+b.dataset.s;document.querySelectorAll('#spd button').forEach(x=>x.setAttribute('aria-pressed',x===b));});
+ if(q.has('t')){playing=false;t=+q.get('t');}
+ if(rm)document.body.classList.add('reduced');
+ show();requestAnimationFrame(n=>{last=n;tick(n);});
+}
+})();
+</script>
+</body>
+</html>
