@@ -498,7 +498,7 @@ def test_no_temporary_file_names_are_created(tmp_path):
     session = _make_session(tmp_path)
     compact_recording(session)
     for path in session.rglob("*"):
-        assert not path.name.endswith((".tmp", ".partial", ".incomplete"))
+        assert not path.name.endswith(ac.UNFINISHED_SUFFIXES)
 
 
 # ---------------------------------------------------------------------------

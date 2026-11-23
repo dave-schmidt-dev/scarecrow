@@ -16,6 +16,7 @@ from types import SimpleNamespace
 from scarecrow.capture_resources import ResourceState
 from scarecrow.recording_document_io import _read_file_safe, load_source_entries
 from scarecrow.session import Session, find_interrupted_sessions, read_active_marker
+from scarecrow.session.audio_compaction import UNFINISHED_SUFFIXES
 from scarecrow.session_layout import (
     NATIVE_DECISIONS,
     NATIVE_PIPELINE,
@@ -65,9 +66,7 @@ def legacy_audio_layout(directory: Path) -> tuple[int, bool]:
     pattern = re.compile(r"audio(_sys)?(?:_seg([1-9][0-9]*))?\.(wav|flac)\Z")
     deadline = time.monotonic() + 30.0
     for path in directory.iterdir():
-        if path.name.startswith("audio") and path.name.endswith(
-            (".incomplete", ".partial", ".tmp")
-        ):
+        if path.name.startswith("audio") and path.name.endswith(UNFINISHED_SUFFIXES):
             raise ValueError("recording audio is incomplete")
         match = pattern.fullmatch(path.name)
         if match is None:
