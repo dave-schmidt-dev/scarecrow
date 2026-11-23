@@ -26,26 +26,18 @@ from scarecrow.session import (
     Session,
     durable_wav_capture_layout,
     read_active_marker,
+    session_is_live,
 )
 from scarecrow.session.wav_salvage import salvage_interrupted_wavs
 from scarecrow.session_layout import NATIVE_PIPELINE, NATIVE_PROCESSING_CONTROL
 
+from .gap_recovery import (
+    is_saved_gap_capture,
+    recover_gaps_before_summary,
+    saved_stt_gap_recovery_candidate,
+    summary_source_pin_status,
+)
 from .primitives import log
-
-
-def _summary_source_pin_status(marker) -> tuple[bool, bool]:
-    """Return pin presence and parse validity without inspecting asset bytes."""
-    if not isinstance(marker, dict) or marker.get("owner") != "local-capture":
-        return False, False
-    if "summary_job" not in marker:
-        return False, False
-    try:
-        from scarecrow.summarizer.backends import SummaryJob
-
-        SummaryJob.from_payload(marker["summary_job"])
-    except (KeyError, TypeError, ValueError):
-        return True, False
-    return True, True
 
 
 class PostprocessingMixin:
@@ -156,6 +148,11 @@ class PostprocessingMixin:
                 step_error: BaseException | None = None
                 step_stopped = False
                 try:
+                    recover_gaps_before_summary(
+                        session,
+                        runtime.emit_status,
+                        lambda: self.processing_control() is not None,
+                    )
                     selection_for_session = getattr(
                         runtime, "capture_component_selection_for", None
                     )
@@ -289,6 +286,8 @@ class PostprocessingMixin:
                     )
                     summary_skipped = bool(getattr(result, "skipped", False))
                     review_timed_out = bool(getattr(result, "review_timed_out", False))
+                    # Keep the idempotent control hook for sessions without
+                    # saved gap manifests and after pre-admission repair.
                     from scarecrow.gap_fill_job import run_after_stop_hook
 
                     run_after_stop_hook(
@@ -427,6 +426,11 @@ class PostprocessingMixin:
 
         return rollback_legacy_start(self)
 
+    def saved_stt_gap_recovery_candidate(self) -> str | None:
+        """Return one dead interrupted capture eligible for automatic STT repair."""
+        root = Path(self._default_cfg().DEFAULT_RECORDINGS_DIR)
+        return saved_stt_gap_recovery_candidate(root)
+
     def recover_postprocessing(self, session_name: str | None = None) -> str | None:
         """Discover one exact protected local pipeline or decision journal.
 
@@ -444,10 +448,6 @@ class PostprocessingMixin:
         self._legacy_recovery_published_message = None
         if legacy_warning is not None:
             publish_legacy_warning(self, root, session_name)
-        from scarecrow.session import (
-            session_is_live,
-        )
-
         if session_name is not None:
             child = root / session_name
             marker_path = child / ".active"
@@ -457,9 +457,7 @@ class PostprocessingMixin:
             checkpoint_exists = NATIVE_PIPELINE.at(child).exists()
             control_exists = NATIVE_PROCESSING_CONTROL.at(child).exists()
             decisions_exist = journal_has_records(child)
-            summary_pin_present, pending_summary_pin = _summary_source_pin_status(
-                marker
-            )
+            summary_pin_present, pending_summary_pin = summary_source_pin_status(marker)
             protected_evidence = (
                 checkpoint_exists
                 or control_exists
@@ -522,6 +520,7 @@ class PostprocessingMixin:
                 [child]
                 if decisions_exist
                 and not (checkpoint_exists or control_exists or pending_summary_pin)
+                and not (interrupted_recording and is_saved_gap_capture(child, marker))
                 else []
             )
             candidate_markers = {child: marker}
@@ -551,7 +550,7 @@ class PostprocessingMixin:
                     return "protected"
                 if marker.get("owner") != "local-capture":
                     continue
-                summary_pin_present, pending_summary_pin = _summary_source_pin_status(
+                summary_pin_present, pending_summary_pin = summary_source_pin_status(
                     marker
                 )
                 if summary_pin_present and not pending_summary_pin:
@@ -561,14 +560,14 @@ class PostprocessingMixin:
                     )
                     return "protected"
                 candidate_markers[child] = marker
-                if checkpoint_exists or control_exists or pending_summary_pin:
+                if (
+                    checkpoint_exists
+                    or control_exists
+                    or pending_summary_pin
+                    or is_saved_gap_capture(child, marker)
+                ):
                     pipeline_candidates.append(child)
-                elif decisions_exist:
-                    decision_only_candidates.append(child)
-            all_candidates = pipeline_candidates + decision_only_candidates
-            # An unpinned no-phase marker has no durable stop/checkpoint
-            # contract. Keep it for the explicit Recordings action instead of
-            # silently beginning old-audio processing during worker startup.
+            all_candidates = pipeline_candidates
             if not all_candidates:
                 return None
             if len(all_candidates) != 1:
@@ -592,7 +591,7 @@ class PostprocessingMixin:
             return "protected"
         checkpoint_path = NATIVE_PIPELINE.at(session_dir)
         control_path = NATIVE_PROCESSING_CONTROL.at(session_dir)
-        _pin_present, pinned_summary_source = _summary_source_pin_status(
+        _pin_present, pinned_summary_source = summary_source_pin_status(
             candidate_markers[session_dir]
         )
         marker_adopted = False

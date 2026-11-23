@@ -13,15 +13,42 @@ struct ScarecrowRecordingTranscriptSection: View {
     var body: some View {
         VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.m) {
             if detail.entries.isEmpty { Text("No transcript entries.") }
-            ForEach(detail.entries) { entry in
-                ScarecrowRecordingTranscriptRow(detail: detail, entry: entry)
-                    .environment(\.transcriptRowHighlighted, highlightsLinkedRows && detail.richTranscript.highlightedEntry == entry.id)
+            if let intervals = detail.document?.recoveredIntervals, !intervals.isEmpty {
+                HStack {
+                    Label("Recovered after Stop", systemImage: "waveform.badge.mic")
+                        .scarecrowFont(.headline)
+                    Spacer()
+                    Text("\(intervals.count) recovered")
+                        .scarecrowFont(.caption.monospaced())
+                        .foregroundStyle(Color.scarecrowTextMuted)
+                }
+                ForEach(timelineItems) { item in
+                    switch item {
+                    case .entry(let entry):
+                        transcriptRow(entry)
+                    case .recovered(let interval):
+                        ScarecrowRecoveredIntervalsView(interval: interval)
+                    }
+                }
+            } else {
+                ForEach(detail.entries) { entry in transcriptRow(entry) }
             }
-            ScarecrowRecoveredIntervalsView(intervals: detail.document?.recoveredIntervals ?? [])
             annotations
             Text("Legacy HTML, PDF and reports remain original-source snapshots. Selected summary freshness follows its verified input digest.")
                 .scarecrowFont(.caption).foregroundStyle(Color.scarecrowTextMuted)
         }
+    }
+
+    private var timelineItems: [ScarecrowTranscriptTimelineItem] {
+        ScarecrowTranscriptTimelineItem.merge(
+            entries: detail.entries,
+            recovered: detail.document?.recoveredIntervals ?? []
+        )
+    }
+
+    private func transcriptRow(_ entry: ScarecrowRecordingEntry) -> some View {
+        ScarecrowRecordingTranscriptRow(detail: detail, entry: entry)
+            .environment(\.transcriptRowHighlighted, highlightsLinkedRows && detail.richTranscript.highlightedEntry == entry.id)
     }
 
     private var annotations: some View {

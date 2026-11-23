@@ -243,6 +243,57 @@ def test_stop_without_summary_starts_postprocessing_over_the_socket() -> None:
         path.unlink(missing_ok=True)
 
 
+def test_bridge_hello_starts_saved_gap_recovery_without_manual_command(
+    monkeypatch,
+) -> None:
+    from types import SimpleNamespace
+
+    path = bridge_socket_path(f"scarecrow-auto-gap-{time.time_ns()}.sock")
+    runtime = RuntimeCoordinator()
+    candidate = threading.Event()
+    recovered: list[str | None] = []
+    monkeypatch.setattr(
+        runtime,
+        "capture",
+        SimpleNamespace(
+            session=None,
+            saved_stt_gap_recovery_candidate=lambda: "synthetic-gap-session",
+        ),
+    )
+
+    def recover(session_name: str | None = None) -> str:
+        recovered.append(session_name)
+        candidate.set()
+        return "resumable"
+
+    monkeypatch.setattr(runtime, "recover_postprocessing", recover)
+    server = NativeBridgeServer(path, runtime=runtime, idle_timeout=1.0)
+    server.start()
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    client.settimeout(2.0)
+    client.connect(str(path))
+    try:
+        client.sendall(
+            encode_frame(
+                {
+                    "protocol": BRIDGE_PROTOCOL,
+                    "versions": [BRIDGE_VERSION],
+                    "type": "hello",
+                }
+            )
+        )
+        assert recv_frame(client)["type"] == "hello_ack"
+        assert candidate.wait(1.0)
+        assert recovered == ["synthetic-gap-session"]
+    finally:
+        client.close()
+        server.close()
+        thread.join(timeout=1.0)
+        path.unlink(missing_ok=True)
+
+
 def test_reconnect_replays_one_unresolved_request_without_buffer_duplicate(
     tmp_path: Path,
 ) -> None:

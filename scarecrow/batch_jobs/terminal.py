@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import threading
+from concurrent.futures import TimeoutError as FuturesTimeoutError
 
 from scarecrow.transcript_words import split_transcription
 
@@ -43,6 +44,23 @@ class _TerminalMixin:
                 self._jobs.terminal_error = BatchTerminalError(outcome)
             self._delivery_condition.notify_all()
             return self._jobs.terminal_error
+
+    def _record_pending_stt_gap(self, source, elapsed, spans) -> None:
+        """Persist the exact archived range of a worker that missed Stop."""
+        if spans is None or not getattr(spans, "spans", None):
+            return
+        samples = sum(getattr(span, "sample_count", 0) or 0 for span in spans.spans)
+        rate = getattr(spans.spans[0].context, "sample_rate", 0)
+        if samples > 0 and rate > 0:
+            self._dropped.record(
+                source,
+                elapsed,
+                samples,
+                rate,
+                "pending_stt",
+                span_map=spans,
+                bounds="audio",
+            )
 
     def _freeze_terminal_resources(self):
         jobs = self._jobs
@@ -158,6 +176,10 @@ class _TerminalMixin:
                     )
             except BaseException as exc:
                 errors.append(exc)
+                if isinstance(exc, FuturesTimeoutError):
+                    self._record_pending_stt_gap(
+                        source, elapsed, self._jobs.spans.get(future)
+                    )
                 completed = completed and future.done()
         tails_done = not flush
         if (
@@ -205,6 +227,10 @@ class _TerminalMixin:
                         )
             except BaseException as exc:
                 errors.append(exc)
+                if isinstance(exc, FuturesTimeoutError):
+                    for future, source, elapsed, spans in self._terminal_final_jobs:
+                        if not future.done():
+                            self._record_pending_stt_gap(source, elapsed, spans)
                 completed = completed and all(
                     job[0].done() for job in self._terminal_final_jobs
                 )

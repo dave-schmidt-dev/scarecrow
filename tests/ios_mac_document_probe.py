@@ -28,8 +28,7 @@ SOURCE_ROOT = Path(__file__).resolve().parents[1]
 # host/source .pth hooks; production module provenance is still checked below.
 if sys.flags.no_site:
     installed_site = (
-        SOURCE_ROOT
-        / ".venv"
+        Path(sys.executable).absolute().parent.parent
         / "lib"
         / f"python{sys.version_info.major}.{sys.version_info.minor}"
         / "site-packages"
@@ -124,7 +123,7 @@ def run_bounded(
     try:
         child = subprocess.Popen(
             [
-                str(SOURCE_ROOT / ".venv/bin/python"),
+                sys.executable,
                 "-I",
                 "-S",
                 str(Path(__file__).resolve()),
@@ -188,7 +187,8 @@ def run_bounded(
         if status is None:
             raise ProbeError("missing child acknowledgement")
         if status["exit_code"] != 0:
-            raise ProbeError(f"child failed with exit {status['exit_code']}")
+            detail = errors.decode("utf-8", "replace").strip()[:1024]
+            raise ProbeError(f"child failed with exit {status['exit_code']}: {detail}")
         try:
             result = json.loads(output)
         except (ValueError, UnicodeDecodeError) as exc:
@@ -398,7 +398,7 @@ def self_test() -> dict:
         (root / ".native-import-index.json").write_text(json.dumps(index))
         result = run_bounded(
             [
-                str(SOURCE_ROOT / ".venv/bin/python"),
+                sys.executable,
                 "-I",
                 "-S",
                 str(Path(__file__).resolve()),
@@ -449,7 +449,8 @@ def main() -> int:
         return 0
     except Exception as exc:
         # Fixed, bounded error class: no source text or environment disclosure.
-        print(f"document probe failed: {type(exc).__name__}", file=sys.stderr)
+        missing = f" ({exc.name})" if isinstance(exc, ModuleNotFoundError) else ""
+        print(f"document probe failed: {type(exc).__name__}{missing}", file=sys.stderr)
         return 1
 
 

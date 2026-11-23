@@ -166,6 +166,23 @@ class ConnectionMixin:
             )
             if callable(resync):
                 resync("reconnect")
+            capture = getattr(self.runtime, "capture", None)
+            find_gap_recovery = getattr(
+                capture, "saved_stt_gap_recovery_candidate", None
+            )
+            capture_session = getattr(capture, "session", None)
+            state = getattr(getattr(self.runtime, "state", None), "value", None)
+            if (
+                callable(find_gap_recovery)
+                and capture_session is None
+                and state == "idle"
+            ):
+                try:
+                    session_name = find_gap_recovery()
+                    if session_name is not None:
+                        self.runtime.recover_postprocessing(session_name)
+                except Exception:
+                    log.exception("Automatic saved speech-gap recovery failed")
             buffered_decisions = self._send_pending_events()
             self.runtime.replay_pending_decisions(skip_ids=buffered_decisions)
             self.runtime.start_pending_postprocessing()

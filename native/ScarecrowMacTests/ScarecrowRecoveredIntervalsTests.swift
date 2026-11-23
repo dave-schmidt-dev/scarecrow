@@ -25,6 +25,30 @@ final class ScarecrowRecoveredIntervalsTests: XCTestCase {
         XCTAssertNil(payload["entry_id"])
     }
 
+    func testRecoveredSpeechIsMergedIntoReadableTranscriptInTimeOrder() {
+        let entries = [
+            ScarecrowRecordingDetailTests.entry("Before gap", id: "before"),
+            ScarecrowRecordingDetailTests.entry("After gap", id: "after"),
+        ].enumerated().map { index, entry in
+            ScarecrowRecordingEntry(
+                id: entry.id, lineIndex: index, sourceDigest: entry.sourceDigest,
+                entryType: entry.entryType, source: entry.source,
+                elapsed: index == 0 ? 100 : 190, timestamp: entry.timestamp,
+                text: entry.text, originalText: entry.originalText)
+        }
+        let phrase = "Distinct phrase near the end of recovered audio"
+        let items = ScarecrowTranscriptTimelineItem.merge(
+            entries: entries,
+            recovered: [.init(intervalID: "three-minute-gap", startSeconds: 170,
+                              durationSeconds: 180, text: phrase)])
+
+        XCTAssertEqual(items.map(\.id), ["entry:before", "recovered:three-minute-gap", "entry:after"])
+        XCTAssertEqual(items.compactMap { item -> String? in
+            if case .recovered(let interval) = item { return interval.text }
+            return nil
+        }.filter { $0 == phrase }.count, 1)
+    }
+
     func testOldPeerWithoutOverlayFieldsDecodesAsEmpty() throws {
         let page = try XCTUnwrap(ScarecrowRecoveredIntervalsPage.decode([:]))
         XCTAssertEqual(page.identity, .legacyUnavailable)

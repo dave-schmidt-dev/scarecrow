@@ -5,6 +5,10 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 
 ## [Unreleased]
 
+### Fixed
+
+- Stop hands timed-out speech work to saved audio when its exact range is durable. Saved gaps replay before summary generation, with three attempts saved across relaunches. Recovered speech appears once in time order in Recordings and summary input; the original transcript journal stays unchanged. Unreplayable audio keeps the summary blocked.
+
 ## [4.1.0] - 2026-11-20
 
 ### Added

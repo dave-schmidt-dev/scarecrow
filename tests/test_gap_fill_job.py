@@ -409,6 +409,28 @@ async def test_unreadable_audio_fails_only_its_window(recording):
     assert len(retry.calls) == 1
 
 
+async def test_failed_retry_budget_survives_relaunch_and_stops_at_three(recording):
+    _add_cross_boundary_interval(recording)
+    key = (1.5, "timeout_drops")
+
+    for attempts in range(1, 4):
+        # Each call is a fresh recovery invocation, as after an app relaunch.
+        assert run_gap_fill(recording, _Fake(fail={1: "timeout_drops"})).counts == {
+            "failed": 1,
+            "filled": 1,
+        }
+        row = _rows(recording)[key]
+        assert row["reason"] == "timeout_drops"
+        assert row["provenance"]["retry_attempts"] == attempts
+
+    exhausted = _Fake(fail={1: "timeout_drops"})
+    run_gap_fill(recording, exhausted)
+    assert exhausted.calls == []
+    row = _rows(recording)[key]
+    assert row["provenance"]["retry_attempts"] == 3
+    assert row["provenance"]["retry_exhausted"] is True
+
+
 def _daemon_error(name):
     from speech_stack import client
 

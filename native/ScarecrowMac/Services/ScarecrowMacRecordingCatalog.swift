@@ -287,8 +287,13 @@ public struct ScarecrowMacRecordingCatalog: Sendable {
             return pathExists(url)
         }
         if liveOwner {
-            processingState = ["compress", "diarize", "summarize", "review", "awaiting-decision"].contains(markerPhase ?? "")
-                ? .processing : .active
+            if markerPhase == "awaiting-decision" {
+                processingState = .awaitingDecision
+            } else if ["compress", "diarize", "summarize", "review"].contains(markerPhase ?? "") {
+                processingState = .processing
+            } else {
+                processingState = .active
+            }
             let reason = "This recording is still active. Stop it from Capture before recovery."
             recoveryDisposition = markerOwnerIsLegacyReview
                 ? .legacyUnavailable(reason: reason) : .unavailable(reason: reason)

@@ -30,9 +30,10 @@ from scarecrow.turn_audio_map import build_turn_audio_map
 log = logging.getLogger(__name__)
 
 MAX_INTERVALS = 32
-MAX_INTERVAL_SECONDS = 120.0
+MAX_INTERVAL_SECONDS = 180.0
 CHUNK_SECONDS = 30.0  # one daemon call; the daemon's steady-state deadline
 DEADLINE_SECONDS = 240.0
+MAX_RETRY_ATTEMPTS = 3
 # A whole-job loss records the job's samples, and the span map covers the same
 # audio, so the two agree to within resampling rounding.
 _JOB_TOLERANCE_SECONDS = 0.25
@@ -313,6 +314,15 @@ class _Run:
         ]
         attempts = 0
         for key, gap in todo:
+            prior = rows.get(key, {})
+            prior_attempts = prior.get("provenance", {}).get("retry_attempts", 0)
+            if type(prior_attempts) is not int or prior_attempts < 0:
+                prior_attempts = 0
+            if (
+                prior.get("status") == store.FAILED
+                and prior_attempts >= MAX_RETRY_ATTEMPTS
+            ):
+                continue
             try:
                 reason = _skip_reason(gap)
                 if reason is not None:
@@ -341,9 +351,22 @@ class _Run:
                     {**gap, "ranges": [], "unlocated": []},
                     gaps_sha,
                     store.FAILED,
-                    reason="malformed" if malformed else type(exc).__name__,
+                    reason=(
+                        "malformed"
+                        if malformed
+                        else exc.bucket
+                        if isinstance(exc, GapSttError)
+                        else type(exc).__name__
+                    ),
                     interval_id=key,
                 )
+            if row["status"] == store.FAILED:
+                attempts_used = prior_attempts + 1
+                row["provenance"]["retry_attempts"] = attempts_used
+                if attempts_used >= MAX_RETRY_ATTEMPTS:
+                    row["provenance"]["retry_exhausted"] = True
+            elif row["status"] == store.NOT_ATTEMPTED and prior_attempts:
+                row["provenance"]["retry_attempts"] = prior_attempts
             rows[key] = row
             self._persist([rows[k] for k, _ in gaps if k in rows])
         for key, _ in gaps:

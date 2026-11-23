@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from types import SimpleNamespace
 from unittest.mock import patch
 
+from scarecrow import gap_fills
+from scarecrow.capture_executor import gap_recovery
 from scarecrow.legacy_summary import native_pipeline
 from scarecrow.native_runtime import (
     EventName,
@@ -14,6 +17,7 @@ from scarecrow.native_runtime import (
 )
 from scarecrow.pipeline import PostSessionResult
 from scarecrow.session import Session
+from scarecrow.session_layout import STT_GAPS
 from tests._native_runtime_support import (
     _HeadlessBatch,
     _HeadlessResource,
@@ -147,3 +151,138 @@ def test_discarded_finish_carries_no_address(tmp_path) -> None:
     assert runtime.state is RuntimeState.DISCARDED
     assert not folders[0].exists()
     assert (tmp_path / ".discarded" / folders[0].name).is_dir()
+
+
+def test_saved_gap_retry_completes_before_summary_admission(tmp_path, monkeypatch):
+    session = Session(base_dir=tmp_path)
+    gaps = STT_GAPS.at(session.session_dir)
+    gaps.write_text("synthetic pending gap")
+    outcomes = [
+        SimpleNamespace(available=True, counts={"failed": 1}),
+        SimpleNamespace(available=True, counts={"failed": 1}),
+        SimpleNamespace(available=True, counts={"filled": 1}),
+    ]
+    order: list[str] = []
+    monkeypatch.setattr(
+        "scarecrow.gap_fill_job.run_after_stop_hook",
+        lambda *_args, **_kwargs: (order.append("replay"), outcomes.pop(0))[1],
+    )
+    monkeypatch.setattr(
+        gap_recovery.time, "sleep", lambda delay: order.append(str(delay))
+    )
+    monkeypatch.setattr(gap_fills, "load_rows", lambda _session: [])
+
+    gap_recovery.recover_gaps_before_summary(session, order.append, lambda: False)
+    order.append("summary")
+
+    assert order == [
+        "replay",
+        "Retrying saved speech gaps (2/3)",
+        "0.25",
+        "replay",
+        "Retrying saved speech gaps (3/3)",
+        "0.5",
+        "replay",
+        "summary",
+    ]
+
+
+def test_summary_waits_when_saved_gap_retries_are_exhausted(tmp_path, monkeypatch):
+    session = Session(base_dir=tmp_path)
+    STT_GAPS.at(session.session_dir).write_text("synthetic pending gap")
+    order: list[str] = []
+    monkeypatch.setattr(
+        "scarecrow.gap_fill_job.run_after_stop_hook",
+        lambda *_args, **_kwargs: SimpleNamespace(available=True, counts={"failed": 1}),
+    )
+    monkeypatch.setattr(
+        gap_recovery.gap_fills,
+        "load_rows",
+        lambda _session: [
+            {
+                "status": gap_fills.FAILED,
+                "reason": "timeout_drops",
+                "provenance": {"retry_exhausted": True},
+            }
+        ],
+    )
+    monkeypatch.setattr(gap_recovery.time, "sleep", lambda _delay: None)
+
+    try:
+        gap_recovery.recover_gaps_before_summary(session, order.append, lambda: False)
+    except RuntimeError as exc:
+        assert str(exc) == (
+            "Speech recovery exhausted three attempts after timeout_drops; "
+            "transcript gaps remain."
+        )
+    else:
+        raise AssertionError("unrecovered speech gaps must block summary admission")
+    assert order == [
+        "Retrying saved speech gaps (2/3)",
+        "Retrying saved speech gaps (3/3)",
+    ]
+
+
+def test_summary_stays_held_when_gap_has_no_replayable_audio(tmp_path, monkeypatch):
+    session = Session(base_dir=tmp_path)
+    STT_GAPS.at(session.session_dir).write_text("synthetic unlocated gap")
+    monkeypatch.setattr(
+        "scarecrow.gap_fill_job.run_after_stop_hook",
+        lambda *_args, **_kwargs: SimpleNamespace(
+            available=True, counts={"skipped": 1}
+        ),
+    )
+
+    try:
+        gap_recovery.recover_gaps_before_summary(
+            session, lambda _message: None, lambda: False
+        )
+    except RuntimeError as exc:
+        assert str(exc) == (
+            "Speech recovery found audio that cannot be replayed; summary is held."
+        )
+    else:
+        raise AssertionError("unarchived audio must block a complete summary")
+
+
+def test_summary_stays_held_when_gap_audio_cannot_be_verified(tmp_path, monkeypatch):
+    session = Session(base_dir=tmp_path)
+    STT_GAPS.at(session.session_dir).write_text("synthetic gap")
+    monkeypatch.setattr(
+        "scarecrow.gap_fill_job.run_after_stop_hook",
+        lambda *_args, **_kwargs: SimpleNamespace(available=False, counts={}),
+    )
+
+    try:
+        gap_recovery.recover_gaps_before_summary(
+            session, lambda _message: None, lambda: False
+        )
+    except RuntimeError as exc:
+        assert str(exc) == "Speech recovery could not verify the saved audio ranges."
+    else:
+        raise AssertionError("unverified saved audio must block summary admission")
+
+
+def test_summary_stays_held_when_a_filled_row_truncated_audio(tmp_path, monkeypatch):
+    session = Session(base_dir=tmp_path)
+    STT_GAPS.at(session.session_dir).write_text("synthetic gap")
+    monkeypatch.setattr(
+        "scarecrow.gap_fill_job.run_after_stop_hook",
+        lambda *_args, **_kwargs: SimpleNamespace(available=True, counts={"filled": 1}),
+    )
+    monkeypatch.setattr(
+        gap_fills,
+        "load_rows",
+        lambda _session: [{"truncated_seconds": 1.0, "unlocated_seconds": 0.0}],
+    )
+
+    try:
+        gap_recovery.recover_gaps_before_summary(
+            session, lambda _message: None, lambda: False
+        )
+    except RuntimeError as exc:
+        assert str(exc) == (
+            "Speech recovery left archived audio unresolved; summary is held."
+        )
+    else:
+        raise AssertionError("a truncated recovery must block summary admission")

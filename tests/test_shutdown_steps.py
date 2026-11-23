@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import json
 import threading
 import time
 from unittest.mock import patch
@@ -13,6 +14,7 @@ import pytest
 from scarecrow.batching import BatchTerminalError
 from scarecrow.capture_lifecycle import OperationKind
 from scarecrow.native_runtime import RuntimeState
+from scarecrow.session_layout import STT_GAPS
 from scarecrow.transcriber import client
 from tests.helpers import _read_jsonl, timeout_scale
 from tests.native_pipeline_harness import (
@@ -91,6 +93,8 @@ async def _archive_failure(archive, *, runtime_shutdown=False):
 
 async def _batch_failure(*, interrupt=False):
     async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
+        raw = owner.audio_recorder
+        aec, system_capture = owner.aec_capture, owner.sys_capture
         batch, session = owner._batch, owner.session
         entered, release = threading.Event(), threading.Event()
         rpc = client.stt_pcm
@@ -104,12 +108,14 @@ async def _batch_failure(*, interrupt=False):
             return rpc(*args, **kwargs)
 
         inject_mic_burst(owner, amplitude=8000, loud_chunks=5, silent_chunks=0)
-        assert owner.aec_capture.buffer_seconds > 0
+        drain = owner.aec_capture.drain_buffer_with_spans()
+        assert drain is not None and len(drain.audio) > 0
         owner._on_batch_transcript("prior committed text", 3, session=session)
         with patch.object(client, "stt_pcm", side_effect=neural):
-            assert batch.submit("mic", np.full(16000, 0.2, np.float32), 7)
+            assert batch.submit("mic", drain.audio, 7, drain.span_map)
             assert entered.wait(_WAIT)
             future = batch.snapshot.pending_futures[0]
+            assert batch._impl._jobs.spans[future].spans
             executor = batch._impl._jobs.executor
             handle = owner._runtime.dispatch_capture_operation(
                 OperationKind.STOP,
@@ -124,25 +130,38 @@ async def _batch_failure(*, interrupt=False):
                 )
                 if not interrupt:
                     assert not future.done()
-                assert not handle.wait(_WAIT).ok
-                _bounded_wait(lambda: owner._terminal_done, "terminal failure commit")
-                error = owner._terminal_error
-                assert isinstance(error, BatchTerminalError)
-                _visible_failure(owner, error)
-                assert error.outcome.resources.executor is executor
-                assert future in error.outcome.resources.futures
-                assert owner._batch is batch and owner.session is session
-                assert owner.audio_recorder.is_durably_closed
-                assert owner.aec_capture._terminal_outcome.ok
-                assert owner.sys_capture.is_durably_closed
+                result = handle.wait(_WAIT)
+                _bounded_wait(lambda: owner._terminal_done, "terminal completion")
+                assert raw.is_durably_closed
+                assert aec._terminal_outcome.ok
+                assert system_capture.is_durably_closed
                 assert batch._impl._ignore_batch_results
-                assert owner.aec_capture.buffer_seconds > 0
-                assert error.outcome.final_jobs == ()
-                if interrupt:
-                    assert primary in error.outcome.errors and future.done()
+                if not interrupt:
+                    assert result.ok
+                    assert owner._terminal_error is None
+                    assert owner._batch is None
+                    assert owner.post_processing_pending
+                    assert batch.snapshot.dropped[0]
+                    gap_doc = json.loads(STT_GAPS.at(session.session_dir).read_text())
+                    pending = [
+                        interval
+                        for interval in gap_doc["intervals"]
+                        if interval["bucket"] == "pending_stt"
+                    ]
+                    assert pending and pending[0]["ranges"]
+                    assert not future.done()
+                    assert owner.resource_snapshot.state.value == "closed"
                 else:
-                    assert not future.done() and not error.outcome.executor_terminated
-                    assert error.outcome.deadline_exceeded
+                    error = owner._terminal_error
+                    assert isinstance(error, BatchTerminalError)
+                    _visible_failure(owner, error)
+                    assert error.outcome.resources.executor is executor
+                    assert future in error.outcome.resources.futures
+                    assert owner._batch is batch and owner.session is session
+                    assert error.outcome.final_jobs == ()
+                    assert primary in error.outcome.errors and future.done()
+                if not interrupt:
+                    assert not batch._impl._terminal_outcome.executor_terminated
                 release.set()
                 try:
                     future.result(timeout=_WAIT)
@@ -155,13 +174,15 @@ async def _batch_failure(*, interrupt=False):
                 assert (
                     "prior committed text" in text and "late forbidden text" not in text
                 )
-                assert not any(
+                session_end = any(
                     e.get("type") == "session_end"
                     for e in _read_jsonl(session.transcript_path)
                 )
+                assert session_end is (not interrupt)
                 with pytest.raises(BatchTerminalError) as guarded:
                     batch.submit("mic", np.ones(16000, np.float32), 9)
-                assert guarded.value is error
+                if interrupt:
+                    assert guarded.value is error
             finally:
                 release.set()
                 executor.shutdown(wait=True)
@@ -495,20 +516,19 @@ def test_cleanup_step_names_matches_pinned_ten_step_order() -> None:
         )
 
     assert ordered(source)
+    terminal_call = """self._terminate_batch(
+                batch,
+                mic,
+                system,
+                max(time.monotonic() + 0.01, deadline - handoff_reserve),
+                flush=True,
+            )"""
     negative = (
         source.replace(
             "self._teardown_sources(deadline, retire=False)", "PLACEHOLDER", 1
         )
-        .replace(
-            "self._terminate_batch(batch, mic, system, deadline, flush=True)",
-            "self._teardown_sources(deadline, retire=False)",
-            1,
-        )
-        .replace(
-            "PLACEHOLDER",
-            "self._terminate_batch(batch, mic, system, deadline, flush=True)",
-            1,
-        )
+        .replace(terminal_call, "self._teardown_sources(deadline, retire=False)", 1)
+        .replace("PLACEHOLDER", terminal_call, 1)
     )
     assert not ordered(negative)
     for effect in (

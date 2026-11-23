@@ -202,11 +202,35 @@ def summary_events(
         if source_events is not None
         else [json.loads(line) for line in raw.splitlines() if line]
     )
-    return overlay_live_speakers(
-        project_events(events, projection),
-        projection,
-        session,
+    result = project_events(events, projection)
+    from scarecrow.recording_recovered_intervals import (
+        read_recording_recovered_intervals,
     )
+
+    recovered = read_recording_recovered_intervals(session)
+    if recovered.sidecar_state == "unavailable":
+        raise ValueError("recovered_audio_unavailable")
+    for interval in recovered.intervals:
+        event = {
+            "type": "transcript",
+            "elapsed": interval.start_s,
+            "text": interval.text,
+            "recovered_interval_id": interval.interval_id,
+        }
+        # Keep the recovered speech beside the source lines at the same time.
+        # The sidecar stays separate from transcript.jsonl and its digest.
+        index = next(
+            (
+                i
+                for i, existing in enumerate(result)
+                if existing.get("type") in ("transcript", "segment_boundary")
+                and isinstance(existing.get("elapsed"), (int, float))
+                and existing["elapsed"] >= interval.start_s
+            ),
+            len(result),
+        )
+        result.insert(index, event)
+    return overlay_live_speakers(result, projection, session)
 
 
 def _admit_generation(
