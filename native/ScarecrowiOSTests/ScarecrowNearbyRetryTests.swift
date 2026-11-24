@@ -356,6 +356,100 @@ final class ScarecrowNearbyRetryTests: XCTestCase {
         XCTAssertEqual(model.deliveryState, .idle)
     }
 
+    private final class RetryingNearbySender: ScarecrowNearbySending, @unchecked Sendable {
+        private let lock = NSLock()
+        private var count = 0
+        var attempts: Int { lock.withLock { count } }
+
+        func send(
+            record: ScarecrowOutboxRecord,
+            packageDirectory: URL,
+            onProgress: @Sendable @escaping (ScarecrowProgress) -> Void
+        ) async throws -> ScarecrowNearbyReceiptEnvelope {
+            let attempt = lock.withLock {
+                count += 1
+                return count
+            }
+            if attempt == 1 {
+                // First attempt simulates lost acknowledgement after Mac receipt generation
+                throw ScarecrowNearbyError.timeout("receipt receive")
+            }
+            let receipt = PhoneImportReceipt(
+                sessionID: record.sessionID,
+                manifestDigest: try XCTUnwrap(record.manifestDigest),
+                audioSHA256: record.audioSHA256,
+                eventsSHA256: record.eventsSHA256,
+                audioByteCount: record.audioByteCount,
+                eventsByteCount: record.eventsByteCount,
+                importedAt: Date(),
+                eventCounts: [:])
+            return .init(
+                sessionID: record.sessionID,
+                receiptDigest: try receipt.receiptDigest(),
+                receipt: try receipt.canonicalData())
+        }
+    }
+
+    func testEndToEndTransferRetryThroughSameMacReceiptAfterLostAcknowledgement() async throws {
+        let root = try root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let audio = try source(in: root)
+        let audioBytes = try Data(contentsOf: audio)
+        let events = ScarecrowEventsAsset(events: [.lifecycle(event: "recording_stopped", timestamp: Date())])
+        let library = library(in: root)
+        try await library.start()
+
+        let sender = RetryingNearbySender()
+        let outbox = outbox(in: root, library: library, sender: sender)
+        try await outbox.start()
+
+        let uploader = LiveScarecrowiOSUploader(recordingLibrary: library, outbox: outbox)
+        try await uploader.commitRecordingToLibrary(
+            sessionID: sessionID,
+            createdAt: Date(),
+            audioURL: audio,
+            displayTitle: "Retry Qualification",
+            details: nil,
+            isIncomplete: false,
+            eventsAsset: events)
+
+        // Initial attempt: send succeeds to archive on Mac but receipt receive times out (lost acknowledgement).
+        do {
+            _ = try await uploader.retryPersistedUpload(sessionID: sessionID, onProgress: { _ in })
+            XCTFail("Lost acknowledgement must throw timeout")
+        } catch {
+            guard case ScarecrowNearbyError.timeout = error else {
+                return XCTFail("Unexpected error: \(error)")
+            }
+        }
+
+        XCTAssertEqual(sender.attempts, 1)
+        XCTAssertTrue(outbox.hasRetainedBytes(for: sessionID))
+        let beforeAcknowledge = await library.record(for: sessionID)
+        XCTAssertEqual(beforeAcknowledge?.hasVerifiedMacAsset, false)
+        let retainedAudioURL = try await library.validatedAssetURL(for: sessionID)
+        XCTAssertEqual(try Data(contentsOf: retainedAudioURL), audioBytes)
+
+        // Retry attempt: re-send delivers identical package bytes and receives exact canonical receipt.
+        let result = try await uploader.retryPersistedUpload(sessionID: sessionID, onProgress: { _ in })
+        XCTAssertNotNil(result)
+        XCTAssertEqual(result?.sessionID, sessionID)
+        XCTAssertEqual(sender.attempts, 2)
+
+        // Verify outbox staging is purged after receipt acknowledgement
+        XCTAssertFalse(outbox.hasRetainedBytes(for: sessionID))
+
+        // Verify library record preserves WAV and event identities and acknowledges Mac presence
+        let afterAcknowledge = await library.record(for: sessionID)
+        XCTAssertEqual(afterAcknowledge?.hasVerifiedMacAsset, true)
+        XCTAssertEqual(afterAcknowledge?.audioSHA256, beforeAcknowledge?.audioSHA256)
+        XCTAssertEqual(afterAcknowledge?.eventsSHA256, beforeAcknowledge?.eventsSHA256)
+
+        // Verify duplicate retry is idempotent
+        _ = try await uploader.retryPersistedUpload(sessionID: sessionID, onProgress: { _ in })
+        XCTAssertEqual(sender.attempts, 2, "Exact acknowledgement suppresses duplicate transmission")
+    }
+
     private final class StubNearbySender: ScarecrowNearbySending, @unchecked Sendable {
         let shouldFail: Bool
         let shouldCancel: Bool

@@ -1,6 +1,7 @@
 import AVFoundation
 import Foundation
 import ScarecrowShared
+import Speech
 @testable import ScarecrowiOS
 import XCTest
 
@@ -37,6 +38,45 @@ final class ScarecrowAudioCloseTests: XCTestCase {
         XCTAssertEqual(subject.finish(clearingMarkerAt: marker), .zeroSamples)
         XCTAssertEqual(subject.finish(clearingMarkerAt: marker), .zeroSamples)
         XCTAssertTrue(FileManager.default.fileExists(atPath: marker.path))
+    }
+
+    func testAnalysisOverflowStopsTheStreamAndMarksCoverageIncomplete() async throws {
+        let root = try directory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("audio.wav")
+        let marker = url.appendingPathExtension("incomplete")
+        try Data("open".utf8).write(to: marker)
+        let handoff = ScarecrowPCMBufferHandoff(capacity: 16, maximumFrames: 1_024, maximumChannels: 1)
+        let format = try XCTUnwrap(AVAudioFormat(
+            commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false))
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 1_024))
+        buffer.frameLength = 1_024
+        for index in 0..<1_024 { buffer.floatChannelData![0][index] = 0.25 }
+        for _ in 0..<8 { XCTAssertNil(handoff.copyFromTap(buffer)) }
+
+        let terminated = DispatchSemaphore(value: 0)
+        let subject = ScarecrowAudioWorker(
+            handoff: handoff,
+            counters: ScarecrowTapCounters(),
+            onPeak: { _ in },
+            onFailure: { _ in },
+            onAnalysisInputDropped: { terminated.signal() })
+        var continuation: AsyncStream<AnalyzerInput>.Continuation!
+        let input = AsyncStream<AnalyzerInput>(bufferingPolicy: .bufferingNewest(1)) {
+            continuation = $0
+        }
+        subject.setAnalysisInput(continuation)
+        let writer = ScarecrowWAVWriter(url: url)
+        try writer.open()
+        subject.start(writer: writer)
+
+        XCTAssertEqual(terminated.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(subject.finish(clearingMarkerAt: marker), .durablyClosed)
+        XCTAssertFalse(subject.hasCompleteAnalysisInput())
+
+        var remainingInputs = 0
+        for await _ in input { remainingInputs += 1 }
+        XCTAssertLessThanOrEqual(remainingInputs, 1)
     }
 
     func testMissingWorkerWriterCannotProveClose() throws {

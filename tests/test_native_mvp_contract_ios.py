@@ -3,11 +3,14 @@ iOS recording library, idle-capture guide, outbox, local display-name draft, spo
 annotations, and off-main-actor audio drain/tap wiring.
 """
 
+import plistlib
+
 from tests._native_mvp_contract_support import (
     DESIGN,
     IOS_AUDIO_WORKER,
     IOS_NEARBY_SENDER,
     ROOT,
+    configuration_settings,
     ios_app_source,
 )
 from tests.swift_source import (
@@ -392,3 +395,70 @@ def test_ios_input_tap_block_is_built_outside_the_main_actor() -> None:
     assert "{" not in block_line, (
         "A trailing closure here re-inherits the engine's isolation."
     )
+
+
+def test_ios_app_version_and_project_settings_contract() -> None:
+    """Pin the explicit iOS plist, selected build inputs, and app version."""
+    project_text = (
+        ROOT / "native" / "ScarecrowMVP.xcodeproj" / "project.pbxproj"
+    ).read_text(encoding="utf-8")
+    plist_path = ROOT / "native" / "ScarecrowiOS-Info.plist"
+    phone_plist = plistlib.loads(plist_path.read_bytes())
+    assert phone_plist["UIBackgroundModes"] == ["audio"]
+    assert phone_plist["NSBonjourServices"] == [
+        "_scarecrow-pair._tcp",
+        "_scarecrow-xfer._tcp",
+    ]
+    assert phone_plist["NSLocalNetworkUsageDescription"] == (
+        "Scarecrow connects directly to the one Mac you explicitly pair "
+        "on your local network."
+    )
+    assert phone_plist["NSMicrophoneUsageDescription"] == (
+        "Scarecrow records your meetings on this iPhone and sends them only "
+        "to the Mac you pair nearby."
+    )
+    assert phone_plist["CFBundleIdentifier"] == "$(PRODUCT_BUNDLE_IDENTIFIER)"
+    assert phone_plist["CFBundleShortVersionString"] == "$(MARKETING_VERSION)"
+    assert phone_plist["CFBundleVersion"] == "$(CURRENT_PROJECT_VERSION)"
+
+    for identifier in ("A00000000000000000000095", "A00000000000000000000096"):
+        settings = configuration_settings(project_text, identifier)
+        assert "GENERATE_INFOPLIST_FILE = NO;" in settings
+        assert "INFOPLIST_FILE = ScarecrowiOS-Info.plist;" in settings
+        assert "MARKETING_VERSION = 0.2.0;" in settings
+        assert "CURRENT_PROJECT_VERSION = 2;" in settings
+        assert "PRODUCT_BUNDLE_IDENTIFIER = com.zerodelta.scarecrow.ios;" in settings
+        assert (
+            "INFOPLIST_KEY_NSLocalNetworkUsageDescription = "
+            f'"{phone_plist["NSLocalNetworkUsageDescription"]}";'
+        ) in settings
+        assert (
+            "INFOPLIST_KEY_NSMicrophoneUsageDescription = "
+            f'"{phone_plist["NSMicrophoneUsageDescription"]}";'
+        ) in settings
+        for service in phone_plist["NSBonjourServices"]:
+            assert f'"{service}"' in settings
+
+
+def test_active_capture_shows_inspectable_transition_history() -> None:
+    capture_view = (
+        ROOT / "native" / "ScarecrowiOS" / "ScarecrowiOSContentView+Capture.swift"
+    ).read_text(encoding="utf-8")
+    view_model = (
+        ROOT / "native" / "ScarecrowiOS" / "ScarecrowiOSViewModel.swift"
+    ).read_text(encoding="utf-8")
+
+    card_start = capture_view.index("var captureCard")
+    card_end = capture_view.index("private var audioMeterDisplay", card_start)
+    capture_card = capture_view[card_start:card_end]
+    assert "captureTransitionHistory" in capture_card
+    assert 'Text("CAPTURE CHANGES")' in capture_card
+    assert "ForEach(summaries)" in capture_card
+    history_id = '.accessibilityIdentifier("scarecrow.captureTransitionHistory")'
+    assert history_id in capture_card
+    assert '"scarecrow.captureTransition.\\(summary.id)"' in capture_card
+    summary = (
+        "ScarecrowCaptureTransitionSummary.completed(from: captureTransitionRecords)"
+    )
+    assert summary in view_model
+    assert "mergeDurableCaptureTransitions(from: recordingURL)" in view_model

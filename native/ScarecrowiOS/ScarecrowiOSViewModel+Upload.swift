@@ -134,20 +134,50 @@ extension ScarecrowiOSViewModel {
     func makeEventsAsset(
         startedAt: Date,
         stoppedAt: Date,
-        closeOutcome: ScarecrowSpeechCloseOutcome
-    ) -> ScarecrowEventsAsset {
-        var events: [ScarecrowSessionEvent] = [
-            .lifecycle(event: "recording_started", timestamp: startedAt),
-        ]
-        events.append(contentsOf: materializedTranscriptEvents())
-        events.append(contentsOf: acceptedCaptureEvents.filter { $0.kind != .transcriptSegment })
+        closeOutcome: ScarecrowSpeechCloseOutcome,
+        journal: ScarecrowCaptureJournal? = nil,
+        acceptedEvents: [ScarecrowSessionEvent]? = nil
+    ) throws -> ScarecrowEventsAsset {
+        let sourceEvents = acceptedEvents ?? journal?.state.events ?? acceptedCaptureEvents
+        let preservesLegacyEvents = journal?.state.isLegacyProvenance == true
+        let hasStartEvent = sourceEvents.contains { $0.kind == .lifecycle && $0.lifecycleEvent == "recording_started" }
+        let hasStopEvent = sourceEvents.contains { $0.kind == .lifecycle && $0.lifecycleEvent == "recording_stopped" }
+        var events = preservesLegacyEvents && hasStartEvent
+            ? sourceEvents.filter { $0.kind == .lifecycle && $0.lifecycleEvent == "recording_started" }
+            : [.lifecycle(event: "recording_started", timestamp: startedAt)]
+        var transcriptEvents = preservesLegacyEvents
+            ? sourceEvents.filter { $0.kind == .transcriptSegment }
+            : materializedTranscriptEvents(from: sourceEvents)
+        try journal?.appendCatchUpTranscriptEvents(into: &transcriptEvents)
+        if !preservesLegacyEvents {
+            transcriptEvents.sort { left, right in
+                let leftStart = transcriptRange(of: left)?.lowerBound ?? 0
+                let rightStart = transcriptRange(of: right)?.lowerBound ?? 0
+                if leftStart != rightStart { return leftStart < rightStart }
+                return commitSequence(of: left) < commitSequence(of: right)
+            }
+        }
+        events.append(contentsOf: transcriptEvents)
+        events.append(contentsOf: sourceEvents.filter { event in
+            guard event.kind != .transcriptSegment else { return false }
+            if event.kind == .lifecycle {
+                if event.lifecycleEvent == "recording_started" { return false }
+                if event.lifecycleEvent == "recording_stopped" { return preservesLegacyEvents }
+                if event.lifecycleEvent == "transcript_coverage_gap" {
+                    return preservesLegacyEvents
+                }
+            }
+            return true
+        })
         events.append(contentsOf: transcriptCoverageGapEvents(closeOutcome, timestamp: stoppedAt))
-        events.append(.lifecycle(event: "recording_stopped", timestamp: stoppedAt))
+        if !preservesLegacyEvents || !hasStopEvent {
+            events.append(.lifecycle(event: "recording_stopped", timestamp: stoppedAt))
+        }
         return ScarecrowEventsAsset(events: events)
     }
 
-    private func materializedTranscriptEvents() -> [ScarecrowSessionEvent] {
-        acceptedCaptureEvents
+    private func materializedTranscriptEvents(from sourceEvents: [ScarecrowSessionEvent]) -> [ScarecrowSessionEvent] {
+        sourceEvents
             .filter { $0.kind == .transcriptSegment }
             .sorted { commitSequence(of: $0) < commitSequence(of: $1) }
             .reduce(into: [ScarecrowSessionEvent]()) { materialized, event in

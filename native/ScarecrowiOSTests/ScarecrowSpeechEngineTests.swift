@@ -519,6 +519,90 @@ final class ScarecrowSpeechEngineTests: XCTestCase {
         XCTAssertGreaterThan(capturedAudioRange.endSeconds, capturedAudioRange.startSeconds)
     }
 
+    func testHeldSpeechFinalizationReturnsDurableWAVOwnershipBeforeAnalyzerRelease() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let recorder = SlowAnalyzerFinalizingRecorder()
+        let uploader = CloseAwareUploader()
+        let model = ScarecrowiOSViewModel(
+            account: CloseTestAccount(),
+            microphone: CloseTestMicrophone(),
+            recorderFactory: CloseTestRecorderFactory(recorder: recorder),
+            uploader: uploader,
+            fileDirectory: directory,
+            sessionIDProvider: { "slow-finalization" },
+            dateProvider: { Date(timeIntervalSince1970: 100) },
+            transcriptCatchUpFactory: { ScarecrowTranscriptCatchUp(analyzer: FailingClosedAudioAnalyzer()) }
+        )
+        await model.refreshPreflight()
+        model.startRecording()
+
+        let stopping = Task { @MainActor in
+            await model.stopRecordingAndUpload()
+        }
+        let analyzer = try XCTUnwrap(recorder.analyzer)
+        await fulfillment(of: [analyzer.finalizationStarted], timeout: 1)
+        await fulfillment(of: [recorder.closeReturned], timeout: 1)
+        let returnedBeforeRelease = recorder.didReturnClose && !analyzer.wasReleased
+        recorder.releaseFinalization()
+        await stopping.value
+        await fulfillment(of: [analyzer.lateFinalizationFinished], timeout: 1)
+
+        XCTAssertTrue(returnedBeforeRelease, "Stop must not wait for a noncooperative Speech analyzer.")
+        let outcome = try XCTUnwrap(recorder.closeOutcome)
+        let expectedRange = ScarecrowSpeechAudioRange(startSeconds: 0, endSeconds: 0.2)
+        XCTAssertEqual(outcome.microphone, .stopped)
+        XCTAssertEqual(outcome.audio, .durablyClosed)
+        XCTAssertEqual(outcome.capturedSampleFrameCount, recorder.capturedSampleFrameCount)
+        XCTAssertEqual(outcome.speech, .incomplete(reason: "Speech finalization did not finish before the close limit."))
+        XCTAssertEqual(outcome.audioCoverage, .analyzerUnavailable(capturedAudioRange: expectedRange))
+        XCTAssertEqual(recorder.engine?.captureState, .failed(
+            message: "Speech transcription incomplete: Speech finalization did not finish before the close limit."))
+
+        XCTAssertEqual(model.pendingSaveCount, 1, "The same audio ID remains queued for saved-audio catch-up.")
+        XCTAssertFalse(uploader.didCommitRecording, "An incomplete live transcript must not be packaged as final.")
+        let audioURL = try XCTUnwrap(recorder.url)
+        let intent = try JSONDecoder().decode(
+            ScarecrowCaptureEnrollmentIntent.self,
+            from: Data(contentsOf: audioURL.appendingPathExtension("enrollment")))
+        XCTAssertEqual(intent.sessionID, "slow-finalization")
+        XCTAssertTrue(intent.audioProvenClosed)
+        XCTAssertFalse(intent.speechFinalized)
+        let journal = try XCTUnwrap(ScarecrowCaptureJournal.load(from: audioURL))
+        XCTAssertEqual(journal.sessionID, intent.sessionID)
+        XCTAssertTrue(journal.isAudioClosed)
+        XCTAssertEqual(journal.capturedSampleFrameCount, recorder.capturedSampleFrameCount)
+        XCTAssertEqual(journal.uncoveredSampleRanges, [.init(startFrame: 0, endFrame: recorder.capturedSampleFrameCount)])
+        XCTAssertEqual(recorder.engine?.captureState, .failed(
+            message: "Speech transcription incomplete: Speech finalization did not finish before the close limit."),
+            "A late analyzer error must not replace the timed-out close result.")
+    }
+
+    func testRouteChangeDetailsUseInputPortTypesWithoutReasonCodes() {
+        XCTAssertEqual(
+            ScarecrowAudioRouteDetails.inputChange(from: ["BuiltInMic"], to: ["BluetoothHFP"]),
+            "Input changed: Built-in microphone -> Bluetooth microphone")
+        XCTAssertEqual(
+            ScarecrowAudioRouteDetails.inputChange(from: [], to: ["USBAudio"]),
+            "Input route changed")
+    }
+
+    func testSpeechGenerationGuardRejectsQueuedPriorCaptureWork() {
+        let guarder = ScarecrowSpeechGenerationGuard()
+        let previous = guarder.begin()
+        var committedFrames: Int64 = 0
+        XCTAssertTrue(guarder.performIfCurrent(previous) { committedFrames += 16_000 })
+
+        let current = guarder.begin()
+        XCTAssertFalse(guarder.performIfCurrent(previous) { committedFrames += 48_000 })
+        XCTAssertTrue(guarder.performIfCurrent(current) { committedFrames += 32_000 })
+
+        XCTAssertEqual(committedFrames, 48_000)
+    }
+
     private func makeCapturedAudioRange() async throws -> ScarecrowSpeechAudioRange {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -550,34 +634,4 @@ final class ScarecrowSpeechEngineTests: XCTestCase {
         return capturedAudioRange
     }
 
-    func testStopWaitsForSlowAnalyzerFinalizationBeforePackaging() async throws {
-        let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent(UUID().uuidString, isDirectory: true)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: directory) }
-
-        let recorder = SlowAnalyzerFinalizingRecorder()
-        let uploader = CloseAwareUploader()
-        let model = ScarecrowiOSViewModel(
-            account: CloseTestAccount(),
-            microphone: CloseTestMicrophone(),
-            recorderFactory: CloseTestRecorderFactory(recorder: recorder),
-            uploader: uploader,
-            fileDirectory: directory,
-            sessionIDProvider: { "slow-finalization" },
-            dateProvider: { Date(timeIntervalSince1970: 100) }
-        )
-        await model.refreshPreflight()
-        model.startRecording()
-
-        let stopping = Task { @MainActor in
-            await model.stopRecordingAndUpload()
-        }
-        await fulfillment(of: [recorder.closeStarted], timeout: 1)
-        XCTAssertFalse(uploader.didCommitRecording)
-
-        recorder.releaseFinalization()
-        await stopping.value
-        XCTAssertTrue(uploader.didCommitRecording)
-    }
 }

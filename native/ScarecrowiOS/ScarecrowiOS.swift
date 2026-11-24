@@ -43,7 +43,12 @@ struct ScarecrowiOSApp: App {
         .onChange(of: scenePhase) { _, phase in
             // Launch is covered after prepare() in refreshPreflight; the
             // single-flight guard drops a second trigger while one runs.
-            if phase == .active { model.schedulePendingDelivery() }
+            if phase == .active {
+                model.handleSceneBecameActive()
+                model.schedulePendingSaveRecovery()
+            } else if phase == .background {
+                model.handleSceneDidEnterBackground()
+            }
         }
     }
 }

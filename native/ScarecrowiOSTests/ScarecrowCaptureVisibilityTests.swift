@@ -137,6 +137,38 @@ final class ScarecrowCaptureVisibilityTests: XCTestCase {
         XCTAssertNil(model.captureNotice)
     }
 
+    func testResumeRequiredSupersedesInterruptionButNotHigherPriorityFailures() async throws {
+        try makeDirectory()
+        let factory = IssueRecorderFactory()
+        let model = makeModel(factory: factory)
+        await model.refreshPreflight()
+        model.startRecording()
+        let recorder = try XCTUnwrap(factory.lastRecorder)
+
+        recorder.onCaptureIssue?(.captureInterrupted)
+        await drainMainQueue()
+        XCTAssertEqual(model.captureNotice?.title, "Recording paused by interruption")
+
+        recorder.onCaptureIssue?(.resumeRequired(message: "The input could not restart"))
+        await drainMainQueue()
+        XCTAssertEqual(model.captureNotice?.title, "Microphone needs Resume")
+        XCTAssertTrue(model.isRecordingPaused)
+
+        recorder.onCaptureIssue?(.captureFailed(message: "The WAV writer stopped"))
+        await drainMainQueue()
+        recorder.onCaptureIssue?(.resumeRequired(message: "A later retry also failed"))
+        await drainMainQueue()
+        XCTAssertEqual(model.captureNotice?.title, "Audio stopped recording")
+
+        recorder.onCaptureIssue?(.transitionJournalFailed(message: "A gap could not be saved"))
+        await drainMainQueue()
+        recorder.onCaptureIssue?(.resumeRequired(message: "A later retry still failed"))
+        await drainMainQueue()
+        XCTAssertEqual(model.captureNotice?.title, "Capture gap details could not be saved")
+
+        await model.stopRecordingAndUpload()
+    }
+
     func testFailedResumeStaysPausedWithNoticeSoStopCanSave() async throws {
         try makeDirectory()
         let factory = IssueRecorderFactory()
@@ -156,6 +188,171 @@ final class ScarecrowCaptureVisibilityTests: XCTestCase {
 
         await model.stopRecordingAndUpload()
         XCTAssertEqual(recorder.stopCount, 1, "Stop must still reach the paused recorder.")
+    }
+
+    func testForegroundCheckSurfacesBackgroundAudioThatStoppedAdvancing() async throws {
+        try makeDirectory()
+        let factory = IssueRecorderFactory()
+        var now = Date(timeIntervalSince1970: 100)
+        let model = ScarecrowiOSViewModel(
+            account: ScarecrowiOSTests.Account(.available),
+            microphone: ScarecrowiOSTests.Microphone(.authorized),
+            recorderFactory: factory,
+            uploader: ScarecrowiOSTests.Uploader(.succeed),
+            fileDirectory: directory,
+            sessionIDProvider: { "background-capture" },
+            dateProvider: { now })
+        await model.refreshPreflight()
+        model.startRecording()
+        let recorder = try XCTUnwrap(factory.lastRecorder)
+
+        model.handleSceneDidEnterBackground()
+        recorder.recordAudioProgress(frame: 16_000, at: Date(timeIntervalSince1970: 100.9))
+        now = Date(timeIntervalSince1970: 101)
+        model.handleSceneBecameActive()
+        XCTAssertFalse(model.isRecordingPaused, "Advancing WAV frames prove background capture continued.")
+        XCTAssertEqual(model.audioSampleFrameCount, 16_000)
+
+        model.handleSceneDidEnterBackground()
+        now = Date(timeIntervalSince1970: 102)
+        model.handleSceneBecameActive()
+        try await Task.sleep(nanoseconds: 600_000_000)
+        await drainMainQueue()
+
+        XCTAssertEqual(recorder.backgroundStallDate, Date(timeIntervalSince1970: 100.9))
+        XCTAssertTrue(model.isRecordingPaused)
+        XCTAssertEqual(model.captureNotice?.title, "Recording paused by interruption")
+        await model.stopRecordingAndUpload()
+    }
+
+    func testForegroundCheckFindsStallAfterBriefBackgroundWAVProgress() async throws {
+        try makeDirectory()
+        let factory = IssueRecorderFactory()
+        var now = Date(timeIntervalSince1970: 100)
+        let model = ScarecrowiOSViewModel(
+            account: ScarecrowiOSTests.Account(.available),
+            microphone: ScarecrowiOSTests.Microphone(.authorized),
+            recorderFactory: factory,
+            uploader: ScarecrowiOSTests.Uploader(.succeed),
+            fileDirectory: directory,
+            sessionIDProvider: { "background-partial-progress" },
+            dateProvider: { now })
+        await model.refreshPreflight()
+        model.startRecording()
+        let recorder = try XCTUnwrap(factory.lastRecorder)
+
+        model.handleSceneDidEnterBackground()
+        recorder.recordAudioProgress(frame: 16_000, at: Date(timeIntervalSince1970: 100.25))
+        now = Date(timeIntervalSince1970: 102)
+        model.handleSceneBecameActive()
+
+        XCTAssertFalse(model.isRecordingPaused, "Foreground confirmation allows a normal tap to catch up.")
+        try await Task.sleep(nanoseconds: 600_000_000)
+        await drainMainQueue()
+
+        XCTAssertEqual(recorder.backgroundStallDate, Date(timeIntervalSince1970: 100.25))
+        XCTAssertTrue(model.isRecordingPaused)
+        await model.stopRecordingAndUpload()
+    }
+
+    func testForegroundConfirmationCancelsWhenWAVProgressResumes() async throws {
+        try makeDirectory()
+        let factory = IssueRecorderFactory()
+        var now = Date(timeIntervalSince1970: 100)
+        let model = ScarecrowiOSViewModel(
+            account: ScarecrowiOSTests.Account(.available),
+            microphone: ScarecrowiOSTests.Microphone(.authorized),
+            recorderFactory: factory,
+            uploader: ScarecrowiOSTests.Uploader(.succeed),
+            fileDirectory: directory,
+            sessionIDProvider: { "background-resumed-progress" },
+            dateProvider: { now })
+        await model.refreshPreflight()
+        model.startRecording()
+        let recorder = try XCTUnwrap(factory.lastRecorder)
+
+        model.handleSceneDidEnterBackground()
+        recorder.recordAudioProgress(frame: 16_000, at: Date(timeIntervalSince1970: 100.25))
+        now = Date(timeIntervalSince1970: 102)
+        model.handleSceneBecameActive()
+        now = Date(timeIntervalSince1970: 102.1)
+        recorder.recordAudioProgress(frame: 32_000, at: now)
+        try await Task.sleep(nanoseconds: 600_000_000)
+        await drainMainQueue()
+
+        XCTAssertNil(recorder.backgroundStallDate)
+        XCTAssertFalse(model.isRecordingPaused)
+        await model.stopRecordingAndUpload()
+    }
+
+    func testPriorRecorderCallbacksCannotChangeNextCapture() async throws {
+        try makeDirectory()
+        let factory = IssueRecorderFactory()
+        var nextID = 0
+        let model = ScarecrowiOSViewModel(
+            account: ScarecrowiOSTests.Account(.available),
+            microphone: ScarecrowiOSTests.Microphone(.authorized),
+            recorderFactory: factory,
+            uploader: ScarecrowiOSTests.Uploader(.succeed),
+            fileDirectory: directory,
+            sessionIDProvider: {
+                nextID += 1
+                return "generation-\(nextID)"
+            })
+        await model.refreshPreflight()
+        model.startRecording()
+        let previousRecorder = try XCTUnwrap(factory.lastRecorder)
+        previousRecorder.onPeak?(0.1)
+        previousRecorder.recordAudioProgress(frame: 16_000, at: Date())
+        previousRecorder.onModelState?(.ready)
+        await drainMainQueue()
+        XCTAssertEqual(model.audioSampleFrameCount, 16_000)
+
+        await model.stopRecordingAndUpload()
+        model.startRecording()
+        let nextRecorder = try XCTUnwrap(factory.lastRecorder)
+        XCTAssertFalse(previousRecorder === nextRecorder)
+
+        previousRecorder.onPeak?(0.9)
+        previousRecorder.recordAudioProgress(frame: 64_000, at: Date())
+        previousRecorder.onModelState?(.unavailable(message: "stale model result"))
+        await drainMainQueue()
+
+        XCTAssertEqual(model.audioLevelMeter, 0)
+        XCTAssertEqual(model.audioSampleFrameCount, 0)
+        XCTAssertEqual(model.speechModelState, .checking)
+        await model.stopRecordingAndUpload()
+    }
+
+    func testBackgroundCheckIgnoresAnIdleOrUserPausedCapture() async throws {
+        try makeDirectory()
+        let factory = IssueRecorderFactory()
+        var now = Date(timeIntervalSince1970: 100)
+        let model = ScarecrowiOSViewModel(
+            account: ScarecrowiOSTests.Account(.available),
+            microphone: ScarecrowiOSTests.Microphone(.authorized),
+            recorderFactory: factory,
+            uploader: ScarecrowiOSTests.Uploader(.succeed),
+            fileDirectory: directory,
+            sessionIDProvider: { "paused-background-check" },
+            dateProvider: { now })
+        await model.refreshPreflight()
+        model.handleSceneDidEnterBackground()
+        model.handleSceneBecameActive()
+        XCTAssertEqual(model.captureState, .idle)
+        model.startRecording()
+        let recorder = try XCTUnwrap(factory.lastRecorder)
+        recorder.recordAudioProgress(frame: 16_000, at: now)
+        model.handleSceneDidEnterBackground()
+        now = Date(timeIntervalSince1970: 105)
+        model.handleSceneBecameActive()
+        model.pauseRecording()
+        try await Task.sleep(nanoseconds: 600_000_000)
+        await drainMainQueue()
+
+        XCTAssertNil(recorder.backgroundStallDate)
+        XCTAssertTrue(model.isRecordingPaused)
+        await model.stopRecordingAndUpload()
     }
 
     private func makeModel(factory: IssueRecorderFactory) -> ScarecrowiOSViewModel {
@@ -215,13 +412,18 @@ private final class DropReports: @unchecked Sendable {
 }
 
 @MainActor
-private final class IssueRecorder: ScarecrowiOSLiveAudioRecording {
+final class IssueRecorder: ScarecrowiOSLiveAudioRecording {
     private(set) var isRecording = false
     private(set) var stopCount = 0
     private let url: URL
+    var currentAudioSampleFrame: Int64 = 0
+    private(set) var lastAudioProgressAt: Date?
+    private(set) var backgroundStallDate: Date?
     var resumeError: Error?
     var onTranscripts: (@Sendable ([ScarecrowSpeechTranscript]) -> Void)?
     var onPeak: (@Sendable (Double) -> Void)?
+    var onAdvancingFrames: (@Sendable (Int64) -> Void)?
+    var onModelState: (@Sendable (ScarecrowSpeechModelState) -> Void)?
     var onCaptureIssue: (@Sendable (ScarecrowSpeechCaptureIssue) -> Void)?
 
     init(url: URL) { self.url = url }
@@ -245,10 +447,21 @@ private final class IssueRecorder: ScarecrowiOSLiveAudioRecording {
     func resume() throws {
         if let resumeError { throw resumeError }
     }
+
+    func markBackgroundCaptureStalled(since date: Date) {
+        backgroundStallDate = date
+        onCaptureIssue?(.captureInterrupted)
+    }
+
+    func recordAudioProgress(frame: Int64, at date: Date) {
+        currentAudioSampleFrame = frame
+        lastAudioProgressAt = date
+        onAdvancingFrames?(frame)
+    }
 }
 
 @MainActor
-private final class IssueRecorderFactory: ScarecrowiOSAudioRecorderProviding {
+final class IssueRecorderFactory: ScarecrowiOSAudioRecorderProviding {
     private(set) var lastRecorder: IssueRecorder?
 
     func makeRecorder(at url: URL) throws -> any ScarecrowiOSAudioRecording {

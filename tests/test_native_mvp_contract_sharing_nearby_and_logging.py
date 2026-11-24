@@ -3,6 +3,8 @@ Nearby pairing/Bonjour, public device-name redaction, settings-card visual hiera
 and device-retrievable shared logging.
 """
 
+import plistlib
+
 from tests._native_mvp_contract_support import (
     DESIGN,
     IOS_NEARBY_SENDER,
@@ -29,6 +31,9 @@ def test_nearby_pairing_ui_and_bonjour_contract() -> None:
     mac = mac_source()
     project = PROJECT.read_text()
     mac_plist = (ROOT / "native" / "ScarecrowMac-Info.plist").read_text()
+    phone_plist = plistlib.loads(
+        (ROOT / "native" / "ScarecrowiOS-Info.plist").read_bytes()
+    )
     nearby = shared_nearby_source()
     ios_sender_path = ROOT / "native" / "ScarecrowiOS" / "ScarecrowNearbySender.swift"
     ios_sender = ios_sender_path.read_text()
@@ -46,7 +51,10 @@ def test_nearby_pairing_ui_and_bonjour_contract() -> None:
         assert service in nearby
         assert service in project
         assert service in mac_plist
+        assert service in phone_plist["NSBonjourServices"]
     assert "INFOPLIST_KEY_NSLocalNetworkUsageDescription" in project
+    assert phone_plist["NSLocalNetworkUsageDescription"]
+    assert phone_plist["NSMicrophoneUsageDescription"]
     assert 'String(format: "%08u", value)' in nearby
     assert "HMAC<SHA256>" in nearby
     assert 'deleteAccounts(prefix: "pair.\\(currentGeneration()).")' in nearby
@@ -84,6 +92,11 @@ def test_nearby_pairing_ui_and_bonjour_contract() -> None:
         in ios
     )
     assert "Declare iOS Bonjour Services" in project
+    bonjour_phase = next(
+        line for line in project.splitlines() if "Declare iOS Bonjour Services" in line
+    )
+    assert "TARGET_BUILD_DIR}/${INFOPLIST_PATH}" in bonjour_phase
+    assert "plutil -insert NSBonjourServices" in bonjour_phase
     nearby_card = mac[
         mac.index("private var deviceAndTransferCard") : mac.index(
             "private var deviceDetails"

@@ -6,49 +6,6 @@ import ScarecrowShared
 import Speech
 
 @MainActor
-private final class ScarecrowSystemAudioSession: ScarecrowAudioSession {
-    private let session = AVAudioSession.sharedInstance()
-
-    var sampleRate: Double { session.sampleRate }
-    var inputNumberOfChannels: Int { session.inputNumberOfChannels }
-    var ioBufferDuration: TimeInterval { session.ioBufferDuration }
-    var currentInputPortTypes: [String] {
-        session.currentRoute.inputs.map(\.portType.rawValue)
-    }
-
-    func activateForRecording() throws {
-        try session.setCategory(.record, mode: .measurement, options: [])
-        try? session.setPreferredIOBufferDuration(0.02)
-        try session.setActive(true)
-    }
-
-    func deactivate() throws {
-        try session.setActive(false, options: .notifyOthersOnDeactivation)
-    }
-}
-
-@MainActor
-private final class ScarecrowSystemSpeechAnalyzer: ScarecrowSpeechAnalyzing {
-    private let analyzer: SpeechAnalyzer
-
-    init(modules: [any SpeechModule]) {
-        analyzer = SpeechAnalyzer(modules: modules)
-    }
-
-    func prepareToAnalyze(in format: AVAudioFormat?) async throws {
-        try await analyzer.prepareToAnalyze(in: format)
-    }
-
-    func start(inputSequence: AsyncStream<AnalyzerInput>) async throws {
-        try await analyzer.start(inputSequence: inputSequence)
-    }
-
-    func finalizeAndFinishThroughEndOfInput() async throws {
-        try await analyzer.finalizeAndFinishThroughEndOfInput()
-    }
-}
-
-@MainActor
 public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording {
     public private(set) var isRecording = false
     public private(set) var captureState: ScarecrowSpeechCaptureState = .idle
@@ -60,12 +17,24 @@ public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording {
     /// Mid-recording failures. Always delivered on a later main-queue turn, so
     /// a caller that wires this right after `start()` cannot miss one.
     public var onCaptureIssue: (@Sendable (ScarecrowSpeechCaptureIssue) -> Void)?
+    /// Mid-recording capture transitions (interruptions, route changes) with frame and gap.
+    public var onCaptureTransition: (@Sendable (ScarecrowCaptureTransitionRecord) -> Void)?
+    /// Running advancing frame count reporter for continuity.
+    public var onAdvancingFrames: (@Sendable (Int64) -> Void)?
+
+    private let continuityTracker = ScarecrowCaptureContinuityTracker()
+    private let generationGuard = ScarecrowSpeechGenerationGuard()
+    private var activeCaptureGeneration: UUID?
+    private let transitionJournal: ScarecrowCaptureTransitionJournal
+    public var currentAudioSampleFrame: Int64 { continuityTracker.currentSampleFrame }
+    public var lastAudioProgressAt: Date? { continuityTracker.lastWriterProgressAt }
 
     private let outputURL: URL
     private let incompleteURL: URL
     private let resumesExistingCapture: Bool
     private let audioSession: any ScarecrowAudioSession
     private let analyzerFactory: ScarecrowSpeechAnalyzerFactory
+    private let speechFinalizationTimeoutNanoseconds: UInt64
     private let engine = AVAudioEngine()
     /// Floor for the handoff slots, independent of what the session reports.
     ///
@@ -96,7 +65,9 @@ public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording {
     public init(url: URL, resumesExistingCapture: Bool = false) {
         outputURL = url
         incompleteURL = url.appendingPathExtension("incomplete")
+        transitionJournal = ScarecrowCaptureTransitionJournal(url: url.appendingPathExtension("continuity"))
         self.resumesExistingCapture = resumesExistingCapture
+        speechFinalizationTimeoutNanoseconds = 2_000_000_000
         audioSession = ScarecrowSystemAudioSession()
         analyzerFactory = { ScarecrowSystemSpeechAnalyzer(modules: $0) }
         super.init()
@@ -106,13 +77,16 @@ public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording {
         url: URL,
         resumesExistingCapture: Bool = false,
         audioSession: any ScarecrowAudioSession,
-        analyzerFactory: @escaping ScarecrowSpeechAnalyzerFactory
+        analyzerFactory: @escaping ScarecrowSpeechAnalyzerFactory,
+        speechFinalizationTimeoutNanoseconds: UInt64 = 2_000_000_000
     ) {
         outputURL = url
         incompleteURL = url.appendingPathExtension("incomplete")
+        transitionJournal = ScarecrowCaptureTransitionJournal(url: url.appendingPathExtension("continuity"))
         self.resumesExistingCapture = resumesExistingCapture
         self.audioSession = audioSession
         self.analyzerFactory = analyzerFactory
+        self.speechFinalizationTimeoutNanoseconds = speechFinalizationTimeoutNanoseconds
         super.init()
     }
 
@@ -168,15 +142,18 @@ public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording {
     public func start() throws {
         guard !isRecording else { return }
         try FileManager.default.createDirectory(at: outputURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        if !resumesExistingCapture { try transitionJournal.clear() }
         try Data("capture in progress\n".utf8).write(to: incompleteURL, options: .atomic)
+        let generation = generationGuard.begin()
+        activeCaptureGeneration = generation
         let newWriter = ScarecrowWAVWriter(url: outputURL)
         do {
             try newWriter.open(resuming: resumesExistingCapture)
             try configureSession()
             try installInputTap()
-            let analysisInput = startWorker(writer: newWriter)
+            let analysisInput = startWorker(writer: newWriter, generation: generation)
             observeAudioSessionChanges()
-            beginSpeechAnalysis(input: analysisInput)
+            beginSpeechAnalysis(input: analysisInput, generation: generation)
             isRecording = true
             closeTask = nil
             lifecycle.begin()
@@ -187,6 +164,7 @@ public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording {
                     + " resuming=\(resumesExistingCapture)"
             )
         } catch {
+            invalidateCaptureGeneration(generation)
             ScarecrowLog.shared.error(ScarecrowLogCategory.engine, "capture failed to start: \(error)")
             // Release what was opened before the failure: a half-started tap
             // or an active session would keep the microphone.
@@ -203,13 +181,24 @@ public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording {
     }
 
     public func pause() {
-        guard isRecording, lifecycle.pause() else { return }
+        guard isRecording, lifecycle.userPause() else { return }
         pauseInput()
+    }
+
+    public func markBackgroundCaptureStalled(since date: Date) {
+        guard isRecording, lifecycle.pauseForRecovery() else { return }
+        pauseInput()
+        publishTransition(continuityTracker.markInterruptionBegan(
+            at: date,
+            details: "input_stalled_after_background"))
+        onCaptureIssue?(.captureInterrupted)
     }
 
     public func resume() throws {
         do {
             guard try lifecycle.resume(restartingInput: { try reconfigureInput() }) else { return }
+            finishPendingInterruption(details: "manual_resume")
+            finishPendingRouteChange(details: "manual_resume")
         } catch {
             stopInput()
             throw error
@@ -217,8 +206,9 @@ public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording {
         captureState = .recording
     }
 
-    /// Closes the microphone and WAV, then waits for Speech to emit its final
-    /// result before reporting that the capture is ready to package.
+    /// Closes the microphone and WAV, then gives Speech a bounded chance to
+    /// emit its final result. Saved audio remains available for catch-up if it
+    /// does not finish before the close limit.
     public func close() async -> ScarecrowSpeechCloseOutcome {
         if let closeTask { return await closeTask.value }
         let task = Task { @MainActor in
@@ -232,29 +222,37 @@ public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording {
             }
             return await self.close(
                 capturedAudioRange: closedCapture.range,
-                preResumeCaptureOffsetSeconds: closedCapture.preResumeCaptureOffsetSeconds)
+                preResumeCaptureOffsetSeconds: closedCapture.preResumeCaptureOffsetSeconds,
+                analysisInputWasComplete: closedCapture.analysisInputWasComplete,
+                capturedSampleFrameCount: closedCapture.capturedSampleFrameCount)
         }
         closeTask = task
         return await task.value
     }
 
     /// Completes the speech half of close after the microphone and durable WAV
-    /// have independently acknowledged shutdown.
+    /// have independently acknowledged shutdown. Speech finalization cannot
+    /// hold the microphone or the durable saved-audio recovery path open.
     func close(
         capturedAudioRange: ScarecrowSpeechAudioRange,
-        preResumeCaptureOffsetSeconds: Double? = nil
+        preResumeCaptureOffsetSeconds: Double? = nil,
+        analysisInputWasComplete: Bool = true,
+        capturedSampleFrameCount: Int64? = nil
     ) async -> ScarecrowSpeechCloseOutcome {
         let speechAcknowledgement: ScarecrowSpeechCloseOutcome.SpeechAcknowledgement
         if let analyzer {
-            do {
-                try await analyzer.finalizeAndFinishThroughEndOfInput()
-                await resultTask?.value
-                speechAcknowledgement = .finalized
-            } catch {
-                speechAcknowledgement = .incomplete(reason: error.localizedDescription)
-            }
+            speechAcknowledgement = await ScarecrowSpeechFinalizationRace().wait(
+                for: analyzer,
+                resultTask: resultTask,
+                timeoutNanoseconds: speechFinalizationTimeoutNanoseconds)
         } else {
             speechAcknowledgement = .incomplete(reason: "Speech analysis was not ready before recording stopped.")
+        }
+        let audioCoverage: ScarecrowSpeechAudioCoverage
+        if case .finalized = speechAcknowledgement, analyzerInputIsAvailable, analysisInputWasComplete {
+            audioCoverage = .analyzerInputCovers(capturedAudioRange)
+        } else {
+            audioCoverage = .analyzerUnavailable(capturedAudioRange: capturedAudioRange)
         }
         finishClose(speechAcknowledgement)
         return .init(
@@ -262,10 +260,9 @@ public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording {
             audio: .durablyClosed,
             speech: speechAcknowledgement,
             transcripts: transcriptStore.snapshot,
-            audioCoverage: analyzerInputIsAvailable
-                ? .analyzerInputCovers(capturedAudioRange)
-                : .analyzerUnavailable(capturedAudioRange: capturedAudioRange),
-            preResumeCaptureOffsetSeconds: preResumeCaptureOffsetSeconds ?? capturedAudioRange.startSeconds
+            audioCoverage: audioCoverage,
+            preResumeCaptureOffsetSeconds: preResumeCaptureOffsetSeconds ?? capturedAudioRange.startSeconds,
+            capturedSampleFrameCount: capturedSampleFrameCount
         )
     }
 
@@ -280,6 +277,8 @@ public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording {
         let audio: ScarecrowSpeechCloseOutcome.AudioAcknowledgement
         let range: ScarecrowSpeechAudioRange
         let preResumeCaptureOffsetSeconds: Double
+        let analysisInputWasComplete: Bool
+        let capturedSampleFrameCount: Int64
     }
 
     private func stopMicrophoneAndCloseAudio() -> ClosedCaptureRange? {
@@ -292,13 +291,17 @@ public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording {
         let audio = currentWorker?.finish(clearingMarkerAt: incompleteURL) ?? .unavailable
         let capturedAudioRange = currentWorker?.capturedAudioRange()
         let preResumeCaptureOffsetSeconds = currentWorker?.preResumeCaptureOffsetSeconds()
+        let analysisInputWasComplete = currentWorker?.hasCompleteAnalysisInput() ?? false
+        let capturedSampleFrameCount = currentWorker?.capturedSampleFrameCount() ?? 0
         worker = nil
         deactivateAudioSession()
         let range = capturedAudioRange ?? .init(startSeconds: 0, endSeconds: 0)
         return .init(
             audio: audio,
             range: range,
-            preResumeCaptureOffsetSeconds: preResumeCaptureOffsetSeconds ?? range.startSeconds)
+            preResumeCaptureOffsetSeconds: preResumeCaptureOffsetSeconds ?? range.startSeconds,
+            analysisInputWasComplete: analysisInputWasComplete,
+            capturedSampleFrameCount: capturedSampleFrameCount)
     }
 
     func deactivateAudioSession() {
@@ -307,6 +310,14 @@ public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording {
 
     private func finishClose(_ speechAcknowledgement: ScarecrowSpeechCloseOutcome.SpeechAcknowledgement) {
         stopInstallProgress()
+        if let generation = activeCaptureGeneration { invalidateCaptureGeneration(generation) }
+        analysisTask?.cancel()
+        analysisTask = nil
+        resultTask?.cancel()
+        resultTask = nil
+        analyzer = nil
+        transcriber = nil
+        analyzerInputIsAvailable = false
         lifecycle.finish()
         switch speechAcknowledgement {
         case .finalized:
@@ -336,7 +347,11 @@ public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording {
     private func installInputTap() throws {
         let input = engine.inputNode
         input.removeTap(onBus: 0)
+        engine.stop()
         let format = input.outputFormat(forBus: 0)
+        let currentWorker = worker
+        currentWorker?.drainPendingFramesForReconfiguration()
+
         // `bufferSize:` is a request, not a contract, and so is the preferred
         // IO buffer duration. Size the slots from what the session actually
         // reports, with headroom, so a route change to a longer buffer or a
@@ -376,6 +391,7 @@ public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording {
 
     private func pauseInput() {
         stopInput()
+        worker?.drainPendingFramesForReconfiguration()
         captureState = .paused
     }
 
@@ -386,111 +402,163 @@ public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording {
 
     /// Every result the worker produces re-enters the main actor through
     /// `scarecrowOnMain`; the engine never runs on the audio queue itself.
-    private func startWorker(writer: ScarecrowWAVWriter) -> AsyncStream<AnalyzerInput> {
+    private func startWorker(writer: ScarecrowWAVWriter, generation: UUID) -> AsyncStream<AnalyzerInput> {
+        let continuity = continuityTracker
+        continuity.reset(baselineSamples: Int64(writer.preexistingSampleCount))
         let worker = ScarecrowAudioWorker(
             handoff: handoff,
             counters: tapCounters,
-            onPeak: { [weak self] value in
-                scarecrowOnMain { self?.heldPeak = value; self?.onPeak?(value) }
+            onPeak: { [weak self, generationGuard = generationGuard] value in
+                guard generationGuard.isCurrent(generation) else { return }
+                scarecrowOnMain {
+                    guard let self, self.acceptsCallbacks(generation) else { return }
+                    self.heldPeak = value
+                    self.onPeak?(value)
+                }
             },
-            onFailure: { [weak self] message in
+            onFailure: { [weak self, generationGuard = generationGuard] message in
+                guard generationGuard.isCurrent(generation) else { return }
                 ScarecrowLog.shared.error(ScarecrowLogCategory.audio, "worker failure: \(message)")
                 scarecrowOnMain {
-                    guard let self else { return }
+                    guard let self, self.acceptsCallbacks(generation) else { return }
                     // While recording this is news; after Stop the close
                     // outcome already carries it.
                     if self.isRecording { self.onCaptureIssue?(.captureFailed(message: message)) }
                     self.captureState = .failed(message: message)
                 }
             },
-            onDroppedBuffers: { [weak self] count in
+            onDroppedBuffers: { [weak self, generationGuard = generationGuard] count in
+                guard generationGuard.isCurrent(generation) else { return }
                 scarecrowOnMain {
-                    guard let self, self.isRecording else { return }
+                    guard let self, self.acceptsCallbacks(generation), self.isRecording else { return }
                     self.onCaptureIssue?(.audioDropped(count: count))
+                }
+            },
+            onAdvancingFrames: { [weak self, continuity, generationGuard = generationGuard] frames in
+                guard let sampleFrame = generationGuard.valueIfCurrent(generation, {
+                    continuity.recordAdvancingSamples(frames)
+                    return continuity.currentSampleFrame
+                }) else { return }
+                scarecrowOnMain {
+                    guard let self, self.acceptsCallbacks(generation) else { return }
+                    self.onAdvancingFrames?(sampleFrame)
+                }
+            },
+            onAnalysisInputDropped: { [weak self, generationGuard = generationGuard] in
+                guard generationGuard.isCurrent(generation) else { return }
+                scarecrowOnMain {
+                    guard let self, self.acceptsCallbacks(generation), self.isRecording else { return }
+                    self.onCaptureIssue?(.transcriptionUnavailable(
+                        message: "Live transcription fell behind. Audio recording continues."))
+                }
+            },
+            markAnalysisInputDropped: { [continuity, generationGuard = generationGuard] in
+                generationGuard.performIfCurrent(generation) {
+                    continuity.markAnalysisInputDropped()
                 }
             })
         self.worker = worker
         // AsyncStream invokes its builder synchronously. Assigning on the
         // worker queue completes before `start` arms the immediate drain
         // timer, so the first WAV frame is also sent to analyzer input.
-        let stream = AsyncStream<AnalyzerInput> { continuation in
+        let stream = AsyncStream<AnalyzerInput>(bufferingPolicy: .bufferingNewest(200)) { continuation in
             worker.setAnalysisInput(continuation)
         }
         worker.start(writer: writer)
         return stream
     }
 
-    private func beginSpeechAnalysis(input stream: AsyncStream<AnalyzerInput>) {
+    private func beginSpeechAnalysis(input stream: AsyncStream<AnalyzerInput>, generation: UUID) {
         analyzerInputIsAvailable = false
-        onModelState?(.checking)
+        publishModelState(.checking, generation: generation)
         let transcriber = SpeechTranscriber(locale: .current, preset: .timeIndexedProgressiveTranscription)
         self.transcriber = transcriber
         analysisTask = Task { @MainActor [weak self, transcriber] in
             guard let self else { return }
             let modules: [any SpeechModule] = [transcriber]
-            switch await AssetInventory.status(forModules: modules) {
+            let inventoryStatus = await AssetInventory.status(forModules: modules)
+            guard self.acceptsCallbacks(generation), self.isRecording, !Task.isCancelled else { return }
+            switch inventoryStatus {
             case .installed:
                 break
             case .supported, .downloading:
                 do {
                     if let request = try await AssetInventory.assetInstallationRequest(supporting: modules) {
-                        self.reportInstallProgress(request.progress)
-                        defer { self.stopInstallProgress() }
+                        self.reportInstallProgress(request.progress, generation: generation)
+                        defer { self.stopInstallProgress(generation: generation) }
                         try await request.downloadAndInstall()
                     }
-                } catch { self.publishModelState(.unavailable(message: error.localizedDescription)); return }
+                } catch {
+                    self.publishModelState(.unavailable(message: error.localizedDescription), generation: generation)
+                    return
+                }
             case .unsupported:
-                self.publishModelState(.unavailable(message: "On-device transcription is unavailable for this locale.")); return
+                self.publishModelState(.unavailable(message: "On-device transcription is unavailable for this locale."), generation: generation); return
             @unknown default:
-                self.publishModelState(.unavailable(message: "On-device transcription status is unknown.")); return
+                self.publishModelState(.unavailable(message: "On-device transcription status is unknown."), generation: generation); return
             }
             guard self.isRecording, !Task.isCancelled else { return }
             let analyzer = self.makeAnalyzer(modules: modules)
             do {
                 try await analyzer.prepareToAnalyze(in: AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16_000, channels: 1, interleaved: false))
+                guard self.acceptsCallbacks(generation), self.isRecording, !Task.isCancelled else { return }
                 self.analyzerInputIsAvailable = true
-                self.publishModelState(.ready)
+                self.publishModelState(.ready, generation: generation)
                 self.resultTask = Task { [weak self, transcriber] in
                     do {
-                        for try await result in transcriber.results { self?.accept(result) }
+                        for try await result in transcriber.results {
+                            guard let self, self.acceptsCallbacks(generation) else { return }
+                            self.accept(result, generation: generation)
+                        }
                     } catch {
-                        self?.fail("Transcription stopped: \(error.localizedDescription)", issue: .transcription)
+                        self?.fail("Transcription stopped: \(error.localizedDescription)", issue: .transcription,
+                                   generation: generation)
                     }
                 }
                 try await analyzer.start(inputSequence: stream)
             } catch {
+                guard self.acceptsCallbacks(generation) else { return }
                 self.analyzerInputIsAvailable = false
-                self.fail("Transcription could not start: \(error.localizedDescription)", issue: .transcription)
+                self.fail("Transcription could not start: \(error.localizedDescription)", issue: .transcription,
+                          generation: generation)
             }
         }
     }
 
     @discardableResult
     func makeAnalyzer(modules: [any SpeechModule]) -> any ScarecrowSpeechAnalyzing {
+        if activeCaptureGeneration == nil {
+            activeCaptureGeneration = generationGuard.begin()
+        }
         let analyzer = analyzerFactory(modules)
         self.analyzer = analyzer
         return analyzer
     }
 
-    private func reportInstallProgress(_ progress: Progress) {
-        onModelState?(.downloading(fraction: progress.fractionCompleted))
+    private func reportInstallProgress(_ progress: Progress, generation: UUID) {
+        guard acceptsCallbacks(generation) else { return }
+        publishModelState(.downloading(fraction: progress.fractionCompleted), generation: generation)
         installProgressTask?.cancel()
-        installProgressTask = Task { [weak self] in
+        installProgressTask = Task { @MainActor [weak self] in
             while !progress.isFinished && !Task.isCancelled {
-                guard let self else { return }
-                self.publishModelState(.downloading(fraction: progress.fractionCompleted))
+                guard let self, self.acceptsCallbacks(generation) else { return }
+                self.publishModelState(.downloading(fraction: progress.fractionCompleted), generation: generation)
                 try? await Task.sleep(for: .milliseconds(250))
             }
+            guard let self, self.acceptsCallbacks(generation) else { return }
+            self.stopInstallProgress(generation: generation)
         }
     }
 
     /// Ends progress polling once the install returns, fails, or capture closes.
-    private func stopInstallProgress() {
+    private func stopInstallProgress(generation: UUID? = nil) {
+        if let generation, activeCaptureGeneration != generation { return }
         installProgressTask?.cancel()
         installProgressTask = nil
     }
 
-    private func accept(_ result: SpeechTranscriber.Result) {
+    private func accept(_ result: SpeechTranscriber.Result, generation: UUID) {
+        guard acceptsCallbacks(generation), continuityTracker.analysisInputIsReliable else { return }
         let range = result.range
         let transcript = ScarecrowSpeechTranscript(
             text: String(result.text.characters),
@@ -499,14 +567,16 @@ public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording {
             isFinal: result.isFinal)
         let snapshot = transcriptStore.apply(transcript)
         scarecrowOnMain { [weak self] in
-            self?.transcripts = snapshot
-            self?.onTranscripts?(snapshot)
+            guard let self, self.acceptsCallbacks(generation) else { return }
+            self.transcripts = snapshot
+            self.onTranscripts?(snapshot)
         }
     }
 
-    private func publishModelState(_ state: ScarecrowSpeechModelState) {
+    private func publishModelState(_ state: ScarecrowSpeechModelState, generation: UUID) {
+        guard acceptsCallbacks(generation) else { return }
         scarecrowOnMain { [weak self] in
-            guard let self else { return }
+            guard let self, self.acceptsCallbacks(generation) else { return }
             self.onModelState?(state)
             if case let .unavailable(message) = state, self.isRecording {
                 self.onCaptureIssue?(.transcriptionUnavailable(message: message))
@@ -515,42 +585,71 @@ public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording {
     }
 
     private func observeAudioSessionChanges() {
+        guard let generation = activeCaptureGeneration else { return }
         let center = NotificationCenter.default
         observers = [
-            center.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] notification in
+            center.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self, generation] notification in
                 let raw = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
                 Task { @MainActor [weak self] in
-                    guard let self, let raw else { return }
+                    guard let self, let raw, self.acceptsCallbacks(generation) else { return }
                     guard let interruption = AVAudioSession.InterruptionType(rawValue: raw) else { return }
                     switch interruption {
                     case .began:
-                        self.audioSessionEvents.interruptionBegan {
+                        let didInterrupt = self.audioSessionEvents.interruptionBegan {
                             self.pauseInput()
                         }
+                        if didInterrupt {
+                            self.publishTransition(self.continuityTracker.markInterruptionBegan())
+                            self.onCaptureIssue?(.captureInterrupted)
+                        }
                     case .ended:
-                        self.audioSessionEvents.interruptionEnded(
+                        let resumed = self.audioSessionEvents.interruptionEnded(
                             restartInput: { try self.reconfigureInput() },
                             reportCaptureFailure: { error in
-                                self.fail("Microphone interruption recovery failed: \(error.localizedDescription)")
+                                self.stopInput()
+                                self.fail("Microphone interruption recovery failed: \(error.localizedDescription)",
+                                          issue: .resumeRequired, generation: generation)
                             }
                         )
+                        if resumed { self.finishPendingInterruption() }
                     @unknown default:
                         break
                     }
                 }
             },
-            center.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    self.audioSessionEvents.routeChanged(
+            center.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self, generation] notification in
+                let oldInputTypes = (notification.userInfo?[AVAudioSessionRouteChangePreviousRouteKey]
+                    as? AVAudioSessionRouteDescription)?.inputs.map { $0.portType.rawValue } ?? []
+                let routeEventAt = Date()
+                Task { @MainActor [weak self, generation, oldInputTypes, routeEventAt] in
+                    guard let self, self.acceptsCallbacks(generation) else { return }
+                    let details = ScarecrowAudioRouteDetails.inputChange(
+                        from: oldInputTypes, to: self.audioSession.currentInputPortTypes)
+                    if self.audioSessionEvents.routeChangedWhilePaused(record: {
+                        let record = self.continuityTracker.recordPausedRouteChange(
+                            details: details, at: routeEventAt)
+                        self.publishTransition(record)
+                    }) {
+                        return
+                    }
+                    guard self.captureState == .recording else { return }
+                    self.stopInput()
+                    self.worker?.drainPendingFramesForReconfiguration()
+                    self.publishTransition(self.continuityTracker.markRouteChangeBegan(
+                        details: details, at: routeEventAt))
+                    let resumed = self.audioSessionEvents.routeChanged(
                         reconfigureInput: {
-                            self.stopInput()
                             try self.reconfigureInput()
                         },
                         reportCaptureFailure: { error in
-                            self.fail("Microphone route recovery failed: \(error.localizedDescription)")
+                            self.stopInput()
+                            self.fail("Microphone route recovery failed: \(error.localizedDescription)",
+                                      issue: .resumeRequired, generation: generation)
                         }
                     )
+                    if resumed, let record = self.continuityTracker.markRouteChangeEnded(details: details) {
+                        self.publishTransition(record)
+                    }
                 }
             }
         ]
@@ -558,17 +657,53 @@ public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording {
 
     private func removeObservers() { observers.forEach(NotificationCenter.default.removeObserver); observers.removeAll() }
 
-    private enum FailureKind { case capture, transcription }
+    private func finishPendingInterruption(details: String? = nil) {
+        guard let record = continuityTracker.markInterruptionEnded(details: details) else { return }
+        publishTransition(record)
+        captureState = .recording
+        onCaptureIssue?(.captureResumed)
+    }
 
-    private func fail(_ message: String, issue kind: FailureKind = .capture) {
+    private func finishPendingRouteChange(details: String? = nil) {
+        guard let record = continuityTracker.markRouteChangeEnded(details: details) else { return }
+        publishTransition(record)
+    }
+
+    private func publishTransition(_ record: ScarecrowCaptureTransitionRecord) {
+        do {
+            try transitionJournal.append(record)
+            onCaptureTransition?(record)
+        } catch {
+            onCaptureIssue?(.transitionJournalFailed(message: "A capture gap could not be saved: \(error.localizedDescription)"))
+        }
+    }
+
+    private enum FailureKind { case capture, transcription, resumeRequired }
+
+    private func fail(_ message: String, issue kind: FailureKind = .capture, generation: UUID) {
+        guard acceptsCallbacks(generation) else { return }
         scarecrowOnMain { [weak self] in
-            guard let self else { return }
+            guard let self, self.acceptsCallbacks(generation) else { return }
             if self.isRecording {
-                self.onCaptureIssue?(kind == .capture
-                    ? .captureFailed(message: message)
-                    : .transcriptionUnavailable(message: message))
+                switch kind {
+                case .capture:
+                    self.onCaptureIssue?(.captureFailed(message: message))
+                case .transcription:
+                    self.onCaptureIssue?(.transcriptionUnavailable(message: message))
+                case .resumeRequired:
+                    self.onCaptureIssue?(.resumeRequired(message: message))
+                }
             }
             self.captureState = .failed(message: message)
         }
+    }
+
+    private func acceptsCallbacks(_ generation: UUID) -> Bool {
+        activeCaptureGeneration == generation && generationGuard.isCurrent(generation)
+    }
+
+    private func invalidateCaptureGeneration(_ generation: UUID) {
+        generationGuard.invalidate(generation)
+        if activeCaptureGeneration == generation { activeCaptureGeneration = nil }
     }
 }

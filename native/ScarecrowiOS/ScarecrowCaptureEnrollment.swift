@@ -89,30 +89,55 @@ final class ScarecrowCaptureEnrollment {
             sessionID: intent.sessionID, createdAt: intent.createdAt, audioURL: intent.audioURL,
             displayTitle: intent.displayTitle, details: intent.details,
             isIncomplete: !intent.speechFinalized, eventsAsset: intent.eventsAsset)
+        guard intent.speechFinalized else {
+            // An incomplete row is useful evidence, but it is not an enrolled
+            // recording. Keep its source, journal, and intent for catch-up.
+            return false
+        }
         // Keep the exact intent and existing per-session reservation until
         // delivery packaging succeeds; retries never reconstruct its events.
         try await prepareDelivery()
-        if uploader.canReleaseCaptureStaging && intent.speechFinalized {
+        let captureJournal = ScarecrowCaptureJournal(
+            audioURL: intent.audioURL, sessionID: intent.sessionID,
+            createdAt: intent.createdAt, durability: durability)
+        try captureJournal.restore()
+        if uploader.canReleaseCaptureStaging {
             // The uploader has durably committed both the library and outbox.
-            // Retain the intent until exact owned staging cleanup is complete.
+            // Validate that exact archive before releasing local capture bytes.
             let libraryURL = try await uploader.recordingAssetURL(sessionID: intent.sessionID)
             guard intent.audioURL.deletingLastPathComponent().standardizedFileURL == directory.standardizedFileURL,
                   intent.audioURL.pathExtension == "wav",
                   libraryURL.standardizedFileURL != intent.audioURL.standardizedFileURL else {
                 throw ScarecrowRecordingLibraryError.storage("invalid capture cleanup path")
             }
-            let libraryData = try Data(contentsOf: libraryURL)
             if FileManager.default.fileExists(atPath: intent.audioURL.path) {
-                guard try Data(contentsOf: intent.audioURL) == libraryData else {
+                guard try filesAreEqual(intent.audioURL, libraryURL) else {
                     throw ScarecrowRecordingLibraryError.corruptAsset(intent.sessionID)
                 }
                 try durability.remove(intent.audioURL)
             }
         }
+        // Retain the journal and replay generation through incomplete speech,
+        // package failures, and staging validation failures above.
+        try captureJournal.cleanup()
         try durability.remove(intent.audioURL.appendingPathExtension("incomplete"))
         try durability.remove(intent.audioURL.appendingPathExtension("enrollment"))
         intents[intent.sessionID] = nil
         return true
+    }
+
+    /// Compares complete audio files without holding both recordings in memory.
+    private func filesAreEqual(_ firstURL: URL, _ secondURL: URL) throws -> Bool {
+        let first = try FileHandle(forReadingFrom: firstURL)
+        defer { try? first.close() }
+        let second = try FileHandle(forReadingFrom: secondURL)
+        defer { try? second.close() }
+        while true {
+            let firstChunk = try first.read(upToCount: 64 * 1024) ?? Data()
+            let secondChunk = try second.read(upToCount: 64 * 1024) ?? Data()
+            guard firstChunk == secondChunk else { return false }
+            if firstChunk.isEmpty { return true }
+        }
     }
 
     /// Explicit discard owns only this capture's staging and intent. Admission

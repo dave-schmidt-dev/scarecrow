@@ -294,6 +294,57 @@ final class ScarecrowSavedRecordingIntegrationTests: XCTestCase {
             XCTAssertTrue(result.waitedForExit, "owned Process must finish waitUntilExit before returning")
         }
     }
+
+    func testPhoneGeneratedPackageWithLostAcknowledgementReplaysExactReceiptAndPreservesIdentities() async throws {
+        let root = try scratch()
+        let package = try package()
+        let store = ScarecrowMacCanonicalCommitter(recordingsDirectory: root)
+
+        // Initial delivery: Mac archives the package and emits a valid canonical receipt.
+        let firstCommit = try await store.commit(package, onProgress: { _ in })
+        XCTAssertEqual(firstCommit.disposition, .imported)
+        let firstReceipt = try XCTUnwrap(firstCommit.receipt)
+        let receiptURL = try XCTUnwrap(firstCommit.receiptURL)
+        let directory = receiptURL.deletingLastPathComponent()
+
+        XCTAssertEqual(firstReceipt.sessionID, sessionID)
+        XCTAssertEqual(firstReceipt.manifestDigest, package.manifestDigest)
+        XCTAssertEqual(firstReceipt.audioSHA256, sha(package.audioData))
+        XCTAssertEqual(firstReceipt.eventsSHA256, package.eventsData.map(sha))
+        XCTAssertEqual(firstReceipt.audioByteCount, Int64(package.audioData.count))
+        XCTAssertEqual(firstReceipt.eventsByteCount, package.eventsData.map { Int64($0.count) })
+
+        let originalReceiptBytes = try Data(contentsOf: receiptURL)
+        let originalAudioBytes = try Data(contentsOf: directory.appendingPathComponent("audio.wav"))
+        let originalEventsBytes = try Data(contentsOf: directory.appendingPathComponent("iphone_events.jsonl"))
+
+        // Simulate lost acknowledgement: phone disconnects before receiving receipt,
+        // reconnects, and retries the exact same package bytes.
+        let replay = try await store.commit(package, onProgress: { _ in })
+        XCTAssertEqual(replay.disposition, .duplicate)
+        let replayedReceipt = try XCTUnwrap(replay.receipt)
+        XCTAssertEqual(replayedReceipt.sessionID, firstReceipt.sessionID)
+        XCTAssertEqual(replayedReceipt.manifestDigest, firstReceipt.manifestDigest)
+        XCTAssertEqual(replayedReceipt.audioSHA256, firstReceipt.audioSHA256)
+        XCTAssertEqual(replayedReceipt.eventsSHA256, firstReceipt.eventsSHA256)
+        XCTAssertEqual(try Data(contentsOf: receiptURL), originalReceiptBytes)
+
+        // Verify unchanged WAV and event hashes on disk
+        let currentAudioBytes = try Data(contentsOf: directory.appendingPathComponent("audio.wav"))
+        let currentEventsBytes = try Data(contentsOf: directory.appendingPathComponent("iphone_events.jsonl"))
+        XCTAssertEqual(currentAudioBytes, originalAudioBytes)
+        XCTAssertEqual(currentEventsBytes, originalEventsBytes)
+        XCTAssertEqual(sha(currentAudioBytes), firstReceipt.audioSHA256)
+        XCTAssertEqual(sha(currentEventsBytes), firstReceipt.eventsSHA256)
+
+        // Verify exactly one archive directory exists
+        let phoneDirectories = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
+            .filter { $0.lastPathComponent.hasSuffix("_phone") }
+        XCTAssertEqual(phoneDirectories.count, 1)
+        XCTAssertEqual(
+            phoneDirectories.first?.resolvingSymlinksInPath().path,
+            directory.resolvingSymlinksInPath().path)
+    }
 }
 
 private enum ProbeProcess {

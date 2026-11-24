@@ -50,11 +50,39 @@ final class FakeSpeechAnalyzer: ScarecrowSpeechAnalyzing {
 }
 
 @MainActor
+final class HeldSpeechAnalyzer: ScarecrowSpeechAnalyzing {
+    let finalizationStarted = XCTestExpectation(description: "speech finalization started")
+    let lateFinalizationFinished = XCTestExpectation(description: "late speech finalization finished")
+    private var finalization: CheckedContinuation<Void, Error>?
+    private(set) var wasReleased = false
+
+    func prepareToAnalyze(in format: AVAudioFormat?) async throws {}
+    func start(inputSequence: AsyncStream<AnalyzerInput>) async throws {}
+
+    func finalizeAndFinishThroughEndOfInput() async throws {
+        finalizationStarted.fulfill()
+        try await withCheckedThrowingContinuation { finalization = $0 }
+        lateFinalizationFinished.fulfill()
+        throw FakeSpeechAnalyzerError.forcedFinalization
+    }
+
+    func release() {
+        wasReleased = true
+        finalization?.resume(returning: ())
+        finalization = nil
+    }
+}
+
+@MainActor
 final class SlowAnalyzerFinalizingRecorder: ScarecrowiOSAudioRecording {
     private(set) var isRecording = false
-    private var url: URL?
-    let closeStarted = XCTestExpectation(description: "speech finalization started")
-    private var finalization: CheckedContinuation<Void, Never>?
+    private(set) var didReturnClose = false
+    private(set) var closeOutcome: ScarecrowSpeechCloseOutcome?
+    private(set) var url: URL?
+    private(set) var engine: ScarecrowSpeechEngine?
+    private(set) var analyzer: HeldSpeechAnalyzer?
+    let capturedSampleFrameCount: Int64 = 3_200
+    let closeReturned = XCTestExpectation(description: "bounded close returned")
 
     func start() throws { isRecording = true }
 
@@ -63,20 +91,52 @@ final class SlowAnalyzerFinalizingRecorder: ScarecrowiOSAudioRecording {
     }
 
     func close() async -> ScarecrowSpeechCloseOutcome {
-        closeStarted.fulfill()
-        await withCheckedContinuation { finalization = $0 }
         isRecording = false
-        if let url {
-            try? Data([82, 73, 70, 70, 1, 2, 3, 4]).write(to: url, options: .atomic)
+        guard let url, let engine else { return .unavailable }
+        do {
+            let writer = ScarecrowWAVWriter(url: url)
+            try writer.open()
+            var silence = [Int16](repeating: 0, count: Int(capturedSampleFrameCount))
+            try silence.withUnsafeBufferPointer { try writer.append($0) }
+            try writer.closeDurably()
+        } catch {
+            return .init(microphone: .stopped, audio: .failed(reason: error.localizedDescription),
+                         speech: .incomplete(reason: "WAV fixture failed to close."))
         }
-        return .complete
+        let outcome = await engine.close(
+            capturedAudioRange: .init(startSeconds: 0, endSeconds: Double(capturedSampleFrameCount) / 16_000),
+            capturedSampleFrameCount: capturedSampleFrameCount)
+        closeOutcome = outcome
+        didReturnClose = true
+        closeReturned.fulfill()
+        return outcome
     }
 
-    func configure(url: URL) { self.url = url }
+    func configure(url: URL) {
+        self.url = url
+        let analyzer = HeldSpeechAnalyzer()
+        self.analyzer = analyzer
+        let engine = ScarecrowSpeechEngine(
+            url: url,
+            audioSession: FakeSpeechAudioSession(),
+            analyzerFactory: { _ in analyzer },
+            speechFinalizationTimeoutNanoseconds: 30_000_000)
+        _ = engine.makeAnalyzer(modules: [])
+        self.engine = engine
+    }
 
     func releaseFinalization() {
-        finalization?.resume()
-        finalization = nil
+        analyzer?.release()
+    }
+}
+
+@MainActor
+final class FailingClosedAudioAnalyzer: ScarecrowClosedAudioAnalyzing {
+    func analyze(
+        _ file: AVAudioFile,
+        onFinalTranscript: @escaping @MainActor (ScarecrowSpeechTranscript) throws -> Void
+    ) async throws -> Double {
+        throw ScarecrowTranscriptCatchUpError.speechAssetsUnavailable
     }
 }
 

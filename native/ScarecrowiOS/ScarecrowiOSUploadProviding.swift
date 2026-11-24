@@ -66,6 +66,12 @@ public protocol ScarecrowiOSUploadProviding: AnyObject, Sendable {
     @MainActor
     func recordingAssetURL(sessionID: String) async throws -> URL
 
+    @MainActor
+    func recoverLegacyIncompleteLocalRecord(
+        sessionID: String,
+        catchUp: ScarecrowTranscriptCatchUp
+    ) async throws -> ScarecrowRecordingLibraryRecord
+
     /// The verified audio for the share sheet, including quarantined rows.
     @MainActor
     func shareableRecordingAssetURL(sessionID: String) async throws -> URL
@@ -143,6 +149,14 @@ public extension ScarecrowiOSUploadProviding {
     @MainActor
     func recordingAssetURL(sessionID: String) async throws -> URL {
         throw ScarecrowRecordingLibraryError.assetUnavailable(sessionID)
+    }
+
+    @MainActor
+    func recoverLegacyIncompleteLocalRecord(
+        sessionID: String,
+        catchUp: ScarecrowTranscriptCatchUp
+    ) async throws -> ScarecrowRecordingLibraryRecord {
+        throw ScarecrowRecordingLibraryError.storage("legacy transcript recovery is unavailable")
     }
 
     @MainActor

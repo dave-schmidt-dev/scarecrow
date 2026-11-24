@@ -19,7 +19,7 @@ extension ScarecrowiOSContentView {
                 HStack(alignment: .center, spacing: 12) {
                     VStack(alignment: .leading, spacing: 4) {
                         if model.pendingSaveCount > 0 {
-                            Text("\(model.pendingSaveCount) recording\(model.pendingSaveCount == 1 ? "" : "s") waiting to save")
+                            Text("\(model.pendingSaveCount) recording\(model.pendingSaveCount == 1 ? "" : "s") need local recovery")
                         }
                         if let message = model.pendingSaveError { Text(message) }
                     }
@@ -27,7 +27,13 @@ extension ScarecrowiOSContentView {
                     .foregroundStyle(Color.scarecrowTextSecondary)
                     .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 0)
-                    Button("Retry") { Task { await model.retryPendingSaves() } }
+                    if model.isRetryingPendingSave {
+                        ProgressView()
+                            .accessibilityLabel("Recovering saved audio")
+                    }
+                    Button(model.isRetryingPendingSave ? "Recovering…" : "Retry") {
+                        Task { await model.retryPendingSaves() }
+                    }
                         .buttonStyle(.bordered)
                         .tint(Color.scarecrowAccent)
                         .disabled(model.isRetryingPendingSave || model.pendingSaveCount == 0)
@@ -156,7 +162,12 @@ extension ScarecrowiOSContentView {
                     if let notice = model.captureNotice {
                         ScarecrowCaptureNoticeRow(notice: notice)
                     }
+                    captureTransitionHistory
                     liveTranscriptDisplay
+                    Text(model.audioCaptureProgressText)
+                        .font(ScarecrowDesign.Typography.caption)
+                        .foregroundStyle(Color.scarecrowTextSecondary)
+                        .accessibilityIdentifier("scarecrow.audioCaptureProgress")
                     audioMeterDisplay
                     if model.isRecordingPaused {
                         Text("Recording is paused.")
@@ -214,6 +225,46 @@ extension ScarecrowiOSContentView {
         }
     }
 
+    @ViewBuilder
+    private var captureTransitionHistory: some View {
+        let summaries = model.captureTransitionSummaries
+        if !summaries.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("CAPTURE CHANGES")
+                    .font(ScarecrowDesign.Typography.eyebrow)
+                    .tracking(1.1)
+                    .foregroundStyle(Color.scarecrowTextMuted)
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 8) {
+                        ForEach(summaries) { summary in
+                            HStack(alignment: .top, spacing: 8) {
+                                Image(systemName: summary.kind == .routeChange
+                                    ? "arrow.triangle.2.circlepath"
+                                    : "mic.slash")
+                                    .foregroundStyle(Color.scarecrowAccent)
+                                    .accessibilityHidden(true)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(summary.title)
+                                        .font(ScarecrowDesign.Typography.body.weight(.semibold))
+                                        .foregroundStyle(Color.scarecrowTextPrimary)
+                                    Text(summary.detail)
+                                        .font(ScarecrowDesign.Typography.caption)
+                                        .foregroundStyle(Color.scarecrowTextSecondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .accessibilityElement(children: .combine)
+                            .accessibilityIdentifier("scarecrow.captureTransition.\(summary.id)")
+                        }
+                    }
+                }
+                .frame(maxHeight: 112)
+                .accessibilityIdentifier("scarecrow.captureTransitionHistory")
+            }
+        }
+    }
+
     private var audioMeterDisplay: some View {
         if model.captureState == .recording || model.isRecordingPaused {
             return AnyView(
@@ -246,6 +297,10 @@ extension ScarecrowiOSContentView {
                 .font(ScarecrowDesign.Typography.eyebrow)
                 .tracking(1.1)
                 .foregroundStyle(Color.scarecrowTextMuted)
+            Text(model.speechStatusText)
+                .font(ScarecrowDesign.Typography.caption)
+                .foregroundStyle(Color.scarecrowTextSecondary)
+                .accessibilityIdentifier("scarecrow.speechStatus")
             ScrollViewReader { transcriptProxy in
                 ZStack(alignment: .bottomTrailing) {
                     ScrollView {

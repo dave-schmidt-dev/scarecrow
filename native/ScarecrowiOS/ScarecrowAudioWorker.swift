@@ -53,8 +53,13 @@ final class ScarecrowAudioWorker: @unchecked Sendable {
     /// Running total of tap buffers that held audio but were rejected. Called
     /// from `queue` only when the total grows, at the ~5 s report cadence.
     private let onDroppedBuffers: @Sendable (Int) -> Void
+    /// Reports newly written audio frames (advancing frame count in 16 kHz space).
+    private let onAdvancingFrames: (@Sendable (Int) -> Void)?
+    private let onAnalysisInputDropped: @Sendable () -> Void
+    private let markAnalysisInputDropped: @Sendable () -> Void
     /// Touched only on `queue`.
     private var reportedDroppedBuffers = 0
+    private var analysisInputWasDropped = false
 
     /// Counters the realtime tap writes and this queue reports. Shared with the
     /// tap block the engine installs, which is why it is injected rather than
@@ -86,6 +91,9 @@ final class ScarecrowAudioWorker: @unchecked Sendable {
         onPeak: @escaping @Sendable (Double) -> Void,
         onFailure: @escaping @Sendable (String) -> Void,
         onDroppedBuffers: @escaping @Sendable (Int) -> Void = { _ in },
+        onAdvancingFrames: (@Sendable (Int) -> Void)? = nil,
+        onAnalysisInputDropped: @escaping @Sendable () -> Void = {},
+        markAnalysisInputDropped: @escaping @Sendable () -> Void = {},
         closeWriter: @escaping @Sendable (ScarecrowWAVWriter) throws -> Void = { try $0.closeDurably() },
         logger: ScarecrowLog = .shared
     ) {
@@ -94,6 +102,9 @@ final class ScarecrowAudioWorker: @unchecked Sendable {
         self.onPeak = onPeak
         self.onFailure = onFailure
         self.onDroppedBuffers = onDroppedBuffers
+        self.onAdvancingFrames = onAdvancingFrames
+        self.onAnalysisInputDropped = onAnalysisInputDropped
+        self.markAnalysisInputDropped = markAnalysisInputDropped
         self.closeWriter = closeWriter
         self.logger = logger
     }
@@ -110,6 +121,7 @@ final class ScarecrowAudioWorker: @unchecked Sendable {
             self.terminalFailure = nil
             self.finishOutcome = nil
             self.reportedDroppedBuffers = 0
+            self.analysisInputWasDropped = false
         }
         counters.reset()
         ScarecrowLog.shared.info(ScarecrowLogCategory.audio, "worker started, drain timer at 10ms")
@@ -143,6 +155,20 @@ final class ScarecrowAudioWorker: @unchecked Sendable {
     /// callers need this seam to describe the earlier, uncovered prefix.
     func preResumeCaptureOffsetSeconds() -> Double {
         queue.sync { Double(preexistingSamples) / 16_000 }
+    }
+
+    func capturedSampleFrameCount() -> Int64 {
+        queue.sync { Int64(preexistingSamples + writtenSamples) }
+    }
+
+    func hasCompleteAnalysisInput() -> Bool {
+        queue.sync { !analysisInputWasDropped }
+    }
+
+    /// Serial barrier used after removing the microphone tap and before the
+    /// handoff slots are resized for a new route.
+    func drainPendingFramesForReconfiguration() {
+        queue.sync { drainAvailableFrames(reportingFailures: false) }
     }
 
     /// Serial finalization drains pending frames, attempts WAV patch/fsync,
@@ -306,7 +332,30 @@ final class ScarecrowAudioWorker: @unchecked Sendable {
         guard let writer else { throw CocoaError(.fileNoSuchFile) }
         try writer.append(pointer)
         writtenSamples += pointer.count
+        onAdvancingFrames?(pointer.count)
         onPeak(peakHold.observe(samples: pointer))
-        analysisInput?.yield(AnalyzerInput(buffer: converted, bufferStartTime: nil))
+        guard let analysisInput else { return }
+        let startFrame = preexistingSamples + writtenSamples - pointer.count
+        let input = AnalyzerInput(
+            buffer: converted,
+            bufferStartTime: CMTime(value: CMTimeValue(startFrame), timescale: 16_000))
+        switch analysisInput.yield(input) {
+        case .enqueued(_):
+            break
+        case .dropped(_), .terminated:
+            guard !analysisInputWasDropped else { return }
+            analysisInputWasDropped = true
+            markAnalysisInputDropped()
+            analysisInput.finish()
+            self.analysisInput = nil
+            onAnalysisInputDropped()
+        @unknown default:
+            guard !analysisInputWasDropped else { return }
+            analysisInputWasDropped = true
+            markAnalysisInputDropped()
+            analysisInput.finish()
+            self.analysisInput = nil
+            onAnalysisInputDropped()
+        }
     }
 }

@@ -50,7 +50,10 @@ final class ScarecrowCaptureEnrollmentTests: XCTestCase {
         var removeAudioAfterCommit = false
         var committedEvents: [ScarecrowEventsAsset?] = []
         var incomplete: [Bool] = []
+        var releaseCaptureStaging = false
+        var archiveURL: URL?
         init(library: ScarecrowRecordingLibrary? = nil) { self.library = library }
+        var canReleaseCaptureStaging: Bool { releaseCaptureStaging }
         func commitRecordingToLibrary(sessionID: String, createdAt: Date, audioURL: URL,
                                       displayTitle: String?, details: String?, isIncomplete: Bool,
                                       eventsAsset: ScarecrowEventsAsset?) async throws {
@@ -71,6 +74,10 @@ final class ScarecrowCaptureEnrollmentTests: XCTestCase {
                     onProgress: @Sendable @escaping (ScarecrowProgress) -> Void) async throws -> ScarecrowUploadResult {
             uploads += 1
             return .init(sessionID: sessionID, manifestDigest: "synthetic", chunkRecordName: "synthetic", manifestRecordName: "synthetic")
+        }
+        func recordingAssetURL(sessionID: String) async throws -> URL {
+            guard let archiveURL else { throw ScarecrowRecordingLibraryError.assetUnavailable(sessionID) }
+            return archiveURL
         }
     }
 
@@ -142,6 +149,86 @@ final class ScarecrowCaptureEnrollmentTests: XCTestCase {
             XCTAssertTrue(FileManager.default.fileExists(atPath: original.audioURL.path), "Task 1.3 still needs staging")
             XCTAssertFalse(FileManager.default.fileExists(atPath: original.audioURL.appendingPathExtension("enrollment").path))
         }
+    }
+
+    func testIncompleteEnrollmentRetainsJournalGenerationAndIntent() async throws {
+        let root = try directory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let original = intent(root)
+        try assets(original)
+        let enrollment = ScarecrowCaptureEnrollment(directory: root)
+        let outcome = ScarecrowSpeechCloseOutcome(
+            microphone: .stopped, audio: .durablyClosed,
+            speech: .incomplete(reason: "Speech recovery is pending."))
+        let pending = try enrollment.finalize(original, outcome: outcome, eventsAsset: original.eventsAsset)
+        let stage = try installReferencedReplayStage(for: pending)
+        let uploader = Uploader()
+        var prepared = false
+
+        let enrolled = try await enrollment.enroll(pending, uploader: uploader) { prepared = true }
+
+        XCTAssertFalse(enrolled)
+        XCTAssertFalse(prepared, "Incomplete speech must not enter delivery packaging.")
+        XCTAssertEqual(uploader.incomplete, [true])
+        XCTAssertEqual(enrollment.pendingSaves, [pending])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: original.audioURL.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: original.audioURL.appendingPathExtension("incomplete").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: ScarecrowCaptureJournal.journalURL(for: original.audioURL).path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: stage.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: original.audioURL.appendingPathExtension("enrollment").path))
+    }
+
+    func testDeliveryOrStagingValidationFailureRetainsJournalGenerationAndIntent() async throws {
+        for failure in ["delivery", "staging"] {
+            let root = try directory()
+            defer { try? FileManager.default.removeItem(at: root) }
+            let original = intent(root)
+            try assets(original)
+            let enrollment = ScarecrowCaptureEnrollment(directory: root)
+            let finalized = try enrollment.finalize(original, outcome: .complete, eventsAsset: original.eventsAsset)
+            let stage = try installReferencedReplayStage(for: finalized)
+            let uploader = Uploader()
+            if failure == "staging" {
+                uploader.releaseCaptureStaging = true
+                let archiveURL = root.appendingPathComponent("archive.wav")
+                var archiveBytes = Data(repeating: 42, count: 192 * 1024)
+                archiveBytes[archiveBytes.count - 1] = 43
+                try archiveBytes.write(to: archiveURL)
+                try Data(repeating: 42, count: archiveBytes.count).write(to: original.audioURL)
+                uploader.archiveURL = archiveURL
+            }
+
+            do {
+                _ = try await enrollment.enroll(finalized, uploader: uploader) {
+                    if failure == "delivery" { throw CocoaError(.fileWriteUnknown) }
+                }
+                XCTFail("Injected \(failure) failure was ignored")
+            } catch { }
+
+            XCTAssertEqual(enrollment.pendingSaves, [finalized])
+            XCTAssertTrue(FileManager.default.fileExists(atPath: original.audioURL.path))
+            XCTAssertTrue(FileManager.default.fileExists(atPath: ScarecrowCaptureJournal.journalURL(for: original.audioURL).path))
+            XCTAssertTrue(FileManager.default.fileExists(atPath: stage.path))
+            XCTAssertTrue(FileManager.default.fileExists(atPath: original.audioURL.appendingPathExtension("enrollment").path))
+        }
+    }
+
+    private func installReferencedReplayStage(
+        for intent: ScarecrowCaptureEnrollmentIntent
+    ) throws -> URL {
+        let journal = ScarecrowCaptureJournal(
+            audioURL: intent.audioURL, sessionID: intent.sessionID, createdAt: intent.createdAt)
+        try journal.recordAudioClosed(frameCount: 1, uncovered: [])
+        let stage = intent.audioURL.deletingLastPathComponent().appendingPathComponent(
+            ".\(intent.audioURL.lastPathComponent).catch-up.test.jsonl")
+        try Data("{}\n".utf8).write(to: stage)
+        var state = journal.state
+        state.replayTranscriptURL = stage
+        state.replayTranscriptSessionID = intent.sessionID
+        state.replayTranscriptDigest = String(repeating: "a", count: 64)
+        state.replayTranscriptCount = 1
+        try journal.commit(state)
+        return stage
     }
 
     func testExplicitDiscardRetiresOnlyItsClosingIntentAndReleasesCaptureAdmission() async throws {

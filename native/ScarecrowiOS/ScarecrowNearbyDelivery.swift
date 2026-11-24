@@ -173,6 +173,18 @@ public final class LiveScarecrowiOSUploader: @unchecked Sendable, ScarecrowiOSUp
         try await recordingLibrary.validatedAssetURL(for: sessionID)
     }
 
+    public func recoverLegacyIncompleteLocalRecord(
+        sessionID: String,
+        catchUp: ScarecrowTranscriptCatchUp
+    ) async throws -> ScarecrowRecordingLibraryRecord {
+        try await prepareRecordingLibrary()
+        let recovered = try await recordingLibrary.recoverLegacyIncompleteLocalRecord(
+            sessionID: sessionID, catchUp: catchUp)
+        try await prepareOutbox()
+        try await prepareDeliveryPackage(sessionID: sessionID)
+        return recovered
+    }
+
     public func shareableRecordingAssetURL(sessionID: String) async throws -> URL {
         try await prepareRecordingLibrary()
         return try await recordingLibrary.shareableAssetURL(for: sessionID)

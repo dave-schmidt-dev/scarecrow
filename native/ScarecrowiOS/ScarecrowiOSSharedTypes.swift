@@ -179,6 +179,12 @@ public protocol ScarecrowiOSLiveAudioRecording: ScarecrowiOSAudioRecording {
     var onTranscripts: (@Sendable ([ScarecrowSpeechTranscript]) -> Void)? { get set }
     var onPeak: (@Sendable (Double) -> Void)? { get set }
     var onCaptureIssue: (@Sendable (ScarecrowSpeechCaptureIssue) -> Void)? { get set }
+    var onCaptureTransition: (@Sendable (ScarecrowCaptureTransitionRecord) -> Void)? { get set }
+    var onModelState: (@Sendable (ScarecrowSpeechModelState) -> Void)? { get set }
+    var onAdvancingFrames: (@Sendable (Int64) -> Void)? { get set }
+    var currentAudioSampleFrame: Int64 { get }
+    var lastAudioProgressAt: Date? { get }
+    func markBackgroundCaptureStalled(since date: Date)
     func pause()
     func resume() throws
 }
@@ -189,6 +195,21 @@ public extension ScarecrowiOSLiveAudioRecording {
         get { nil }
         set {}
     }
+    var onCaptureTransition: (@Sendable (ScarecrowCaptureTransitionRecord) -> Void)? {
+        get { nil }
+        set {}
+    }
+    var onModelState: (@Sendable (ScarecrowSpeechModelState) -> Void)? {
+        get { nil }
+        set {}
+    }
+    var onAdvancingFrames: (@Sendable (Int64) -> Void)? {
+        get { nil }
+        set {}
+    }
+    var currentAudioSampleFrame: Int64 { 0 }
+    var lastAudioProgressAt: Date? { nil }
+    func markBackgroundCaptureStalled(since date: Date) {}
 }
 
 extension ScarecrowSpeechEngine: ScarecrowiOSLiveAudioRecording {}

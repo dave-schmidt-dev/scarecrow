@@ -132,16 +132,42 @@ final class ScarecrowPCMBufferHandoff: @unchecked Sendable {
             guard targetFrames != maximumFrames || targetChannels != maximumChannels else {
                 return
             }
+            // Preserve any pending ready frames so concurrent drain or resize does not lose audio
+            var pendingFrames: [Slot] = []
+            while readyCount > 0 {
+                let idx = ready[readyHead]
+                readyHead = (readyHead + 1) % ready.count
+                readyCount -= 1
+                pendingFrames.append(slots[idx])
+            }
             maximumFrames = targetFrames
             maximumChannels = targetChannels
-            slots = slots.map { _ in
-                Slot(samples: .init(repeating: 0, count: targetFrames * targetChannels))
+            slots = (0..<slots.count).map { i in
+                var slot = Slot(samples: .init(repeating: 0, count: targetFrames * targetChannels))
+                if i < pendingFrames.count {
+                    let old = pendingFrames[i]
+                    slot.frameCount = old.frameCount
+                    slot.channelCount = old.channelCount
+                    slot.sampleRate = old.sampleRate
+                    slot.state = .ready
+                    let count = min(old.samples.count, slot.samples.count)
+                    for s in 0..<count { slot.samples[s] = old.samples[s] }
+                }
+                return slot
             }
             ready = .init(repeating: 0, count: slots.count)
             readyHead = 0
-            readyCount = 0
-            producerIndex = 0
+            readyCount = pendingFrames.count
+            for i in 0..<pendingFrames.count {
+                ready[i] = i
+            }
+            producerIndex = pendingFrames.count % slots.count
         }
+    }
+
+    /// Whether there are frames currently queued in the handoff buffer.
+    public var hasPendingFrames: Bool {
+        lock.withLockUnchecked { readyCount > 0 }
     }
 
     /// The only method called from the AVAudioEngine tap.
@@ -232,18 +258,40 @@ final class ScarecrowConverterInputState: @unchecked Sendable {
 /// Serializes lifecycle transitions shared by controls and audio-session events.
 final class ScarecrowSpeechLifecycle {
     private(set) var state: ScarecrowSpeechCaptureState = .idle
+    private(set) var isUserPaused = false
 
-    func begin() { state = .recording }
+    func begin() {
+        state = .recording
+        isUserPaused = false
+    }
+
+    func userPause() -> Bool {
+        guard state == .recording else { return false }
+        state = .paused
+        isUserPaused = true
+        return true
+    }
+
     func pause() -> Bool {
         guard state == .recording else { return false }
         state = .paused
         return true
     }
+
+    func pauseForRecovery() -> Bool {
+        guard state == .recording else { return false }
+        state = .paused
+        isUserPaused = false
+        return true
+    }
+
     func resume() -> Bool {
         guard state == .paused else { return false }
         state = .recording
+        isUserPaused = false
         return true
     }
+
     /// Resumes only if the input actually restarts. A failed restart leaves the
     /// lifecycle paused, so a later Resume can retry and Stop still finalizes,
     /// instead of claiming `.recording` with no microphone attached.
@@ -257,12 +305,18 @@ final class ScarecrowSpeechLifecycle {
             throw error
         }
     }
+
     func beginFinalization() -> Bool {
         guard state == .recording || state == .paused else { return false }
         state = .finalizing
         return true
     }
-    func finish() { state = .finished }
+
+    func finish() {
+        state = .finished
+        isUserPaused = false
+    }
+
     func routeChanged() -> Bool { state == .recording }
 }
 
@@ -283,7 +337,10 @@ final class ScarecrowSpeechAudioSessionEvents {
     @discardableResult
     func interruptionBegan(pauseInput: () -> Void) -> Bool {
         guard lifecycle.pause() else { return false }
-        restartAfterInterruption = true
+        // If it was already user-paused, do not auto-restart when interruption ends
+        if !lifecycle.isUserPaused {
+            restartAfterInterruption = true
+        }
         pauseInput()
         return true
     }
@@ -295,11 +352,13 @@ final class ScarecrowSpeechAudioSessionEvents {
     ) -> Bool {
         guard restartAfterInterruption else { return false }
         restartAfterInterruption = false
+        guard !lifecycle.isUserPaused else { return false }
         guard lifecycle.resume() else { return false }
         do {
             try restartInput()
             return true
         } catch {
+            _ = lifecycle.pauseForRecovery()
             reportCaptureFailure(error)
             return false
         }
@@ -315,9 +374,18 @@ final class ScarecrowSpeechAudioSessionEvents {
             try reconfigureInput()
             return true
         } catch {
+            _ = lifecycle.pauseForRecovery()
             reportCaptureFailure(error)
             return false
         }
+    }
+
+    /// Records a route event without reconfiguring an already paused capture.
+    @discardableResult
+    func routeChangedWhilePaused(record: () throws -> Void) rethrows -> Bool {
+        guard lifecycle.state == .paused else { return false }
+        try record()
+        return true
     }
 }
 

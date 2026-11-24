@@ -7,6 +7,24 @@ import SwiftUI
 import UIKit
 
 extension ScarecrowiOSViewModel {
+    public var speechStatusText: String {
+        switch speechModelState {
+        case .checking:
+            return "Preparing speech. Audio recording continues."
+        case .downloading:
+            return "Getting speech ready. Audio recording continues."
+        case .ready:
+            return "Live speech is ready."
+        case .unavailable:
+            return "Speech is unavailable. Audio recording continues."
+        }
+    }
+
+    public var audioCaptureProgressText: String {
+        let totalSeconds = Int(audioSampleFrameCount / 16_000)
+        return String(format: "Audio captured %d:%02d", totalSeconds / 60, totalSeconds % 60)
+    }
+
     public var liveTranscriptDisplayText: String {
         liveTranscripts
             .filter { transcript in
@@ -33,15 +51,80 @@ extension ScarecrowiOSViewModel {
     ) {
         guard generation == captureGeneration,
               allowingFrozenCapture || frozenCaptureGeneration != generation else { return }
-        liveTranscripts = transcripts
+        var displayTranscripts = transcripts.filter { !$0.isFinal }
         for transcript in transcripts where transcript.isFinal {
-            acceptFinalTranscript(transcript)
-            guard !appliedSpokenCommandTranscriptIDs.contains(transcript.id),
-                  let command = ScarecrowSpokenAnnotationCommand.parse(transcript.text) else { continue }
-            appliedSpokenCommandTranscriptIDs.insert(transcript.id)
-            acceptSpokenCommand(command)
-            lastSpokenCommandConfirmation = "Captured \(command.name.confirmationName)"
+            do {
+                if let captureJournal {
+                    let startMs = Int64((transcript.startSeconds * 1_000).rounded())
+                    let endMs = Int64((transcript.endSeconds * 1_000).rounded())
+                    guard startMs >= 0, endMs >= startMs else { continue }
+                    let transcriptRecoveryKey = "transcript:\(startMs):\(endMs):\(Self.transcriptDigest(transcript.text))"
+                    try captureJournal.recordTranscriptSegment(
+                        text: transcript.text, rangeStartMs: startMs, rangeEndMs: endMs,
+                        captureOffsetMs: startMs, timestamp: dateProvider())
+                    resolveCaptureJournalRecovery(transcriptRecoveryKey, sessionID: captureJournal.sessionID)
+                    let parsedCommand = ScarecrowSpokenAnnotationCommand.parse(transcript.text)
+                    var commandWasApplied = false
+                    if let command = parsedCommand {
+                        let startFrame = Int64((transcript.startSeconds * 16_000).rounded())
+                        let endFrame = Int64((transcript.endSeconds * 16_000).rounded())
+                        let replayID = "live-command-\(transcript.id)-\(Self.transcriptDigest(transcript.text))"
+                        let commandRecoveryKey = "command:\(replayID)"
+                        do {
+                            commandWasApplied = try captureJournal.recordSpokenCommand(
+                                command: command, replayID: replayID, startFrame: startFrame,
+                                endFrame: endFrame, timestamp: dateProvider(), isLegacy: false)
+                            resolveCaptureJournalRecovery(commandRecoveryKey, sessionID: captureJournal.sessionID)
+                        } catch {
+                            requireCaptureJournalRecovery(commandRecoveryKey, sessionID: captureJournal.sessionID)
+                            throw error
+                        }
+                    }
+                    var preservedDrafts = Set(ScarecrowAnnotationAction.allCases)
+                    if let parsedCommand, let action = annotationAction(for: parsedCommand.name) {
+                        preservedDrafts.remove(action)
+                    }
+                    restoreCaptureJournalPresentation(
+                        captureJournal.state,
+                        preservingAnnotationDrafts: preservedDrafts,
+                        preservingTitleDraft: parsedCommand?.name != .title)
+                    if commandWasApplied {
+                        lastSpokenCommandConfirmation = "Captured \(parsedCommand?.name.confirmationName ?? "command")"
+                    }
+                } else {
+                    acceptFinalTranscript(transcript)
+                    if !appliedSpokenCommandTranscriptIDs.contains(transcript.id),
+                       let command = ScarecrowSpokenAnnotationCommand.parse(transcript.text) {
+                        appliedSpokenCommandTranscriptIDs.insert(transcript.id)
+                        acceptSpokenCommand(command)
+                        lastSpokenCommandConfirmation = "Captured \(command.name.confirmationName)"
+                    }
+                }
+                displayTranscripts.append(transcript)
+            } catch {
+                if let captureJournal {
+                    let startMs = Int64((transcript.startSeconds * 1_000).rounded())
+                    let endMs = Int64((transcript.endSeconds * 1_000).rounded())
+                    let persisted = captureJournal.state.events.contains {
+                        $0.kind == .transcriptSegment && $0.text == transcript.text &&
+                            $0.metadata?[ScarecrowEventMetadataKey.rangeStartMilliseconds] == String(startMs) &&
+                            $0.metadata?[ScarecrowEventMetadataKey.rangeEndMilliseconds] == String(endMs)
+                    }
+                    if !persisted, startMs >= 0, endMs >= startMs {
+                        requireCaptureJournalRecovery(
+                            "transcript:\(startMs):\(endMs):\(Self.transcriptDigest(transcript.text))",
+                            sessionID: captureJournal.sessionID)
+                    }
+                }
+                captureNotice = ScarecrowCaptureNotice(.captureFailed(
+                    message: "A transcript update could not be saved. Audio recording continues."))
+            }
         }
+        liveTranscripts = displayTranscripts
+    }
+
+    private static func transcriptDigest(_ text: String) -> String {
+        SHA256.hash(data: Data(text.utf8)).prefix(8).map { String(format: "%02x", $0) }.joined()
     }
 
     private func acceptFinalTranscript(_ transcript: ScarecrowSpeechTranscript) {
@@ -83,6 +166,16 @@ extension ScarecrowiOSViewModel {
         }
     }
 
+    private func annotationAction(for name: ScarecrowSpokenAnnotationName) -> ScarecrowAnnotationAction? {
+        switch name {
+        case .speakers: return .speaker
+        case .context: return .context
+        case .task: return .task
+        case .note: return .note
+        case .title: return nil
+        }
+    }
+
     /// Opens a separate editor draft. A dismissed sheet never changes the
     /// capture event log; Done and terminal Stop are the only editor commits.
     public func beginAnnotationEditor(_ action: ScarecrowAnnotationAction) {
@@ -92,8 +185,11 @@ extension ScarecrowiOSViewModel {
 
     public func commitAnnotationEditor(_ action: ScarecrowAnnotationAction) {
         guard activeAnnotationEditor == action else { return }
-        setAnnotationValue(annotationEditorDraft, for: action)
-        acceptAnnotationValue(annotationEditorDraft, action: action)
+        let draft = annotationEditorDraft
+        if captureJournal == nil {
+            setAnnotationValue(draft, for: action)
+        }
+        guard acceptAnnotationValue(draft, action: action) else { return }
         activeAnnotationEditor = nil
     }
 
@@ -127,9 +223,27 @@ extension ScarecrowiOSViewModel {
         }
     }
 
-    private func acceptAnnotationValue(_ value: String, action: ScarecrowAnnotationAction) {
+    @discardableResult
+    private func acceptAnnotationValue(_ value: String, action: ScarecrowAnnotationAction) -> Bool {
         let normalized = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !normalized.isEmpty, acceptedAnnotationValues[action] != normalized else { return }
+        if let captureJournal {
+            do {
+                try captureJournal.recordManualChange(
+                    action: action, value: normalized, audioFrame: audioSampleFrameCount,
+                    timestamp: dateProvider())
+                let preservedDrafts = Set(ScarecrowAnnotationAction.allCases.filter { $0 != action })
+                restoreCaptureJournalPresentation(
+                    captureJournal.state,
+                    preservingAnnotationDrafts: preservedDrafts,
+                    preservingTitleDraft: true)
+                return true
+            } catch {
+                captureNotice = ScarecrowCaptureNotice(.captureFailed(
+                    message: "The annotation could not be saved. Try again."))
+                return false
+            }
+        }
+        guard !normalized.isEmpty, acceptedAnnotationValues[action] != normalized else { return true }
         acceptedAnnotationValues[action] = normalized
         switch action {
         case .speaker:
@@ -147,6 +261,7 @@ extension ScarecrowiOSViewModel {
             acceptedDetails = normalized
             acceptedCaptureEvents.append(.note(text: normalized, timestamp: dateProvider()))
         }
+        return true
     }
 
     private func commitOpenAnnotationDrafts() {
@@ -155,9 +270,21 @@ extension ScarecrowiOSViewModel {
         }
         let title = recordingName.trimmingCharacters(in: .whitespacesAndNewlines)
         if !title.isEmpty, acceptedTitle != title {
-            acceptedTitle = title
-            acceptedCaptureEvents.append(.context(
-                text: title, key: "recording_name", timestamp: dateProvider()))
+            if let captureJournal {
+                do {
+                    try captureJournal.recordTitleChange(title, audioFrame: audioSampleFrameCount, timestamp: dateProvider())
+                    restoreCaptureJournalPresentation(
+                        captureJournal.state,
+                        preservingAnnotationDrafts: Set(ScarecrowAnnotationAction.allCases))
+                } catch {
+                    captureNotice = ScarecrowCaptureNotice(.captureFailed(
+                        message: "The recording title could not be saved."))
+                }
+            } else {
+                acceptedTitle = title
+                acceptedCaptureEvents.append(.context(
+                    text: title, key: "recording_name", timestamp: dateProvider()))
+            }
         }
         for action in [.note, .context, .task, .speaker] as [ScarecrowAnnotationAction] {
             acceptAnnotationValue(annotationValue(for: action), action: action)
@@ -178,11 +305,19 @@ extension ScarecrowiOSViewModel {
         defer {
             if closingCaptureGeneration == generation { closingCaptureGeneration = nil; isClosingCapture = false }
         }
+        let sessionID = recordingURL.deletingPathExtension().lastPathComponent
+            .replacingOccurrences(of: "scarecrow-", with: "", options: .anchored)
         elapsedTickerTask?.cancel()
         elapsedTickerTask = nil
         commitOpenAnnotationDrafts()
-        let sessionID = recordingURL.deletingPathExtension().lastPathComponent
-            .replacingOccurrences(of: "scarecrow-", with: "", options: .anchored)
+        do {
+            try mergeDurableCaptureTransitions(from: recordingURL)
+            resolveCaptureJournalRecovery("capture-transitions", sessionID: sessionID)
+        } catch {
+            requireCaptureJournalRecovery("capture-transitions", sessionID: sessionID)
+            captureNotice = ScarecrowCaptureNotice(
+                .captureFailed(message: "Capture gap details could not be loaded: \(error.localizedDescription)"))
+        }
         let intent = ScarecrowCaptureEnrollmentIntent(
             sessionID: sessionID, createdAt: startedAt, audioURL: recordingURL,
             stage: .closing, eventsAsset: .init(events: [
@@ -209,11 +344,67 @@ extension ScarecrowiOSViewModel {
         if let transcripts = closeOutcome.transcripts {
             receiveTranscripts(transcripts, generation: generation, allowingFrozenCapture: true)
         }
+        do {
+            let closedFrameCount = closeOutcome.capturedSampleFrameCount ?? audioSampleFrameCount
+            try captureJournal?.recordAudioClosed(
+                frameCount: closedFrameCount,
+                uncovered: closeOutcome.audioCoverage?.uncoveredAudioRange.map { [$0] } ?? [])
+            if captureJournal?.state.isAudioClosed == true,
+               captureJournal?.state.capturedSampleFrameCount == closedFrameCount {
+                resolveCaptureJournalRecovery("audio-close", sessionID: sessionID)
+            } else {
+                requireCaptureJournalRecovery("audio-close", sessionID: sessionID)
+            }
+        } catch {
+            requireCaptureJournalRecovery("audio-close", sessionID: sessionID)
+            captureNotice = ScarecrowCaptureNotice(.captureFailed(
+                message: "Audio is closed, but recovery progress could not be saved."))
+        }
+        do {
+            try mergeDurableCaptureTransitions(from: recordingURL)
+            resolveCaptureJournalRecovery("capture-transitions", sessionID: sessionID)
+        } catch {
+            requireCaptureJournalRecovery("capture-transitions", sessionID: sessionID)
+            captureNotice = ScarecrowCaptureNotice(
+                .captureFailed(message: "Capture gap details could not be loaded: \(error.localizedDescription)"))
+        }
         let stoppedAt = dateProvider()
         elapsedSeconds = activeElapsedSeconds(at: stoppedAt)
         accumulatedActiveSeconds = elapsedSeconds
         activeSegmentStartedAt = nil
-        let events = makeEventsAsset(startedAt: startedAt, stoppedAt: stoppedAt, closeOutcome: closeOutcome)
+        var finalOutcome = closeOutcome
+        let closedFrameCount = closeOutcome.capturedSampleFrameCount ?? audioSampleFrameCount
+        if captureJournalRequiresRecovery(sessionID: sessionID) {
+            finalOutcome = .init(
+                microphone: .stopped,
+                audio: .durablyClosed,
+                speech: .incomplete(reason: "Accepted capture events need durable journal recovery."),
+                transcripts: closeOutcome.transcripts,
+                audioCoverage: .analyzerUnavailable(capturedAudioRange: .init(
+                    startSeconds: 0, endSeconds: Double(max(0, closedFrameCount)) / 16_000)),
+                preResumeCaptureOffsetSeconds: closeOutcome.preResumeCaptureOffsetSeconds,
+                capturedSampleFrameCount: closedFrameCount)
+        }
+        let events: ScarecrowEventsAsset
+        do {
+            events = try makeEventsAsset(
+                startedAt: startedAt, stoppedAt: stoppedAt, closeOutcome: finalOutcome,
+                journal: captureJournal)
+        } catch {
+            captureNotice = ScarecrowCaptureNotice(.captureFailed(
+                message: "Audio is saved locally. Transcript recovery is pending."))
+            finalOutcome = .init(
+                microphone: .stopped, audio: .durablyClosed,
+                speech: .incomplete(reason: "A verified transcript generation could not be loaded."),
+                transcripts: closeOutcome.transcripts,
+                audioCoverage: .analyzerUnavailable(capturedAudioRange: .init(
+                    startSeconds: 0,
+                    endSeconds: Double(closeOutcome.capturedSampleFrameCount ?? audioSampleFrameCount) / 16_000)),
+                capturedSampleFrameCount: closeOutcome.capturedSampleFrameCount ?? audioSampleFrameCount)
+            events = (try? makeEventsAsset(
+                startedAt: startedAt, stoppedAt: stoppedAt, closeOutcome: finalOutcome,
+                acceptedEvents: acceptedCaptureEvents)) ?? intent.eventsAsset
+        }
         // The immutable snapshot is complete. Release capture admission before
         // awaiting storage, so a pending save cannot own the next microphone.
         self.recordingURL = nil
@@ -221,57 +412,48 @@ extension ScarecrowiOSViewModel {
         isClosingCapture = false
         captureState = .idle
         do {
-            let finalized = try enrollment.finalize(intent, outcome: closeOutcome, eventsAsset: events)
-            pendingSaveCount = enrollment.pendingSaves.count
+            let finalized = try enrollment.finalize(intent, outcome: finalOutcome, eventsAsset: events)
+            updatePendingSaveCount()
             try await saveCapture(finalized)
+            try ScarecrowCaptureTransitionJournal(url: recordingURL.appendingPathExtension("continuity")).clear()
+            captureJournalRecoveryRequiredBySession[sessionID] = nil
+            schedulePendingSaveRecovery()
         } catch {
             showPendingSaveFailure(error)
         }
     }
 
-    func showPendingSaveFailure(_ error: Error) {
-        pendingSaveCount = enrollment.pendingSaves.count
-        pendingSaveError = "Recording could not be saved: \(error.localizedDescription)"
-    }
-
-    public func retryPendingSaves() async {
-        guard !isRetryingPendingSave else { return }
-        isRetryingPendingSave = true
-        defer { isRetryingPendingSave = false; pendingSaveCount = enrollment.pendingSaves.count }
-        for intent in enrollment.pendingSaves {
-            do { try await saveCapture(intent) } catch { showPendingSaveFailure(error) }
-        }
-    }
-
     func saveCapture(_ intent: ScarecrowCaptureEnrollmentIntent) async throws {
         let presentationGeneration = captureGeneration
+        let readyIntent = try await completeTranscriptForEnrollment(intent)
         var pendingDelivery: PendingUpload?
-        let enrolled = try await enrollment.enroll(intent, uploader: uploader) {
-            guard intent.speechFinalized else { return }
+        let enrolled = try await enrollment.enroll(readyIntent, uploader: uploader) {
+            guard readyIntent.speechFinalized else { return }
             // Package before retiring the exact intent. A source/read failure
             // remains a pending save that Retry can repair without microphone IO.
             let sourceURL: URL
             if self.uploader.canReleaseCaptureStaging {
-                sourceURL = try await self.uploader.recordingAssetURL(sessionID: intent.sessionID)
+                sourceURL = try await self.uploader.recordingAssetURL(sessionID: readyIntent.sessionID)
             } else {
-                sourceURL = intent.audioURL
+                sourceURL = readyIntent.audioURL
             }
             let data = try Data(contentsOf: sourceURL, options: .mappedIfSafe)
             let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-            pendingDelivery = .init(sessionID: intent.sessionID, createdAt: intent.createdAt,
+            pendingDelivery = .init(sessionID: readyIntent.sessionID, createdAt: readyIntent.createdAt,
                 audioURL: sourceURL,
-                manifestURL: intent.audioURL.deletingPathExtension().appendingPathExtension("json"),
+                manifestURL: readyIntent.audioURL.deletingPathExtension().appendingPathExtension("json"),
                 byteCount: Int64(data.count), audioSHA256: digest)
         }
         guard enrolled else { return }
-        pendingSaveCount = enrollment.pendingSaves.count
+        captureJournalRecoveryRequiredBySession[readyIntent.sessionID] = nil
+        updatePendingSaveCount()
         if pendingSaveCount == 0 { pendingSaveError = nil }
         await refreshRecordings()
-        guard intent.speechFinalized else {
+        guard readyIntent.speechFinalized else {
             if captureGeneration == presentationGeneration, captureState != .recording {
                 showDeliveryFailure(
-                    "Recording audio was saved locally, but transcription is incomplete: \(intent.speechFailure ?? "Speech finalization was not proven.")",
-                    sessionID: intent.sessionID, retry: false)
+                    "Recording audio was saved locally, but transcription is incomplete: \(readyIntent.speechFailure ?? "Speech finalization was not proven.")",
+                    sessionID: readyIntent.sessionID, retry: false)
             }
             return
         }
@@ -344,6 +526,8 @@ extension ScarecrowiOSViewModel {
     }
 
     func waitForScheduledPendingDelivery() async {
+        // Launch recovery schedules delivery only after restoring local saves.
+        await pendingSaveRecoveryTask?.value
         await pendingDeliveryTask?.value
     }
 

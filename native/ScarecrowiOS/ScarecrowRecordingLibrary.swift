@@ -113,11 +113,11 @@ public enum ScarecrowRecordingResolver {
 
 public actor ScarecrowRecordingLibrary {
     public let libraryDirectory: URL
-    private let outboxDirectory: URL?
-    private let durability: ScarecrowRecordingDurability
-    private var records: [String: ScarecrowRecordingLibraryRecord] = [:]
+    let outboxDirectory: URL?
+    let durability: ScarecrowRecordingDurability
+    var records: [String: ScarecrowRecordingLibraryRecord] = [:]
 
-    private var assetsDirectory: URL { libraryDirectory.appendingPathComponent("Assets", isDirectory: true) }
+    var assetsDirectory: URL { libraryDirectory.appendingPathComponent("Assets", isDirectory: true) }
     private var journalURL: URL { libraryDirectory.appendingPathComponent("recording_library.json") }
 
     public init(libraryDirectory: URL, migratingOutboxDirectory outboxDirectory: URL? = nil,
@@ -466,6 +466,12 @@ public actor ScarecrowRecordingLibrary {
 
     private func verifyPersistedAssets() throws {
         for (sessionID, var record) in records {
+            guard record.hasValidDerivedEventsFileName else {
+                record.quarantine(.metadataConflict)
+                record.isEventSidecarUnavailable = false
+                records[sessionID] = record
+                continue
+            }
             guard record.audioFileName == "audio.wav" else {
                 record.hasVerifiedIPhoneAsset = false
                 record.quarantine(.metadataConflict)
@@ -500,9 +506,13 @@ public actor ScarecrowRecordingLibrary {
         let record: ScarecrowRecordingLibraryRecord
     }
 
-    private func eventSidecarURL(for sessionID: String) -> URL {
-        assetsDirectory.appendingPathComponent(sessionID, isDirectory: true)
-            .appendingPathComponent("iphone_events.jsonl")
+    func eventSidecarURL(for sessionID: String) -> URL {
+        let recordDirectory = assetsDirectory.appendingPathComponent(sessionID, isDirectory: true)
+        if let record = records[sessionID], record.hasValidDerivedEventsFileName,
+           let relativeName = record.derivedEventsFileName {
+            return recordDirectory.appendingPathComponent(relativeName)
+        }
+        return recordDirectory.appendingPathComponent("iphone_events.jsonl")
     }
 
     private func attachEventSidecar(
@@ -515,11 +525,13 @@ public actor ScarecrowRecordingLibrary {
         let expectedCount = Int64(data.count)
         if record.hasExpectedEventSidecar {
             guard record.hasValidEventSidecarMetadata,
+                  record.hasValidDerivedEventsFileName,
                   record.eventsByteCount == expectedCount,
                   record.eventsSHA256 == digest else {
                 throw ScarecrowRecordingLibraryError.corruptAsset(sessionID)
             }
-            let existingURL = directory.appendingPathComponent("iphone_events.jsonl")
+            let existingURL = record.derivedEventsFileName.map(directory.appendingPathComponent)
+                ?? directory.appendingPathComponent("iphone_events.jsonl")
             guard Self.matchesExpectedEventSidecar(dataAt: existingURL, record: record) else {
                 record.isEventSidecarUnavailable = true
                 throw ScarecrowRecordingLibraryError.assetUnavailable(sessionID)
@@ -583,7 +595,7 @@ public actor ScarecrowRecordingLibrary {
         records[source.sessionID] = adopted
     }
 
-    private func saveJournal() throws {
+    func saveJournal() throws {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         encoder.dateEncodingStrategy = .iso8601
@@ -601,7 +613,7 @@ public actor ScarecrowRecordingLibrary {
         }
     }
 
-    private static func sha256(_ data: Data) -> String {
+    static func sha256(_ data: Data) -> String {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 
@@ -614,7 +626,7 @@ public actor ScarecrowRecordingLibrary {
         return matches(data: data, byteCount: byteCount, sha256: digest)
     }
 
-    private static func matches(data: Data, byteCount: Int64, sha256: String) -> Bool {
+    static func matches(data: Data, byteCount: Int64, sha256: String) -> Bool {
         Int64(data.count) == byteCount && Self.sha256(data) == sha256
     }
 

@@ -162,8 +162,8 @@ uv run --with textual python scripts/live_caption_prototype.py
 
 ### 2.0 output compatibility
 
-CLI/package **4.1.0** (tag `v4.1.0`, released 2026-11-20) identifies the repository release. The current Mac app version is **0.7.0**. iOS remains
-**0.1.0** and its native build number remains **1**. Canonical Mac install builds
+CLI/package **4.1.0** (tag `v4.1.0`, released 2026-11-20) identifies the repository release. The current Mac app version is **0.7.0**. iOS is
+**0.2.0** and its native build number is **2**. Canonical Mac install builds
 reserve monotonically increasing integer build numbers (`CURRENT_PROJECT_VERSION`,
 consuming the number on each build attempt) with persistent state in `.build/mac_build_number`. Install from the canonical
 checkout. Linked worktrees are rejected to prevent duplicate counters.
@@ -876,9 +876,10 @@ verified reveal the human code check is bounded by the two-minute window.
 
 The [saved-recording contract](docs/ios-mac-saved-recording-contract.md) defines
 UUID/manifest/source/receipt identities, immutable originals, revisioned document
-edit/export anchors, the initial-projection trust limit and later owner-attended
-fictional-clip qualification. Native/synthetic checks, installation, physical
-nearby transfer and owner acceptance require separate evidence.
+edit/export anchors, the initial-projection trust limit, end-to-end retry through
+exact Mac archive receipts, and owner-attended Batch A physical marker qualification
+(marked pending). Native/synthetic checks, installation, physical nearby transfer
+and owner acceptance require separate evidence.
 
 ### iOS foreground capture and transcription
 

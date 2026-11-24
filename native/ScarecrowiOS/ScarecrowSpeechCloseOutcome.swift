@@ -77,6 +77,8 @@ public struct ScarecrowSpeechCloseOutcome: Equatable, Sendable {
     /// This is measured at the audio-worker boundary, not inferred from
     /// transcript timing, which remains unavailable for that prefix.
     public let preResumeCaptureOffsetSeconds: Double?
+    /// Exact 16 kHz mono WAV frames closed by this recorder.
+    public let capturedSampleFrameCount: Int64?
 
     public init(
         microphone: MicrophoneAcknowledgement,
@@ -84,7 +86,8 @@ public struct ScarecrowSpeechCloseOutcome: Equatable, Sendable {
         speech: SpeechAcknowledgement,
         transcripts: [ScarecrowSpeechTranscript]? = nil,
         audioCoverage: ScarecrowSpeechAudioCoverage? = nil,
-        preResumeCaptureOffsetSeconds: Double? = nil
+        preResumeCaptureOffsetSeconds: Double? = nil,
+        capturedSampleFrameCount: Int64? = nil
     ) {
         self.microphone = microphone
         self.audio = audio
@@ -92,6 +95,7 @@ public struct ScarecrowSpeechCloseOutcome: Equatable, Sendable {
         self.transcripts = transcripts
         self.audioCoverage = audioCoverage
         self.preResumeCaptureOffsetSeconds = preResumeCaptureOffsetSeconds
+        self.capturedSampleFrameCount = capturedSampleFrameCount
     }
 
     public var isAudioProvenClosed: Bool {

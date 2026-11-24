@@ -1,9 +1,12 @@
 # iPhone → Mac saved-recording contract
 
-This foreground slice saves an iPhone recording locally and delivers it to the
-selected paired foreground Mac. It has no dependency on Batch B GPU/library work
-or Batch C routing. Native/synthetic validation and physical owner qualification
-are separate boundaries.
+Each recording starts from the iPhone app and keeps writing its WAV while the
+phone is locked or another app is in front. Audio capture continues independently
+of speech availability; saved audio can catch up on transcription later. Delivery
+uses the existing nearby-only outbox when the selected paired Mac app is in the
+foreground. The phone retains the WAV and timed events until it accepts the Mac's
+exact archive receipt. Native/synthetic validation and physical device
+qualification are separate boundaries.
 
 ## Source identity and delivery
 
@@ -63,6 +66,20 @@ never manufactures canonical manifests or treats the illustrative receipt as
 production importer output. Its standalone self-test precedes native execution.
 Child launches pin source-root interpreter/imports and synthetic scratch, bound
 output/time, terminate/reap children and verify production module file locations.
+
+## Batch A physical iPhone acceptance
+
+Status: pending. Use a synthetic track on a second device with spoken marker numbers at known times. Log the candidate commit, installed app version/build, iOS version, route, marker times and observed results. Use the same paired Mac throughout. Where the checklist calls for an interruption or force-quit, use a disposable test recording.
+
+| Run | Action | Passing observation |
+|---|---|---|
+| Immediate lock | Start, lock as soon as Record activates, play numbered markers, unlock and stop. Repeat at meeting length. | One recording ID and WAV. Markers before, during and after lock are audible in sequence with no unexplained gaps. |
+| App switching | Start, switch apps several times, lock and return. Repeat with on-device speech unavailable. | Audio advances, and capture and transcript status describe their own progress. Stop saves the WAV even when speech is behind. |
+| Interruption | Accept a test call during a marker sequence, end it, return and resume if offered. Repeat while manually paused. | The gap and recovery state are visible. The post-resume marker is audible. Manual pause survives a stale notification. |
+| Route change | Disconnect a headset during capture and reconnect during another marker. | Route changes are visible. The first marker on each working route is audible; a failed restart exposes Resume. |
+| Timing and commands | Speak a supported command once, add a manual annotation, and stop immediately after unlock. Compare transcript ranges with decoded 16 kHz WAV frames across all transitions. | Preserve the original events and command effect once. Record each marker's actual timing error and any drift; exclude documented microphone gaps from the audio timeline. |
+| Termination and retry | Terminate a separate active session, recover on relaunch, then interrupt catch-up and relaunch twice. | The original recording ID, durable audio prefix and manual events survive. Missing audio is shown. Progress resumes and output contains each final line and command once. |
+| Exact Mac receipt | Disconnect after the Mac archives a package and before the phone receives acknowledgement; reconnect and retry. | One Mac archive. Receipt session and manifest digest match the sent package, and WAV and event digests match the phone assets. Record the exact receipt evidence. |
 
 ## Later owner-attended qualification
 

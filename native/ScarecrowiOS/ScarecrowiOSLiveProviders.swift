@@ -49,6 +49,29 @@ public final class LiveScarecrowiOSAudioRecorder: ScarecrowiOSLiveAudioRecording
         set { speechEngine.onCaptureIssue = newValue }
     }
 
+    public var onCaptureTransition: (@Sendable (ScarecrowCaptureTransitionRecord) -> Void)? {
+        get { speechEngine.onCaptureTransition }
+        set { speechEngine.onCaptureTransition = newValue }
+    }
+
+    public var onModelState: (@Sendable (ScarecrowSpeechModelState) -> Void)? {
+        get { speechEngine.onModelState }
+        set { speechEngine.onModelState = newValue }
+    }
+
+    public var onAdvancingFrames: (@Sendable (Int64) -> Void)? {
+        get { speechEngine.onAdvancingFrames }
+        set { speechEngine.onAdvancingFrames = newValue }
+    }
+
+    public var currentAudioSampleFrame: Int64 { speechEngine.currentAudioSampleFrame }
+
+    public var lastAudioProgressAt: Date? { speechEngine.lastAudioProgressAt }
+
+    public func markBackgroundCaptureStalled(since date: Date) {
+        speechEngine.markBackgroundCaptureStalled(since: date)
+    }
+
     public init(url: URL) throws {
         speechEngine = ScarecrowSpeechEngine(url: url)
     }

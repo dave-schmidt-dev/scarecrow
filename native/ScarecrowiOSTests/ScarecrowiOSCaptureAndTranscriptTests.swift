@@ -121,7 +121,7 @@ extension ScarecrowiOSTests {
         XCTAssertEqual(model.progress?.message, "Transferred directly to the paired Mac")
     }
 
-    func testIncompleteSpeechStopCommitsAudioAndPermitsAnotherRecording() async throws {
+    func testIncompleteSpeechStopKeepsAudioPendingAndPermitsAnotherRecording() async throws {
         let directory = try makeRecoveryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
         let factory = IncompleteRecorderFactory()
@@ -149,15 +149,11 @@ extension ScarecrowiOSTests {
 
         let libraryRecords = try await uploader.recordingLibraryRecords()
         let records = try XCTUnwrap(libraryRecords)
-        let committed = try XCTUnwrap(records.first { $0.sessionID == sessionIDs[0] })
-        XCTAssertTrue(committed.isIncomplete)
+        XCTAssertFalse(records.contains { $0.sessionID == sessionIDs[0] },
+                       "Unverified speech must stay in the durable capture intent until catch-up completes.")
         XCTAssertEqual(model.captureState, .idle)
-        XCTAssertEqual(
-            model.deliveryState,
-            .failure(
-                sessionID: sessionIDs[0],
-                message: "Recording audio was saved locally, but transcription is incomplete: Analyzer unavailable"))
-        XCTAssertFalse(model.canRetry)
+        XCTAssertEqual(model.pendingSaveCount, 1)
+        XCTAssertTrue(model.pendingSaveError?.contains("Transcript recovery did not finish") == true)
 
         model.startRecording()
         XCTAssertEqual(model.captureState, .recording)

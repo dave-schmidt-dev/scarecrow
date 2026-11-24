@@ -9,6 +9,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 
 - Mac 0.7.0 adds audio import and transcript playback. Import a WAV, M4A or MP3 from the Mac recordings library for transcription, speaker identification and a summary.
 - Play audio from an open recording, skip 15 seconds, or click a transcript timestamp with a verified audio location.
+- iOS 0.2.0 adds saved-audio transcription recovery and shows microphone interruptions, recording gaps, and audio route changes during capture. Physical marker qualification remains pending owner execution.
 
 ### Fixed
 

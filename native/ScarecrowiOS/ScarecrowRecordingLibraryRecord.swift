@@ -25,6 +25,12 @@ public struct ScarecrowRecordingLibraryRecord: Codable, Equatable, Identifiable,
     public var eventsFileName: String?
     public var eventsByteCount: Int64?
     public var eventsSHA256: String?
+    /// Prior sidecar identity retained when a legacy row gets a derived revision.
+    public var originalEventsFileName: String?
+    public var originalEventsByteCount: Int64?
+    public var originalEventsSHA256: String?
+    /// Relative path of the active derived revision, if one was promoted.
+    public var derivedEventsFileName: String?
     public var displayTitle: String?
     public var details: String?
     public var hasVerifiedIPhoneAsset: Bool
@@ -48,6 +54,10 @@ public struct ScarecrowRecordingLibraryRecord: Codable, Equatable, Identifiable,
         eventsFileName: String? = nil,
         eventsByteCount: Int64? = nil,
         eventsSHA256: String? = nil,
+        originalEventsFileName: String? = nil,
+        originalEventsByteCount: Int64? = nil,
+        originalEventsSHA256: String? = nil,
+        derivedEventsFileName: String? = nil,
         displayTitle: String? = nil,
         details: String? = nil,
         hasVerifiedIPhoneAsset: Bool,
@@ -69,6 +79,10 @@ public struct ScarecrowRecordingLibraryRecord: Codable, Equatable, Identifiable,
         self.eventsFileName = eventsFileName
         self.eventsByteCount = eventsByteCount
         self.eventsSHA256 = eventsSHA256
+        self.originalEventsFileName = originalEventsFileName
+        self.originalEventsByteCount = originalEventsByteCount
+        self.originalEventsSHA256 = originalEventsSHA256
+        self.derivedEventsFileName = derivedEventsFileName
         self.displayTitle = displayTitle
         self.details = details
         self.hasVerifiedIPhoneAsset = hasVerifiedIPhoneAsset
@@ -85,6 +99,7 @@ public struct ScarecrowRecordingLibraryRecord: Codable, Equatable, Identifiable,
     private enum CodingKeys: String, CodingKey {
         case id, sessionID, createdAt, audioFileName, audioByteCount, audioSHA256
         case eventsFileName, eventsByteCount, eventsSHA256
+        case originalEventsFileName, originalEventsByteCount, originalEventsSHA256, derivedEventsFileName
         case displayTitle, details, hasVerifiedIPhoneAsset, hasVerifiedMacAsset
         case transferState, lastTransferError, isIncomplete, isQuarantined, quarantineReason
         case isEventSidecarUnavailable, updatedAt
@@ -101,6 +116,10 @@ public struct ScarecrowRecordingLibraryRecord: Codable, Equatable, Identifiable,
         eventsFileName = try container.decodeIfPresent(String.self, forKey: .eventsFileName)
         eventsByteCount = try container.decodeIfPresent(Int64.self, forKey: .eventsByteCount)
         eventsSHA256 = try container.decodeIfPresent(String.self, forKey: .eventsSHA256)
+        originalEventsFileName = try container.decodeIfPresent(String.self, forKey: .originalEventsFileName)
+        originalEventsByteCount = try container.decodeIfPresent(Int64.self, forKey: .originalEventsByteCount)
+        originalEventsSHA256 = try container.decodeIfPresent(String.self, forKey: .originalEventsSHA256)
+        derivedEventsFileName = try container.decodeIfPresent(String.self, forKey: .derivedEventsFileName)
         displayTitle = try container.decodeIfPresent(String.self, forKey: .displayTitle)
         details = try container.decodeIfPresent(String.self, forKey: .details)
         hasVerifiedIPhoneAsset = try container.decode(Bool.self, forKey: .hasVerifiedIPhoneAsset)
@@ -118,5 +137,10 @@ public struct ScarecrowRecordingLibraryRecord: Codable, Equatable, Identifiable,
     mutating func quarantine(_ reason: ScarecrowRecordingQuarantineReason) {
         isQuarantined = true
         quarantineReason = reason
+    }
+
+    var hasValidDerivedEventsFileName: Bool {
+        guard let derivedEventsFileName else { return true }
+        return derivedEventsFileName == "RecoveryRevisions/recovered-\(audioSHA256).jsonl"
     }
 }

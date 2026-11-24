@@ -11,6 +11,14 @@ public enum ScarecrowSpeechCaptureIssue: Equatable, Sendable {
     case captureFailed(message: String)
     /// Live transcription is unavailable; audio keeps recording.
     case transcriptionUnavailable(message: String)
+    /// Capture lost microphone access during an interruption and needs Resume.
+    case captureInterrupted
+    /// The microphone returned and recording resumed automatically.
+    case captureResumed
+    /// Automatic microphone recovery failed but the WAV remains open.
+    case resumeRequired(message: String)
+    /// A transition record could not be written to the local journal.
+    case transitionJournalFailed(message: String)
     /// The input tap rejected buffers that held audio (running total).
     case audioDropped(count: Int)
 }
@@ -20,7 +28,7 @@ public enum ScarecrowSpeechCaptureIssue: Equatable, Sendable {
 public struct ScarecrowCaptureNotice: Equatable, Sendable {
     public let title: String
     public let detail: String
-    /// A stopped microphone outranks a transcript or dropped-audio notice.
+    /// Higher-priority capture failures must not be hidden by Resume guidance.
     let rank: Int
 
     public init(_ issue: ScarecrowSpeechCaptureIssue) {
@@ -28,11 +36,27 @@ public struct ScarecrowCaptureNotice: Equatable, Sendable {
         case let .captureFailed(message):
             title = "Audio stopped recording"
             detail = "\(Self.sentence(message)) Tap Stop to save what was captured."
-            rank = 2
+            rank = 4
         case let .transcriptionUnavailable(message):
             title = "Live transcript unavailable"
             detail = "\(Self.sentence(message)) Audio is still recording."
             rank = 1
+        case .captureInterrupted:
+            title = "Recording paused by interruption"
+            detail = "Your audio so far is saved. Tap Resume when microphone access returns."
+            rank = 2
+        case .captureResumed:
+            title = "Recording resumed"
+            detail = "Audio capture has resumed."
+            rank = 1
+        case let .resumeRequired(message):
+            title = "Microphone needs Resume"
+            detail = "\(Self.sentence(message)) Your saved audio is still available."
+            rank = 3
+        case let .transitionJournalFailed(message):
+            title = "Capture gap details could not be saved"
+            detail = Self.sentence(message)
+            rank = 5
         case let .audioDropped(count):
             title = "Some audio was dropped"
             detail = count == 1
