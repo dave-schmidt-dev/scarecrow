@@ -38,11 +38,13 @@ final class ScarecrowRecordingDetailViewModel: ObservableObject {
     @Published var isSideBySide = false
     @Published var selectedTab = "Transcript"
     @Published var row: ScarecrowMacRecordingRow?
+    @Published var transcriptCopyStatusMessage: String?
     @Published var document: ScarecrowRecordingDocument? {
         didSet {
             if oldValue?.sessionID != document?.sessionID || oldValue?.revision != document?.revision
                 || oldValue?.sourceSHA256 != document?.sourceSHA256 || oldValue?.inputDigest != document?.inputDigest
                 || oldValue?.projectionDigest != document?.projectionDigest {
+                transcriptCopyStatusMessage = nil
                 richTranscript.invalidate()
                 exportModel?.navigationChanged()
                 reportModel?.navigationChanged()
@@ -230,6 +232,7 @@ final class ScarecrowRecordingDetailViewModel: ObservableObject {
     }
 
     func select(_ row: ScarecrowMacRecordingRow?) async {
+        transcriptCopyStatusMessage = nil
         reportModel?.navigationChanged()
         guard await sealInlineBeforeSelecting(row) else { return }
         if let old = self.row { drafts[draftKey(old.canonicalDirectoryName)] = draft }

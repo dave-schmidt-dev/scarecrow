@@ -9,10 +9,12 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 
 - Mac 0.7.0 adds audio import and transcript playback. Import a WAV, M4A or MP3 from the Mac recordings library for transcription, speaker identification and a summary.
 - Play audio from an open recording, skip 15 seconds, or click a transcript timestamp with a verified audio location.
+- Mac 0.7.1 adds one-click transcript copying in recording details. Export can also copy formatted text or open the system share picker directly.
 - iOS 0.2.0 adds saved-audio transcription recovery and shows microphone interruptions, recording gaps, and audio route changes during capture. Physical marker qualification remains pending owner execution.
 
 ### Fixed
 
+- Change history opens immediately and shows the latest edit first, even on long transcripts.
 - Stop hands timed-out speech work to saved audio when its exact range is durable. Gap replay saves each 30-second slice and its retry state, resumes after relaunch, and yields when a new capture starts. Summary generation waits until archived slices finish. Truly unarchived speech gets an explicit incomplete-audio notice; missing range capacity and oversized recovered text keep the summary blocked. Recovered speech appears once in time order in Recordings and summary input, while the original transcript journal stays unchanged.
 
 ## [4.1.0] - 2026-11-20

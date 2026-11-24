@@ -34,8 +34,8 @@ struct ScarecrowRecordingExportSheet: View {
             }
             if model.isPending {
                 HStack {
-                    ProgressView("Preparing export…")
-                    Button("Cancel") { model.cancel() }
+                    ProgressView(model.isCancelling ? "Finishing cancellation…" : "Preparing export…")
+                    if !model.isCancelling { Button("Cancel") { model.cancel() } }
                 }.accessibilityIdentifier("scarecrow.export.pending")
             }
             if let artifact = model.artifact {
@@ -50,40 +50,71 @@ struct ScarecrowRecordingExportSheet: View {
             }
             if let status = model.statusMessage { Text(status).scarecrowFont(.caption) }
             HStack {
-                Button(model.artifact == nil ? "Prepare Export" : "Regenerate") { model.prepare(row: row, document: document) }
-                    .disabled(model.isBusy || ([.srt, .vtt].contains(model.options.format) && Self.subtitleUnavailableReason(document) != nil))
-                    .accessibilityIdentifier("scarecrow.export.prepare")
+                if model.artifact != nil {
+                    Button("Regenerate") { model.prepare(row: row, document: document) }
+                        .disabled(model.isBusy || ([.srt, .vtt].contains(model.options.format) && Self.subtitleUnavailableReason(document) != nil))
+                        .accessibilityIdentifier("scarecrow.export.regenerate")
+                } else if !model.isPending {
+                    Button("Retry Export") { model.prepare(row: row, document: document) }
+                        .disabled(model.isBusy || ([.srt, .vtt].contains(model.options.format) && Self.subtitleUnavailableReason(document) != nil))
+                        .accessibilityIdentifier("scarecrow.export.retry")
+                }
                 Spacer()
                 Button("Done") { dismiss() }
             }
-            HStack {
-                Button("Save a Copy…", systemImage: "square.and.arrow.down") {
-                    let name = "recording.\(model.options.format.rawValue)"
-                    model.chooseAndSave { await Self.chooseDestination(defaultName: name) }
-                }.accessibilityIdentifier("scarecrow.export.save")
-                Button("Reveal", systemImage: "folder") {
-                    Task {
-                        if let url = await model.perform(.reveal)?.value {
-                            NSWorkspace.shared.activateFileViewerSelecting([url])
-                        }
-                    }
-                }.accessibilityIdentifier("scarecrow.export.reveal")
-                Button("Share", systemImage: "square.and.arrow.up") { model.perform(.share) }
-                    .accessibilityIdentifier("scarecrow.export.share")
-            }.disabled(model.artifact == nil || model.isBusy)
+            ViewThatFits(in: .horizontal) {
+                HStack { saveAction; revealAction; copyAction; shareAction }
+                VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
+                    HStack { saveAction; revealAction }
+                    HStack { copyAction; shareAction }
+                }
+            }
+            .disabled(model.artifact == nil || model.isBusy)
         }
         .buttonStyle(ScarecrowMacActionButtonStyle())
         .padding(24).frame(minWidth: 420)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("scarecrow.export.sheet")
         .onDisappear { model.navigationChanged() }
-        .sheet(item: $model.sharedArtifact) { _ in
-            VStack(spacing: ScarecrowDesign.Spacing.m) {
-                if let url = model.sharedURL {
-                    ShareLink(item: url) { Label("Open Share Sheet", systemImage: "square.and.arrow.up") }
+        .task(id: model.options) {
+            guard model.artifact == nil, !model.isPending, !model.isBusy,
+                  !([.srt, .vtt].contains(model.options.format) && Self.subtitleUnavailableReason(document) != nil) else { return }
+            model.prepare(row: row, document: document)
+        }
+    }
+
+    private var saveAction: some View {
+        Button("Save a Copy…", systemImage: "square.and.arrow.down") {
+            let name = "recording.\(model.options.format.rawValue)"
+            model.chooseAndSave { await Self.chooseDestination(defaultName: name) }
+        }.accessibilityIdentifier("scarecrow.export.save")
+    }
+
+    private var revealAction: some View {
+        Button("Reveal", systemImage: "folder") {
+            Task {
+                if let url = await model.perform(.reveal)?.value {
+                    NSWorkspace.shared.activateFileViewerSelecting([url])
                 }
-                Button("Done") { model.sharedArtifact = nil }
-            }.padding(24).buttonStyle(ScarecrowMacActionButtonStyle())
+            }
+        }.accessibilityIdentifier("scarecrow.export.reveal")
+    }
+
+    private var copyAction: some View {
+        Button("Copy", systemImage: "doc.on.doc") { model.copy(recordingID: row.canonicalDirectoryName) }
+            .disabled(model.artifact == nil || model.isBusy)
+            .accessibilityIdentifier("scarecrow.export.copy")
+    }
+
+    @ViewBuilder private var shareAction: some View {
+        if let text = model.shareText {
+            ShareLink(item: text) { Label("Share", systemImage: "square.and.arrow.up") }
+                .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .accessibilityIdentifier("scarecrow.export.share")
+        } else {
+            Button("Share", systemImage: "square.and.arrow.up") { }
+                .disabled(true)
+                .accessibilityIdentifier("scarecrow.export.share")
         }
     }
 

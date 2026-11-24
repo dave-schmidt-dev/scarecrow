@@ -89,6 +89,14 @@ struct ScarecrowRecordingDetailView: View {
                 HStack { navigation; Spacer(); actions }
                 VStack(alignment: .leading) { navigation; actions }
             }
+            if showsHistory, let document = detail.document {
+                ScarecrowRecordingChangeHistory(document: document)
+            }
+            if let status = detail.transcriptCopyStatusMessage {
+                Text(status).scarecrowFont(.caption)
+                    .foregroundStyle(status.contains("could not") ? Color.scarecrowError : Color.scarecrowTextSecondary)
+                    .accessibilityIdentifier("scarecrow.recording.copyTranscript.status")
+            }
             if let row = detail.row {
                 Text(row.displayTitle ?? row.recordedAt.formatted(date: .abbreviated, time: .shortened)).scarecrowFont(.title2)
                 Text(row.canonicalDirectoryName).scarecrowFont(.caption.monospaced()).foregroundStyle(Color.scarecrowTextMuted)
@@ -222,18 +230,6 @@ struct ScarecrowRecordingDetailView: View {
                      .scrollPosition(id: readingAnchor ?? $richTranscriptAnchor, anchor: .top)
                     transcriptExtras(document)
                 }
-                if showsHistory {
-                    VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
-                        Text("Change history").scarecrowFont(.headline)
-                        if !document.historyComplete { Text("History is incomplete and read-only for this reader.") }
-                        else if let metadata = document.historyMetadata {
-                            ScarecrowRecordingHistoryHorizonView(metadata: metadata)
-                        } else if document.history.isEmpty { Text("No saved changes.") }
-                        ForEach(document.history, id: \.revision) { entry in
-                            Text("Revision \(entry.revision) · \(entry.action) · \(entry.timestamp.formatted())").scarecrowFont(.caption)
-                        }
-                    }
-                }
             } else if !detail.isLoading {
                 Text("Verified recording text is unavailable.").foregroundStyle(Color.scarecrowTextSecondary)
                 if let summary = detail.sourceSummary {
@@ -352,14 +348,52 @@ struct ScarecrowRecordingDetailView: View {
     }
 
     private var actions: some View {
-        HStack {
-            Button("Reload") { if let row = detail.row { Task { await detail.select(row) } } }
-                .disabled(detail.isLoading || detail.isSaving)
-            Button("Change history") { showsHistory.toggle() }
-            Button("Export…") { showsExport = true }.disabled(!detail.canExport || detail.exportModel == nil)
-            Button("Create Report…") { showsReport = true }.disabled(!detail.canExport || detail.reportModel == nil)
-            ScarecrowRecordingInlineUndoControl(detail: detail)
-        }.buttonStyle(ScarecrowMacActionButtonStyle())
+        ViewThatFits(in: .horizontal) {
+            HStack { reloadAction; historyAction; copyTranscriptAction; exportAction; reportAction; undoAction }
+            VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
+                HStack { reloadAction; historyAction; copyTranscriptAction }
+                HStack { exportAction; reportAction; undoAction }
+            }
+            VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
+                HStack { reloadAction; historyAction }
+                HStack { copyTranscriptAction; exportAction }
+                HStack { reportAction; undoAction }
+            }
+        }
+        .buttonStyle(ScarecrowMacActionButtonStyle())
+    }
+
+    private var reloadAction: some View {
+        Button("Reload") { if let row = detail.row { Task { await detail.select(row) } } }
+            .disabled(detail.isLoading || detail.isSaving)
+    }
+
+    private var historyAction: some View {
+        Button(showsHistory ? "Hide history" : "Change history") { showsHistory.toggle() }
+            .disabled(detail.document == nil)
+            .accessibilityIdentifier("scarecrow.recording.history.open")
+    }
+
+    @ViewBuilder private var copyTranscriptAction: some View {
+        if let row = detail.row {
+            Button("Copy Transcript", systemImage: "doc.on.doc") {
+                detail.copyTranscript(recordingID: row.canonicalDirectoryName)
+            }
+            .disabled(!detail.canCopyTranscript)
+            .accessibilityIdentifier("scarecrow.recording.copyTranscript")
+        }
+    }
+
+    private var exportAction: some View {
+        Button("Export…") { showsExport = true }.disabled(!detail.canExport || detail.exportModel == nil)
+    }
+
+    private var reportAction: some View {
+        Button("Create Report…") { showsReport = true }.disabled(!detail.canExport || detail.reportModel == nil)
+    }
+
+    private var undoAction: some View {
+        ScarecrowRecordingInlineUndoControl(detail: detail)
     }
     @ViewBuilder
     private var archivedParticipants: some View {

@@ -82,6 +82,7 @@ final class ScarecrowRecordingExportTests: XCTestCase {
         bridge.release()
         await settle(model)
         XCTAssertEqual(model.artifact?.warnings, ["selected_summary_stale"])
+        XCTAssertEqual(model.shareText, String(data: fixture.data, encoding: .utf8))
         XCTAssertTrue(ScarecrowRecordingExportSheet.warningText("selected_summary_stale").contains("out of date"))
         XCTAssertNil(model.errorMessage)
     }
@@ -118,7 +119,7 @@ final class ScarecrowRecordingExportTests: XCTestCase {
             bridge.release()
             await settle(model)
             XCTAssertNil(model.artifact)
-            XCTAssertNil(model.sharedArtifact)
+            XCTAssertNil(model.shareText)
         }
     }
 
@@ -214,17 +215,76 @@ final class ScarecrowRecordingExportTests: XCTestCase {
         XCTAssertEqual(try fixture.artifact().verifiedBytes(), fixture.data)
     }
 
-    func testTrashFenceDrainsActualHeldCanonicalReadAndShareUsesOwnedTemporaryCopy() async throws {
+    func testClipboardCopyFailureAndStaleRecordingLeaveExistingPasteboardUntouched() async throws {
         let fixture = try fixture()
         let bridge = ExportFixtureBridge(); bridge.payload = try fixture.receipt()
         let model = model(fixture, bridge: bridge)
         model.prepare(row: fixture.row, document: fixture.document)
         await settle(model)
-        let preparedShare = await model.perform(.share)?.value
-        let shared = try XCTUnwrap(preparedShare)
-        XCTAssertNotEqual(shared, try fixture.artifact().fileURL)
-        XCTAssertEqual(try Data(contentsOf: shared), fixture.data)
-        model.sharedArtifact = nil
+        let pasteboard = NSPasteboard(name: .init("scarecrow-export-copy-failure-\(UUID().uuidString)"))
+        addTeardownBlock { pasteboard.releaseGlobally() }
+        pasteboard.clearContents()
+        XCTAssertTrue(pasteboard.writeObjects(["Prior clipboard text" as NSString]))
+        var staleWrite = false
+        model.writeClipboard = { _ in staleWrite = true; return true }
+        model.copy(recordingID: "different-recording")
+        await settle(model)
+        XCTAssertFalse(staleWrite)
+        XCTAssertEqual(pasteboard.string(forType: .string), "Prior clipboard text")
+        XCTAssertNil(model.errorMessage)
+
+        model.writeClipboard = { _ in false }
+        model.copy(recordingID: fixture.row.canonicalDirectoryName)
+        await settle(model)
+        XCTAssertTrue(model.errorMessage?.contains("could not be copied") == true)
+        XCTAssertEqual(pasteboard.string(forType: .string), "Prior clipboard text")
+    }
+
+    func testCancelledClipboardReadDoesNotReplaceExistingPasteboardText() async throws {
+        let fixture = try fixture()
+        let bridge = ExportFixtureBridge(); bridge.payload = try fixture.receipt()
+        let model = model(fixture, bridge: bridge)
+        model.prepare(row: fixture.row, document: fixture.document)
+        await settle(model)
+        let pasteboard = NSPasteboard(name: .init("scarecrow-export-copy-cancel-\(UUID().uuidString)"))
+        addTeardownBlock { pasteboard.releaseGlobally() }
+        pasteboard.clearContents()
+        XCTAssertTrue(pasteboard.writeObjects(["Prior clipboard text" as NSString]))
+        model.writeClipboard = { ScarecrowClipboardTextWriter.write($0, to: pasteboard) }
+        let entered = expectation(description: "Verified canonical copy read held after first chunk")
+        let releaseRead = DispatchSemaphore(value: 0)
+        model.readArtifact = { artifact in
+            try artifact.verifiedBytes {
+                entered.fulfill()
+                guard releaseRead.wait(timeout: .now() + 3) == .success else { throw CancellationError() }
+            }
+        }
+        let operation = try XCTUnwrap(model.perform(.copy, expectedRecordingID: fixture.row.canonicalDirectoryName))
+        await fulfillment(of: [entered], timeout: 2)
+        model.cancel()
+        XCTAssertTrue(model.isPending)
+        releaseRead.signal()
+        let result = await operation.value
+        XCTAssertNil(result)
+        await settle(model)
+        XCTAssertEqual(pasteboard.string(forType: .string), "Prior clipboard text")
+        XCTAssertFalse(model.isBusy)
+    }
+
+    func testClipboardCopyUsesVerifiedCanonicalTextAndTrashFenceDrainsHeldRead() async throws {
+        let fixture = try fixture()
+        let bridge = ExportFixtureBridge(); bridge.payload = try fixture.receipt()
+        let model = model(fixture, bridge: bridge)
+        model.prepare(row: fixture.row, document: fixture.document)
+        await settle(model)
+        let pasteboard = NSPasteboard(name: .init("scarecrow-export-copy-\(UUID().uuidString)"))
+        addTeardownBlock { pasteboard.releaseGlobally() }
+        model.writeClipboard = { ScarecrowClipboardTextWriter.write($0, to: pasteboard) }
+        model.copy(recordingID: fixture.row.canonicalDirectoryName)
+        await settle(model)
+        XCTAssertEqual(pasteboard.string(forType: .string), String(data: fixture.data, encoding: .utf8))
+        XCTAssertEqual(model.statusMessage, "Export copied.")
+        XCTAssertNil(model.errorMessage)
         let entered = expectation(description: "Canonical descriptor held across fence")
         let unblock = DispatchSemaphore(value: 0)
         model.readArtifact = { artifact in try artifact.verifiedBytes {

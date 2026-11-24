@@ -111,10 +111,39 @@ def test_detail_mutation_receipts_drafts_and_snapshot_rendering_are_connected():
     export_model = (
         MAC / "ViewModels/ScarecrowRecordingExportViewModel.swift"
     ).read_text()
+    transcript_clipboard = (
+        MAC / "ViewModels/ScarecrowRecordingDetailViewModel+TranscriptClipboard.swift"
+    ).read_text()
+    clipboard_writer = (MAC / "Services/ScarecrowClipboardTextWriter.swift").read_text()
     assert "ScarecrowRecordingExportSheet(model: model" in view
     assert "detail.exportText(to: url)" not in view
     assert "model.prepare(row: row, document: document)" in export_sheet
     assert "model.chooseAndSave" in export_sheet
+    assert 'Button("Copy Transcript"' in view
+    assert "detail.copyTranscript(recordingID: row.canonicalDirectoryName)" in view
+    assert "scarecrow.recording.copyTranscript.status" in view
+    assert "ScarecrowTranscriptTimelineItem.merge(" in transcript_clipboard
+    assert "document.speakerSplitParts(for: entry)" in transcript_clipboard
+    assert (
+        "ScarecrowClipboardTextWriter.write(text, to: .general)" in transcript_clipboard
+    )
+    assert "ScarecrowClipboardTextWriter.write(text, to: .general)" in export_model
+    assert "pasteboard.clearContents()" in clipboard_writer
+    assert "pasteboard.setString(text, forType: .string)" in clipboard_writer
+    assert clipboard_writer.index("guard !text.trimming") < clipboard_writer.index(
+        "pasteboard.clearContents()"
+    )
+    assert "model.copy(recordingID: row.canonicalDirectoryName)" in export_sheet
+    assert "ShareLink(item: text)" in export_sheet
+    assert "Open Share Sheet" not in export_sheet
+    assert ".task(id: model.options)" in export_sheet
+    assert 'Button("Retry Export")' in export_sheet
+    assert "model.isCancelling" in export_sheet
+    assert "String(data: bytes, encoding: .utf8)" in export_model
+    assert (
+        "expectedRecordingID == nil || "
+        "artifact.selection.recordingID == expectedRecordingID" in export_model
+    )
     assert 'name: "recording_export"' in export_model
     assert "ScarecrowRecordingExportArtifact.decode" in export_model
     assert "artifact.verifiedBytes()" not in model

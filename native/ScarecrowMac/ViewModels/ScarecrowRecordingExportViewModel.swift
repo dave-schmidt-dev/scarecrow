@@ -24,13 +24,13 @@ public final class ScarecrowRecordingExportViewModel: ObservableObject {
         didSet { if options != oldValue { navigationChanged() } }
     }
     @Published public private(set) var artifact: ScarecrowRecordingExportArtifact?
-    @Published public var sharedArtifact: ScarecrowRecordingExportArtifact? {
-        didSet { if sharedArtifact == nil { clearSharedCopy() } }
-    }
-    @Published public private(set) var sharedURL: URL?
-    private var ownedShareCopy: ScarecrowOwnedShareCopy?
+    @Published public private(set) var shareText: String?
     @Published public private(set) var statusMessage: String?
+    var writeClipboard: @MainActor (String) -> Bool = { text in
+        ScarecrowClipboardTextWriter.write(text, to: .general)
+    }
     public var isBusy: Bool { Self.busy.value != nil }
+    public var isCancelling: Bool { isPending && requestID == nil }
     private let export: Export
     private let discard: @Sendable (Payload) async -> Void
 
@@ -123,11 +123,14 @@ public final class ScarecrowRecordingExportViewModel: ObservableObject {
                     response.error ?? "Export failed", code: response.errorCode) }
                 let result = try ScarecrowRecordingExportArtifact.decode(response.payloadDictionary,
                     selection: selection, options: selectedOptions)
-                try await Task.detached { _ = try result.verifiedBytes() }.value
+                let bytes = try await Task.detached { try result.verifiedBytes() }.value
+                guard let text = String(data: bytes, encoding: .utf8) else {
+                    throw ScarecrowBridgeClientError.invalidFrame
+                }
                 guard let self, requestID == id, options == selectedOptions, !Task.isCancelled else {
                     self?.drained(id); return
                 }
-                artifact = result; statusMessage = "Export ready."
+                artifact = result; shareText = text; statusMessage = "Export ready."
                 drained(id); requestID = nil
             } catch {
                 guard let self else { return }
@@ -140,7 +143,10 @@ public final class ScarecrowRecordingExportViewModel: ObservableObject {
         }
     }
 
-    public enum ArtifactAction: Sendable { case save(URL), reveal, share }
+    public enum ArtifactAction: Sendable {
+        case save(URL), reveal, copy
+        fileprivate var isCopy: Bool { if case .copy = self { true } else { false } }
+    }
 
     /// Nil is a cancelled save panel: no destination is opened and no action is admitted.
     public func saveCopy(to destination: URL?) {
@@ -181,8 +187,8 @@ public final class ScarecrowRecordingExportViewModel: ObservableObject {
     }
 
     private static func execute(_ artifact: ScarecrowRecordingExportArtifact, action: ArtifactAction,
-                                read: @escaping @Sendable (ScarecrowRecordingExportArtifact) throws -> Data) async throws -> (url: URL, share: ScarecrowOwnedShareCopy?) {
-        let worker = Task.detached {
+                                read: @escaping @Sendable (ScarecrowRecordingExportArtifact) throws -> Data) async throws -> (url: URL?, text: String?) {
+        let worker = Task.detached { () throws -> (url: URL?, text: String?) in
             let lease = try ScarecrowRecordingArchiveOperations.beginRead(
                 root: artifact.selection.root, recordingID: artifact.selection.recordingID)
             defer { lease.close() }
@@ -194,21 +200,31 @@ public final class ScarecrowRecordingExportViewModel: ObservableObject {
                 if destination.standardizedFileURL != artifact.fileURL.standardizedFileURL {
                     try data.write(to: destination, options: .atomic)
                 }
-                return (url: destination, share: nil as ScarecrowOwnedShareCopy?)
+                return (url: destination, text: nil)
             }
-            if case .share = action {
-                let copy = try ScarecrowOwnedShareCopy.make(data: data, format: artifact.options.format.rawValue)
-                return (url: copy.url, share: copy)
+            if case .copy = action {
+                guard let text = String(data: data, encoding: .utf8) else {
+                    throw ScarecrowBridgeClientError.invalidFrame
+                }
+                guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    throw ScarecrowBridgeClientError.invalidFrame
+                }
+                return (url: nil, text: text)
             }
-            return (url: artifact.fileURL, share: nil as ScarecrowOwnedShareCopy?)
+            return (url: artifact.fileURL, text: nil)
         }
         return try await withTaskCancellationHandler { try await worker.value } onCancel: { worker.cancel() }
     }
 
+    public func copy(recordingID: String) {
+        guard artifact?.selection.recordingID == recordingID else { return }
+        perform(.copy, expectedRecordingID: recordingID)
+    }
+
     @discardableResult
-    public func perform(_ action: ArtifactAction) -> Task<URL?, Never>? {
+    public func perform(_ action: ArtifactAction, expectedRecordingID: String? = nil) -> Task<URL?, Never>? {
         guard !isPending, let artifact, artifact.options == options else { return nil }
-        if case .share = action, sharedArtifact != nil { return nil }
+        guard expectedRecordingID == nil || artifact.selection.recordingID == expectedRecordingID else { return nil }
         let id = UUID()
         errorRecordingID = nil
         guard acquire(id) else { return nil }
@@ -219,21 +235,28 @@ public final class ScarecrowRecordingExportViewModel: ObservableObject {
             defer { if Self.busy.value == id { Self.busy.send(nil) } }
             do {
                 let result = try await Self.execute(artifact, action: action, read: read)
-                guard let self, requestID == id, self.artifact == artifact, !Task.isCancelled else {
-                    if let owned = result.share { await Task.detached { owned.remove() }.value }
+                guard let self, requestID == id, self.artifact == artifact,
+                      expectedRecordingID == nil || artifact.selection.recordingID == expectedRecordingID,
+                      !Task.isCancelled else {
                     self?.drained(id); return nil
                 }
-                if case .share = action {
-                    clearSharedCopy(); ownedShareCopy = result.share; sharedURL = result.url; sharedArtifact = artifact
+                if action.isCopy {
+                    guard let text = result.text, writeClipboard(text) else {
+                        throw ScarecrowBridgeClientError.unavailable("The clipboard did not accept the text.")
+                    }
+                    statusMessage = "Export copied."
+                } else {
+                    statusMessage = "Export ready."
                 }
-                statusMessage = "Export ready."
                 drained(id); requestID = nil
                 return result.url
             } catch {
                 guard let self else { return nil }
                 if requestID == id {
                     errorRecordingID = nil
-                    errorMessage = "Export action failed. \(error.localizedDescription)"
+                    errorMessage = action.isCopy
+                        ? "Export could not be copied. \(error.localizedDescription)"
+                        : "Export action failed. \(error.localizedDescription)"
                 }
                 drained(id); requestID = nil
                 return nil
@@ -257,18 +280,10 @@ public final class ScarecrowRecordingExportViewModel: ObservableObject {
         release(id); pendingRecordingID = nil; inFlightID = nil; task = nil
     }
 
-    private func clearSharedCopy() {
-        sharedURL = nil
-        if let owned = ownedShareCopy { Task.detached { owned.remove() } }
-        ownedShareCopy = nil
-    }
-    deinit {
-        task?.cancel()
-        if let owned = ownedShareCopy { Task.detached { owned.remove() } }
-    }
+    deinit { task?.cancel() }
 
     public func navigationChanged() {
-        cancel(); payload = nil; artifact = nil; sharedArtifact = nil; statusMessage = nil; errorMessage = nil; errorRecordingID = nil
+        cancel(); payload = nil; artifact = nil; shareText = nil; statusMessage = nil; errorMessage = nil; errorRecordingID = nil
     }
 }
 
@@ -425,35 +440,5 @@ public struct ScarecrowRecordingExportArtifact: Identifiable, Equatable, Sendabl
             throw ScarecrowBridgeClientError.invalidFrame
         }
         return data
-    }
-}
-
-
-private struct ScarecrowOwnedShareCopy: Sendable {
-    let url: URL
-    let directory: URL
-    let identity: ScarecrowRecordingArchiveOperations.Identity
-    static func make(data: Data, format: String) throws -> Self {
-        let root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
-            .appendingPathComponent("ScarecrowDocumentShare", isDirectory: true)
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        guard ScarecrowMacRecordingAudioInventory.directory(root) else { throw CocoaError(.fileWriteInvalidFileName) }
-        let directory = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        guard mkdir(directory.path, S_IRWXU) == 0 else { throw CocoaError(.fileWriteFileExists) }
-        let identity = try ScarecrowRecordingArchiveOperations.Identity(path: directory)
-        let copy = Self(url: directory.appendingPathComponent("recording.\(format)"), directory: directory, identity: identity)
-        var committed = false
-        defer { if !committed { copy.remove() } }
-        try Task.checkCancellation()
-        try data.write(to: copy.url, options: .withoutOverwriting)
-        try Task.checkCancellation()
-        committed = true
-        return copy
-    }
-    func remove() {
-        guard ScarecrowMacRecordingAudioInventory.directory(directory),
-              let current = try? ScarecrowRecordingArchiveOperations.Identity(path: directory),
-              current.sameObject(as: identity) else { return }
-        try? FileManager.default.removeItem(at: directory)
     }
 }

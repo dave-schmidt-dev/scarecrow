@@ -55,6 +55,31 @@ final class ScarecrowRecordingHistoryCompactionTests: XCTestCase {
         XCTAssertTrue(horizon.statusText.contains("Undo horizon shortened"))
     }
 
+    @MainActor
+    func testHistoryButtonShowsAndHidesEmptyHistoryBesideRecordingControls() async throws {
+        let row = ScarecrowRecordingDetailTests.row()
+        let model = ScarecrowRecordingDetailTests.model(ScarecrowRecordingDetailTests.document(row))
+        await model.select(row)
+        let host = NSHostingView(rootView: ScarecrowRecordingDetailView(detail: model, back: {}, recover: { _ in }))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 600),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer {
+            window.contentView = nil
+            window.close()
+        }
+        ScarecrowHostingAccessibility.enable(for: self)
+        let element = await ScarecrowHostingAccessibility.element("scarecrow.recording.history.open", in: host)
+        XCTAssertEqual(ScarecrowHostingAccessibility.performPress(try XCTUnwrap(element)), true)
+        await ScarecrowHostingAccessibility.drain(host)
+        XCTAssertTrue(ScarecrowHostingAccessibility.text(in: host).contains("No saved changes."))
+        let button = await ScarecrowHostingAccessibility.element("scarecrow.recording.history.open", in: host)
+        XCTAssertEqual(ScarecrowHostingAccessibility.performPress(try XCTUnwrap(button)), true)
+        await ScarecrowHostingAccessibility.drain(host)
+        XCTAssertFalse(ScarecrowHostingAccessibility.text(in: host).contains("No saved changes."))
+    }
+
     func testMalformedRecognizedMetadataIsRejected() {
         for (field, value) in [("base_revision", true), ("retained_count", 101),
                                ("retained_bytes", 2 * 1024 * 1024 + 1),

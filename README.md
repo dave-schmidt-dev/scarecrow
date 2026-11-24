@@ -162,7 +162,7 @@ uv run --with textual python scripts/live_caption_prototype.py
 
 ### 2.0 output compatibility
 
-CLI/package **4.1.0** (tag `v4.1.0`, released 2026-11-20) identifies the repository release. The current Mac app version is **0.7.0**. iOS is
+CLI/package **4.1.0** (tag `v4.1.0`, released 2026-11-20) identifies the repository release. The current Mac app version is **0.7.1**. iOS is
 **0.2.0** and its native build number is **2**. Canonical Mac install builds
 reserve monotonically increasing integer build numbers (`CURRENT_PROJECT_VERSION`,
 consuming the number on each build attempt) with persistent state in `.build/mac_build_number`. Install from the canonical
@@ -1784,10 +1784,16 @@ drafts and differ from transient `busy` admission/backpressure.
 
 #### Exports, reports and local workflow
 
-Export offers Markdown, TXT and JSON from one immutable snapshot, with controls for
-speakers, timestamps, summary, notes, tasks, participants and optional catalog references. Prepare Export returns
-a contained, digest-bound artifact under the recording's `exports/`. Save a Copy
-keeps the chosen destination/name, while Reveal and Share use that verified artifact.
+Choose **Copy Transcript** in recording details to copy saved transcript lines with
+their speakers and timestamps. **Change history** shows edits directly below the recording controls, with
+the most recent edit first.
+
+**Export…** automatically prepares the selected format from a verified recording
+snapshot. Choose Markdown, TXT, JSON, or a supported subtitle format. The options
+control speakers, timestamps, summary, notes, tasks, participants and references.
+**Copy** puts the formatted text on the clipboard. **Share** opens the system
+picker with that text. **Save a Copy…** writes to the chosen destination, and
+**Reveal** shows the verified artifact in the recording's `exports/` folder.
 Stale selected-summary warnings remain visible. Audio and text actions have
 correlated progress, cancellation and selection fencing. Failed work preserves
 prior good output. Legacy HTML/PDF links remain labeled original-source snapshots.
