@@ -1350,9 +1350,10 @@ rejects scripted invocations that omit the derived-data flag.
 
 Follow the [Apple Development & Testing Permissions Guide](../apple_developer/documents/apple-development-permissions.md) for stable development signing, responsible-process permission diagnosis, and temporary execution staging. Reuse one project-local build cache per worktree, stage owned Shared, iOS and Mac runtime products under `$TMPDIR`, and clean transient products on every exit. Keep the existing signed identity of each requesting app, helper, or test host; do not use TCC resets or blanket Full Disk Access as default test fixes.
 
-The native iOS gate selects a shut-down iPhone on the newest installed iOS
-26.x Simulator runtime. It skips booted devices that another project may own
-and stops if that runtime has no eligible iPhone. It does not select iOS 27.x.
+The native iOS gate reuses the shared **iPhone 18 Pro** on the newest standard
+iOS 27.x simulator runtime. The exclusive Apple test lock serializes access.
+The gate boots the shared simulator from Shutdown and shuts it down after the run.
+If it is unavailable or already booted, the gate reports that condition.
 Xcode keys its shared `~/Library/Developer/Xcode/DerivedData` on the project's
 absolute path, so an invocation without the flag mints a permanent entry for
 every copy of the tree it is ever run from; a mutation-testing campaign against

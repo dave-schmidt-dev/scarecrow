@@ -12,7 +12,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 GATE = ROOT / "scripts" / "native_mvp_gate.py"
-RUNTIME = "com.apple.CoreSimulator.SimRuntime.iOS-26-5"
+RUNTIME = "com.apple.CoreSimulator.SimRuntime.iOS-27-2"
 
 
 def _device(
@@ -65,7 +65,7 @@ def _make_fake_tools(
         "default": {
             "devices": {
                 RUNTIME: [
-                    _device("selected", "iPhone 16", "Shutdown"),
+                    _device("selected", "iPhone 18 Pro", "Shutdown"),
                     _device("other-booted", "iPhone 15", "Booted"),
                     _device(
                         "old-scarecrow",

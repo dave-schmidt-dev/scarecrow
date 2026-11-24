@@ -56,10 +56,7 @@ OWNED_CLONE_REGISTRY = Path(
     )
 )
 IOS_RUNTIME_PATTERN = re.compile(r"(?:^|\.)iOS-(\d+(?:-\d+)+)$")
-GENERIC_IPHONE_NAME = re.compile(
-    r"iPhone(?: \d{1,2}[A-Za-z]?(?: (?:Pro(?: Max)?|Plus|mini|Max|Air))?"
-    r"| SE(?: \(\d+(?:st|nd|rd|th) generation\))?)?"
-)
+SHARED_IPHONE_NAME = "iPhone 18 Pro"
 _ACTIVE_CHILD: subprocess.Popen[object] | None = None
 
 
@@ -203,13 +200,13 @@ def run_tests(
             launchservices.unregister_apps_in(Path(output) / "Debug", progress)
 
 
-def _ios_26_runtime_version(runtime: str) -> tuple[int, ...] | None:
-    """Return the numeric version for an iOS 26.x runtime key."""
+def _ios_27_runtime_version(runtime: str) -> tuple[int, ...] | None:
+    """Return the numeric version for an iOS 27.x runtime key."""
     match = IOS_RUNTIME_PATTERN.search(runtime)
     if match is None:
         return None
     version = tuple(int(part) for part in match.group(1).split("-"))
-    return version if version[0] == 26 and len(version) >= 2 else None
+    return version if version[0] == 27 and len(version) >= 2 else None
 
 
 def _is_iphone(device: dict[str, object]) -> bool:
@@ -221,18 +218,8 @@ def _is_iphone(device: dict[str, object]) -> bool:
     return isinstance(name, str) and (name == "iPhone" or name.startswith("iPhone "))
 
 
-def _generic_iphone_preference(device: dict[str, object]) -> tuple[int, str, str]:
-    """Rank stock simulator names before custom names used by other projects."""
-    name = device.get("name")
-    udid = device.get("udid")
-    safe_name = name if isinstance(name, str) else ""
-    safe_udid = udid if isinstance(udid, str) else ""
-    generic = GENERIC_IPHONE_NAME.fullmatch(safe_name) is not None
-    return (0 if generic else 1, safe_name.casefold(), safe_udid)
-
-
 def simulator_destination_from_payload(payload: object) -> tuple[str, str]:
-    """Select a shut-down iPhone in the newest represented iOS 26.x runtime."""
+    """Select a shut-down iPhone in the newest represented iOS 27.x runtime."""
     if not isinstance(payload, dict) or not isinstance(payload.get("devices"), dict):
         raise SystemExit("native gate simulator discovery error: invalid simctl JSON")
 
@@ -241,10 +228,10 @@ def simulator_destination_from_payload(payload: object) -> tuple[str, str]:
         runtime: version
         for runtime in devices_by_runtime
         if isinstance(runtime, str)
-        and (version := _ios_26_runtime_version(runtime)) is not None
+        and (version := _ios_27_runtime_version(runtime)) is not None
     }
     if not runtime_versions:
-        raise SystemExit("no installed iOS 26.x runtime in simctl device list")
+        raise SystemExit("no installed iOS 27.x runtime in simctl device list")
 
     newest_runtime = max(runtime_versions, key=runtime_versions.__getitem__)
     runtime_devices = devices_by_runtime[newest_runtime]
@@ -258,15 +245,16 @@ def simulator_destination_from_payload(payload: object) -> tuple[str, str]:
         and device.get("state") == "Shutdown"
         and isinstance(device.get("udid"), str)
         and device["udid"]
+        and device.get("name") == SHARED_IPHONE_NAME
         and _is_iphone(device)
     ]
     if not eligible:
         raise SystemExit(
-            "no available shut-down iPhone in newest iOS 26.x runtime "
+            f"no available shut-down {SHARED_IPHONE_NAME} in newest iOS 27.x runtime "
             f"{newest_runtime}; refusing fallback to an older runtime"
         )
 
-    device = min(eligible, key=_generic_iphone_preference)
+    device = min(eligible, key=lambda item: item["udid"])
     name = device.get("name")
     udid = device["udid"]
     display_name = name if isinstance(name, str) else udid
@@ -274,7 +262,7 @@ def simulator_destination_from_payload(payload: object) -> tuple[str, str]:
 
 
 def first_available_simulator() -> str:
-    progress("discovering a shut-down iPhone in the newest iOS 26.x runtime")
+    progress("discovering the shared iPhone 18 Pro in the newest iOS 27.x runtime")
     try:
         result = subprocess.run(
             ["xcrun", "simctl", "list", "devices", "available", "--json"],
@@ -588,7 +576,7 @@ def _new_xctest_clones(
 
 
 def run_ios_tests(*, derived_data: str, xcode_timeout: float) -> None:
-    """Run iOS tests on a shut-down iOS 26.x device with bounded cleanup."""
+    """Run iOS tests on a shut-down iOS 27.x device with bounded cleanup."""
     cleanup_owned_simulators()
     destination = first_available_simulator()
     udid = destination.partition("id=")[2]

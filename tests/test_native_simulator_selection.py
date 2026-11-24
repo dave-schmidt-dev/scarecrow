@@ -1,4 +1,4 @@
-"""Native iOS gate selects an unused device on the newest iOS 26.x runtime."""
+"""Native iOS gate selects the shared iPhone on the newest standard iOS 27.x runtime."""
 
 import importlib.util
 import json
@@ -13,9 +13,9 @@ assert GATE_SPEC is not None and GATE_SPEC.loader is not None
 NATIVE_GATE = importlib.util.module_from_spec(GATE_SPEC)
 GATE_SPEC.loader.exec_module(NATIVE_GATE)
 
-IOS_26_9_RUNTIME = "com.apple.CoreSimulator.SimRuntime.iOS-26-9"
-IOS_26_10_RUNTIME = "com.apple.CoreSimulator.SimRuntime.iOS-26-10"
-IOS_27_RUNTIME = "com.apple.CoreSimulator.SimRuntime.iOS-27-0"
+IOS_27_9_RUNTIME = "com.apple.CoreSimulator.SimRuntime.iOS-27-9"
+IOS_27_10_RUNTIME = "com.apple.CoreSimulator.SimRuntime.iOS-27-10"
+IOS_26_RUNTIME = "com.apple.CoreSimulator.SimRuntime.iOS-26-5"
 
 
 def simulator_device(
@@ -55,24 +55,24 @@ def discover_simulator(devices: dict[str, list[dict[str, object]]]) -> str:
     return destination
 
 
-def test_gate_excludes_ios_27_and_uses_numeric_runtime_order() -> None:
+def test_gate_excludes_ios_26_and_uses_numeric_runtime_order() -> None:
     destination = discover_simulator(
         {
-            IOS_27_RUNTIME: [simulator_device("ios27", "iPhone 17")],
-            IOS_26_9_RUNTIME: [simulator_device("ios269", "iPhone 16")],
-            IOS_26_10_RUNTIME: [simulator_device("ios2610", "iPhone 17 Pro")],
+            IOS_26_RUNTIME: [simulator_device("ios26", "iPhone 18 Pro")],
+            IOS_27_9_RUNTIME: [simulator_device("ios279", "iPhone 18 Pro")],
+            IOS_27_10_RUNTIME: [simulator_device("ios2710", "iPhone 18 Pro")],
         }
     )
-    assert destination == "platform=iOS Simulator,id=ios2610"
+    assert destination == "platform=iOS Simulator,id=ios2710"
 
 
-def test_gate_skips_booted_devices_and_prefers_generic_iphone_names() -> None:
+def test_gate_skips_booted_devices_and_requires_shared_iphone_name() -> None:
     destination = discover_simulator(
         {
-            IOS_26_10_RUNTIME: [
-                simulator_device("booted", "iPhone 17", state="Booted"),
+            IOS_27_10_RUNTIME: [
+                simulator_device("booted", "iPhone 18 Pro", state="Booted"),
                 simulator_device("project", "My Project Phone"),
-                simulator_device("generic", "iPhone 17 Pro"),
+                simulator_device("generic", "iPhone 18 Pro"),
             ]
         }
     )
@@ -83,9 +83,10 @@ def test_gate_fails_when_newest_runtime_has_no_shut_down_iphone() -> None:
     try:
         discover_simulator(
             {
-                IOS_26_9_RUNTIME: [simulator_device("older", "iPhone 16")],
-                IOS_26_10_RUNTIME: [
-                    simulator_device("booted", "iPhone 17", state="Booted"),
+                IOS_27_9_RUNTIME: [simulator_device("older", "iPhone 18 Pro")],
+                IOS_27_10_RUNTIME: [
+                    simulator_device("booted", "iPhone 18 Pro", state="Booted"),
+                    simulator_device("custom", "Project Phone"),
                     simulator_device("ipad", "iPad Pro", iphone=False),
                 ],
             }
@@ -96,5 +97,5 @@ def test_gate_fails_when_newest_runtime_has_no_shut_down_iphone() -> None:
         raise AssertionError("expected newest-runtime simulator discovery to fail")
 
     assert "no available shut-down iPhone" in message
-    assert IOS_26_10_RUNTIME in message
+    assert IOS_27_10_RUNTIME in message
     assert "refusing fallback" in message
