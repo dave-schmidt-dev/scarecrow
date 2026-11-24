@@ -352,13 +352,16 @@ def snapshot_wire_identity(snapshot) -> dict:
     return {key: value[key] for key in SNAPSHOT_WIRE_FIELDS if key in value}
 
 
-def document_page_payload(doc, effective, human_draft, *, state, **page):
+def document_page_payload(
+    doc, effective, human_draft, *, state, entry_enrichment=None, **page
+):
     """Budget one DTO page with its existing frozen projection and draft identity."""
     from .recording_document import budget_document_response_payload
 
     response = budget_document_response_payload(
         doc=doc,
         state_str=state.value if hasattr(state, "value") else str(state),
+        entry_enrichment=entry_enrichment,
         **page,
     )
     response["projection_digest"] = effective.projection_digest

@@ -7,14 +7,32 @@ private extension EnvironmentValues {
 
 struct ScarecrowRecordingTranscriptSection: View {
     @ObservedObject var detail: ScarecrowRecordingDetailViewModel
-
+    let audioPlayback: ScarecrowRecordingPlayback?
+    let libraryRoot: URL?
+    let selectedAudioChannel: String?
+    let selectAudioChannel: ((String) -> Void)?
     var highlightsLinkedRows = false
+
+    init(detail: ScarecrowRecordingDetailViewModel,
+         audioPlayback: ScarecrowRecordingPlayback? = nil, libraryRoot: URL? = nil,
+         selectedAudioChannel: String? = nil, selectAudioChannel: ((String) -> Void)? = nil,
+         highlightsLinkedRows: Bool = false) {
+        self.detail = detail
+        self.audioPlayback = audioPlayback
+        self.libraryRoot = libraryRoot
+        self.selectedAudioChannel = selectedAudioChannel
+        self.selectAudioChannel = selectAudioChannel
+        self.highlightsLinkedRows = highlightsLinkedRows
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.m) {
             if detail.entries.isEmpty { Text("No transcript entries.") }
             ForEach(detail.entries) { entry in
-                ScarecrowRecordingTranscriptRow(detail: detail, entry: entry)
+                ScarecrowRecordingTranscriptRow(detail: detail, entry: entry,
+                    audioPlayback: audioPlayback, libraryRoot: libraryRoot,
+                    selectedAudioChannel: selectedAudioChannel,
+                    selectAudioChannel: selectAudioChannel)
                     .environment(\.transcriptRowHighlighted, highlightsLinkedRows && detail.richTranscript.highlightedEntry == entry.id)
             }
             ScarecrowRecoveredIntervalsView(intervals: detail.document?.recoveredIntervals ?? [])
@@ -53,6 +71,10 @@ struct ScarecrowRecordingTranscriptSection: View {
 private struct ScarecrowRecordingTranscriptRow: View {
     @ObservedObject var detail: ScarecrowRecordingDetailViewModel
     let entry: ScarecrowRecordingEntry
+    let audioPlayback: ScarecrowRecordingPlayback?
+    let libraryRoot: URL?
+    let selectedAudioChannel: String?
+    let selectAudioChannel: ((String) -> Void)?
     @Environment(\.transcriptRowHighlighted) private var highlighted
     @State private var isHovering = false
     @State private var editingSpeakers = false
@@ -65,15 +87,29 @@ private struct ScarecrowRecordingTranscriptRow: View {
             VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
                 let parts = detail.document?.speakerSplitParts(for: entry) ?? []
                 HStack {
-                    Text(ScarecrowSpeakerTurnRow.elapsedLabel(entry.elapsed)).scarecrowFont(.caption.monospaced())
-                        .accessibilityIdentifier(highlighted ? "scarecrow.rich.entry.highlighted" : "")
+                    if canReplayEntry {
+                        Button(action: replayEntryAudio) {
+                            Text(timestampLabel).scarecrowFont(.caption.monospaced())
+                        }
+                        .buttonStyle(.plain)
+                        .help(entry.audioSeek?.isApproximate == true
+                            ? "Play from the approximate start of this transcription chunk."
+                            : "Play from this verified transcript position.")
+                        .accessibilityHint(entry.audioSeek?.isApproximate == true
+                            ? "Approximate start of transcription chunk"
+                            : "Verified audio position")
+                        .accessibilityIdentifier(highlighted ? "scarecrow.rich.entry.highlighted" : "scarecrow.recording.seek.\(entry.id)")
+                    } else {
+                        Text(timestampLabel).scarecrowFont(.caption.monospaced())
+                            .accessibilityIdentifier(highlighted ? "scarecrow.rich.entry.highlighted" : "")
+                    }
                     if parts.isEmpty, let speaker = entry.speaker {
                         Text(speaker).scarecrowFont(.caption.weight(.medium))
                             .foregroundStyle(Color.scarecrowSpeakerColor(forName: speaker))
                             .padding(.horizontal, 6).padding(.vertical, 2)
                             .background(Color.scarecrowSpeakerColor(forName: speaker).opacity(0.12), in: RoundedRectangle(cornerRadius: 4))
                     }
-                    Text(ScarecrowSpeakerTurnRow.sourceLabel(entry.source)).scarecrowFont(.caption.monospaced())
+                    Text(sourceLabel).scarecrowFont(.caption.monospaced())
                         .foregroundStyle(ScarecrowSpeakerTurnRow.sourceColor(entry.source))
                     ScarecrowRichReverseMarks(detail: detail, references: detail.references, entry: entry)
                     if entry.isModified { Text("Corrected").scarecrowFont(.caption) }
@@ -141,6 +177,95 @@ private struct ScarecrowRecordingTranscriptRow: View {
 
     private func removeLine() {
         Task { await detail.removeTranscriptLine(entry) }
+    }
+
+    private var canReplayEntry: Bool {
+        guard entry.entryType == "transcript", !entry.isModified, !entry.isDeleted,
+              !entry.isSidecarAddition, let seek = entry.audioSeek else { return false }
+        return seek.status == .seekable || seek.status == .quoteOnly
+    }
+
+    private var sourceLabel: String {
+        if entry.source == "sys", let row = detail.row,
+           (row.source == .imported || row.audioInventory.channels.contains(where: { $0.name == "imported" })) {
+            return "Imported"
+        }
+        return ScarecrowSpeakerTurnRow.sourceLabel(entry.source)
+    }
+
+    private var timestampLabel: String {
+        let fallback = ScarecrowSpeakerTurnRow.elapsedLabel(entry.elapsed)
+        guard let seek = entry.audioSeek, seek.status == .seekable,
+              let row = detail.row, let range = seek.ranges.first,
+              let target = matchingTarget(range, source: seek.source, row: row) else {
+            return (entry.audioSeek?.isApproximate == true ? "≈" : "") + fallback
+        }
+        let seconds: Double
+        if selectedAudioChannel == ScarecrowRecordingMixedAlignment.channelName,
+           let mix = row.audioInventory.mixed?.mix {
+            seconds = (seek.source == "mic" ? mix.micStart : mix.systemStart) + range.startSeconds
+        } else {
+            guard let prefixes = target.channel.prefixDurations, prefixes.indices.contains(target.index) else {
+                return (seek.isApproximate ? "≈" : "") + fallback
+            }
+            seconds = prefixes[target.index] + range.startSeconds
+        }
+        let label = ScarecrowSpeakerTurnRow.elapsedLabel(seconds)
+        return (seek.isApproximate ? "≈" : "") + label
+    }
+
+    private func replayEntryAudio() {
+        guard canReplayEntry, let seek = entry.audioSeek, let row = detail.row,
+              let audioPlayback, let libraryRoot else { return }
+        if seek.status == .quoteOnly {
+            selectAudioChannel?("mic")
+            let sample = ScarecrowSpeakerAudioSample(
+                isExactQuote: true, ranges: seek.ranges.map(ScarecrowSpeakerAudioRange.fromSeekRange))
+            audioPlayback.playSpeakerSample(sample, recordingID: row.canonicalDirectoryName,
+                                            libraryRoot: libraryRoot)
+            return
+        }
+        guard let range = seek.ranges.first,
+              let target = matchingTarget(range, source: seek.source, row: row),
+              let verification = ScarecrowMacRecordingAudioInventory.verification(
+                for: range, segment: target.channel.segments[target.index]) else {
+            audioPlayback.reportUnavailable("This transcript position no longer matches verified audio.",
+                                            recordingID: row.canonicalDirectoryName)
+            return
+        }
+        if selectedAudioChannel == ScarecrowRecordingMixedAlignment.channelName,
+           let mix = row.audioInventory.mixed?.mix {
+            selectAudioChannel?(ScarecrowRecordingMixedAlignment.channelName)
+            let sourceStart = seek.source == "mic" ? mix.micStart : mix.systemStart
+            audioPlayback.playVerifiedMix(mix, recordingID: row.canonicalDirectoryName,
+                startingAt: sourceStart + range.startSeconds, verification: verification,
+                libraryRoot: libraryRoot)
+        } else {
+            guard let prefixes = target.channel.prefixDurations, prefixes.indices.contains(target.index) else {
+                audioPlayback.reportUnavailable("This transcript position has no verified segment timing.",
+                                                recordingID: row.canonicalDirectoryName)
+                return
+            }
+            selectAudioChannel?(target.channel.name)
+            audioPlayback.playVerifiedChannel(target.channel, recordingID: row.canonicalDirectoryName,
+                startingAt: prefixes[target.index] + range.startSeconds, verification: verification,
+                libraryRoot: libraryRoot)
+        }
+    }
+
+    private func matchingTarget(
+        _ range: ScarecrowRecordingAudioSeekRange,
+        source: String,
+        row: ScarecrowMacRecordingRow
+    ) -> (channel: ScarecrowRecordingAudioChannel, index: Int)? {
+        let allowedNames = source == "mic" ? ["mic"] : ["sys", "imported"]
+        for channel in row.audioInventory.channels where allowedNames.contains(channel.name) {
+            if let index = channel.segments.firstIndex(where: {
+                $0.url.lastPathComponent == range.file
+                    && $0.url.deletingPathExtension().lastPathComponent == range.audioAssetID
+            }) { return (channel, index) }
+        }
+        return nil
     }
 }
 

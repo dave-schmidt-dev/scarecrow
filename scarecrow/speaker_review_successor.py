@@ -7,6 +7,10 @@ import json
 from scarecrow.recording_document_history import apply_delta, state_at
 from scarecrow.recording_document_projection import VOICE_KEY
 
+_IMPORT_MEMBERSHIP_FIELDS = frozenset(
+    {"run_id", "segment_id", "cluster_label", "membership_proven"}
+)
+
 
 def _same_except_speaker(before: list[dict], after: list[dict]) -> bool:
     if len(before) != len(after):
@@ -17,6 +21,94 @@ def _same_except_speaker(before: list[dict], after: list[dict]) -> bool:
         }:
             return False
     return True
+
+
+def _verified_import_projection(current: dict, doc) -> bool:
+    """Check that imported membership fields came from the verified current source."""
+    if doc.origin != "audio-file-import":
+        return False
+    evidence = doc.voice_evidence
+    run_id, labels = evidence.get("imported_run_id"), evidence.get("imported_labels")
+    if (
+        not isinstance(run_id, str)
+        or not run_id
+        or not isinstance(labels, list)
+        or any(not isinstance(label, str) or not label for label in labels)
+    ):
+        return False
+    from scarecrow.recording_document import compute_entry_digest
+
+    if current.get("voice_evidence_digest") != compute_entry_digest(evidence):
+        return False
+    entries = {entry.entry_id: entry for entry in doc.entries}
+    rows = current.get("entries")
+    if not isinstance(rows, list) or len(rows) != len(entries):
+        return False
+    for row in rows:
+        entry = entries.get(row.get("entry_id"))
+        if entry is None or row.get("source_digest") != entry.source_digest:
+            return False
+        if entry.entry_type != "transcript":
+            continue
+        if (
+            not entry.is_audio_import
+            or row.get("is_audio_import") is not True
+            or row.get("run_id") != entry.run_id
+            or row.get("segment_id") != entry.segment_id
+            or row.get("cluster_label") != entry.cluster_label
+            or row.get("membership_proven") is not entry.membership_proven
+        ):
+            return False
+        if entry.membership_proven and (
+            entry.source != "sys"
+            or entry.run_id != run_id
+            or entry.segment_id != "1"
+            or entry.cluster_label not in labels
+        ):
+            return False
+    return True
+
+
+def _same_except_speaker_or_import_membership(
+    before: list[dict], after: list[dict], doc, import_verified: bool
+) -> bool:
+    """Allow only an unbound-to-proven imported membership transition."""
+    if _same_except_speaker(before, after):
+        return True
+    if not import_verified or len(before) != len(after):
+        return False
+    entries = {entry.entry_id: entry for entry in doc.entries}
+    changed_membership = False
+    allowed = {"speaker", *_IMPORT_MEMBERSHIP_FIELDS}
+    for left, right in zip(before, after, strict=True):
+        left_neutral = {key: value for key, value in left.items() if key not in allowed}
+        right_neutral = {
+            key: value for key, value in right.items() if key not in allowed
+        }
+        if left_neutral != right_neutral:
+            return False
+        if all(left.get(key) == right.get(key) for key in _IMPORT_MEMBERSHIP_FIELDS):
+            continue
+        entry = entries.get(right.get("entry_id"))
+        if (
+            left.get("entry_type") != "transcript"
+            or left.get("source") != "sys"
+            or left.get("is_audio_import") is not True
+            or left.get("membership_proven") is not False
+            or left.get("run_id") is not None
+            or left.get("cluster_label") is not None
+            or right.get("membership_proven") is not True
+            or right.get("is_audio_import") is not True
+            or entry is None
+            or not entry.is_audio_import
+            or not entry.membership_proven
+            or right.get("run_id") != entry.run_id
+            or right.get("segment_id") != entry.segment_id
+            or right.get("cluster_label") != entry.cluster_label
+        ):
+            return False
+        changed_membership = True
+    return changed_membership
 
 
 def _review_actions_after(doc, revision: int):
@@ -328,7 +420,7 @@ def _speaker_projection_ranges(entries: list[dict], rows: list[dict]):
 
 
 def _speaker_transcript_change_is_reviewed(
-    previous: dict, current: dict, actions: list[str]
+    previous: dict, current: dict, actions: list[str], doc=None
 ) -> bool:
     # Frozen live rows may include automatic microphone speaker provenance.
     # Unchanged rows need no projection; the caller still checks source drift.
@@ -337,12 +429,19 @@ def _speaker_transcript_change_is_reviewed(
     ):
         return True
 
+    import_compatible = doc is not None and _verified_import_projection(current, doc)
+
     def speaker_neutral(rows):
         return [
             {
                 key: value
                 for key, value in row.items()
-                if key not in {"speaker", "speaker_auto"}
+                if key
+                not in {
+                    "speaker",
+                    "speaker_auto",
+                    *(_IMPORT_MEMBERSHIP_FIELDS if import_compatible else ()),
+                }
             }
             for row in rows
         ]
@@ -350,7 +449,7 @@ def _speaker_transcript_change_is_reviewed(
     old_rows = previous.get("effective_transcript", [])
     new_rows = current.get("effective_transcript", [])
     if speaker_neutral(old_rows) == speaker_neutral(new_rows):
-        return "assign_voice" in actions
+        return "assign_voice" in actions or import_compatible
     old = _speaker_projection_ranges(previous.get("entries", []), old_rows)
     new = _speaker_projection_ranges(current.get("entries", []), new_rows)
     if old is None or new is None or old.keys() != new.keys():
@@ -363,22 +462,30 @@ def _speaker_transcript_change_is_reviewed(
 def speaker_review_inputs_preserved(previous, current, doc, revision, rows) -> bool:
     """Check that post-admission drift is limited to retained speaker review."""
     actions = [row.action for row in rows]
+    import_compatible = _verified_import_projection(current, doc)
     return not (
         not _mapping_changes_are_reviewed(previous, current, rows, doc, revision)
-        or not _same_except_speaker(
-            previous.get("entries", []), current.get("entries", [])
+        or not _same_except_speaker_or_import_membership(
+            previous.get("entries", []),
+            current.get("entries", []),
+            doc,
+            import_compatible,
         )
         or previous.get("annotations") != current.get("annotations")
         or previous.get("visibility") != current.get("visibility")
         or previous.get("source_digest") != current.get("source_digest")
         or previous.get("checkpoint") != current.get("checkpoint")
-        or previous.get("voice_evidence_digest") != current.get("voice_evidence_digest")
+        or (
+            previous.get("voice_evidence_digest")
+            != current.get("voice_evidence_digest")
+            and not import_compatible
+        )
         or previous.get("archive_journal_digest")
         != current.get("archive_journal_digest")
         or previous.get("archive_export_unavailable")
         != current.get("archive_export_unavailable")
         or current.get("archive_export_unavailable") is not None
-        or not _speaker_transcript_change_is_reviewed(previous, current, actions)
+        or not _speaker_transcript_change_is_reviewed(previous, current, actions, doc)
         or previous.get("participant_metadata_digest")
         != current.get("participant_metadata_digest")
     )

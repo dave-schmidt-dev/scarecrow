@@ -5,6 +5,11 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 
 ## [Unreleased]
 
+### Added
+
+- Import a WAV, M4A or MP3 from the Mac recordings library for transcription, speaker identification and a summary.
+- Play audio from an open recording, skip 15 seconds, or click a transcript timestamp with a verified audio location.
+
 ## [4.1.0] - 2026-11-20
 
 ### Added

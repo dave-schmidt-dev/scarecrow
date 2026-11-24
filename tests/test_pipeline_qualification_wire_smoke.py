@@ -77,6 +77,8 @@ def test_maximum_stereo_roundtrip_and_real_function_identity(monkeypatch):
     assert set(identity["dependency_identities"]) == {
         "scarecrow/meeting_types.py",
         "scarecrow/mic_speaker_defaults.py",
+        "scarecrow/runtime_commands.py",
+        "scarecrow/recording_document_wire.py",
     }
     assert framing.encode_frame.__module__ == "_task32_prep_framing"
     filename = str(smoke.ROOT / "scarecrow/native_bridge/framing.py")
@@ -333,6 +335,8 @@ def test_hermetic_loader_and_no_writes(monkeypatch):
         "scarecrow",
         "scarecrow.meeting_types",
         "scarecrow.mic_speaker_defaults",
+        "scarecrow.runtime_commands",
+        "scarecrow.recording_document_wire",
         "scarecrow.runtime_protocol",
         "_task32_prep_framing",
     ):
@@ -406,11 +410,8 @@ def test_comment_only_source_edit_passes(source, tmp_path, monkeypatch):
             (("MAX_FRAME_BYTES = 256 * 1024", "MAX_FRAME_BYTES = 256 * 1024 - 1"),),
         ),
         (
-            "scarecrow/runtime_protocol.py",
-            (
-                ('START = "start"', 'BEGIN = "start"'),
-                ("CommandName.START", "CommandName.BEGIN"),
-            ),
+            "scarecrow/runtime_commands.py",
+            (('START = "start"', 'START = "begin"'),),
         ),
     ],
 )
@@ -447,6 +448,8 @@ def test_source_bytes_fail_closed_during_loading(source, fault, monkeypatch):
         "scarecrow",
         "scarecrow.meeting_types",
         "scarecrow.mic_speaker_defaults",
+        "scarecrow.runtime_commands",
+        "scarecrow.recording_document_wire",
         "scarecrow.runtime_protocol",
         "_task32_prep_framing",
     )

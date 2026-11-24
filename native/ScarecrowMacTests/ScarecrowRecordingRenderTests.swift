@@ -75,6 +75,77 @@ final class ScarecrowRecordingRenderTests: XCTestCase {
                    width: 380, to: directory.appendingPathComponent("retained-draft-editing-380.png"))
     }
 
+    func testDetailAudioTransportAndApproximateTranscriptSeekAreMounted() async throws {
+        let digest = String(repeating: "a", count: 64)
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("scarecrow-audio-detail-ui-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        ScarecrowHostingAccessibility.enable(for: self)
+
+        var row = ScarecrowRecordingDetailTests.row()
+        let session = root.appendingPathComponent(row.canonicalDirectoryName)
+        try FileManager.default.createDirectory(at: session, withIntermediateDirectories: true)
+        try Data([0]).write(to: session.appendingPathComponent("transcript.jsonl"))
+        let audioURL = session.appendingPathComponent("audio_sys.wav")
+        try Data(repeating: 0, count: 100).write(to: audioURL)
+        let attributes = try FileManager.default.attributesOfItem(atPath: audioURL.path)
+        let channel = ScarecrowRecordingAudioChannel(name: "imported", segments: [
+            .init(number: 1, url: audioURL, duration: 20,
+                  byteCount: 100, modifiedAt: attributes[.modificationDate] as? Date),
+        ])
+        row.audioInventory = .init(channels: [channel])
+        let entry = try XCTUnwrap(ScarecrowRecordingEntry.fromDictionary([
+            "entry_id": "line_1", "line_index": 0, "source_digest": digest,
+            "entry_type": "transcript", "source": "sys", "elapsed": 9.0,
+            "timestamp": "2026-10-01T09:00:09Z", "text": "Imported words",
+            "original_text": "Imported words",
+            "audio_seek": [
+                "status": "seekable", "entry_id": "line_1", "source_digest": digest,
+                "source": "sys", "precision": "stt_chunk",
+                "ranges": [[
+                    "audio_asset_id": "audio_sys", "file": "audio_sys.wav",
+                    "start_frame": 24_000, "end_frame": 32_000, "sample_rate": 16_000,
+                    "asset_frames": 320_000, "audio_sha256": String(repeating: "b", count: 64),
+                    "byte_count": 100, "modified_ns": 0,
+                ]],
+            ],
+        ]))
+        let legacy = ScarecrowRecordingDetailTests.entry("Legacy transcript line", id: "legacy")
+        let detail = ScarecrowRecordingDetailTests.model(
+            ScarecrowRecordingDetailTests.document(row, entries: [entry, legacy]))
+        await detail.select(row)
+        let playback = ScarecrowRecordingPlayback(segmentPlayer: { _, _, _ in {} })
+        let host = NSHostingView(rootView: ScarecrowRecordingDetailView(
+            detail: detail, back: {}, recover: { _ in }, audioPlayback: playback, audioLibraryRoot: root))
+        host.frame = NSRect(x: 0, y: 0, width: 680, height: 900)
+        let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer { window.contentView = nil; window.close() }
+        await ScarecrowHostingAccessibility.drain(host)
+
+        for identifier in ["scarecrow.recording.audio.source", "scarecrow.recording.audio.playPause",
+                           "scarecrow.recording.audio.back15", "scarecrow.recording.audio.forward15",
+                           "scarecrow.recording.seek.line_1"] {
+            let element = await ScarecrowHostingAccessibility.element(identifier, in: host)
+            XCTAssertNotNil(element, identifier)
+        }
+        let visibleText = ScarecrowHostingAccessibility.text(in: host)
+        XCTAssertTrue(visibleText.contains("≈00:01"))
+        XCTAssertTrue(visibleText.contains("Imported"), "Imported audio must not be mislabeled as System")
+        let legacySeek = await ScarecrowHostingAccessibility.element("scarecrow.recording.seek.legacy", in: host)
+        XCTAssertNil(legacySeek, "Legacy elapsed timestamps without verified ranges must remain noninteractive")
+
+        playback.playVerifiedExcerpts(channel, bounds: [(0.25, 0.5)],
+                                      recordingID: row.canonicalDirectoryName, libraryRoot: root)
+        await ScarecrowHostingAccessibility.drain(host)
+        XCTAssertTrue(ScarecrowHostingAccessibility.text(in: host)
+            .contains("Verified quote playback · seeking is disabled."))
+        let quoteScrubber = await ScarecrowHostingAccessibility.element("scarecrow.recording.audio.seek", in: host)
+        XCTAssertNil(quoteScrubber, "Bounded quote playback must not offer a scrubber")
+    }
+
     func testSelectedGeneratedAndHumanSummaryIdentityIncludesFreshness() async throws {
         let supplied = ProcessInfo.processInfo.environment["SCARECROW_RECORDINGS_RENDER_DIR"]
         let directory = supplied.map { URL(fileURLWithPath: $0, isDirectory: true) }

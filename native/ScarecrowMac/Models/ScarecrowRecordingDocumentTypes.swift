@@ -93,6 +93,7 @@ public struct ScarecrowRecordingEntry: Identifiable, Equatable, Sendable {
     public let tag: String?
     public let isSidecarAddition: Bool
     public let words: [ScarecrowLiveWord]?
+    public let audioSeek: ScarecrowRecordingAudioSeek?
 
     // Compatibility accessors
     public var entryID: String { id }
@@ -116,7 +117,8 @@ public struct ScarecrowRecordingEntry: Identifiable, Equatable, Sendable {
         annotationID: String? = nil,
         tag: String? = nil,
         isSidecarAddition: Bool = false,
-        words: [ScarecrowLiveWord]? = nil
+        words: [ScarecrowLiveWord]? = nil,
+        audioSeek: ScarecrowRecordingAudioSeek? = nil
     ) {
         self.id = id
         self.lineIndex = lineIndex
@@ -134,6 +136,7 @@ public struct ScarecrowRecordingEntry: Identifiable, Equatable, Sendable {
         self.tag = tag
         self.isSidecarAddition = isSidecarAddition
         self.words = words
+        self.audioSeek = audioSeek
     }
 
     public static func fromDictionary(_ dict: [String: Any]) -> ScarecrowRecordingEntry? {
@@ -186,7 +189,10 @@ public struct ScarecrowRecordingEntry: Identifiable, Equatable, Sendable {
             annotationID: dict["annotation_id"] as? String,
             tag: dict["tag"] as? String,
             isSidecarAddition: dict["is_sidecar_addition"] as? Bool ?? false,
-            words: words
+            words: words,
+            audioSeek: ScarecrowRecordingAudioSeek.decode(
+                dict["audio_seek"], entryID: id, sourceDigest: digest,
+                source: dict["source"] as? String ?? "mic")
         )
     }
 }

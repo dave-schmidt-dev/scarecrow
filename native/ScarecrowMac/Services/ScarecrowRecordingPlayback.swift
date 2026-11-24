@@ -1,5 +1,7 @@
 import AVFoundation
 import Combine
+import CryptoKit
+import Darwin
 import Foundation
 
 /// One selected channel owns a sequential player and its recorded-audio clock.
@@ -25,6 +27,12 @@ public final class ScarecrowRecordingPlayback: ObservableObject {
     private var finishObserver: NSObjectProtocol?
     private var failureObserver: NSObjectProtocol?
     private var loadTask: Task<Void, Never>?
+    private var verificationTask: Task<(String?, (frames: Int64, rate: Int)?), Never>?
+    private var verificationTimeoutTask: Task<Void, Never>?
+    private var verificationTimeoutNanoseconds: UInt64 = 60_000_000_000
+    private var assetVerifier: @Sendable (ScarecrowRecordingAssetVerification) -> (String?, (frames: Int64, rate: Int)?) = {
+        (ScarecrowRecordingPlayback.fileSHA256($0), ScarecrowRecordingMixedAlignment.audioFrames($0.url))
+    }
     private var readLease: ScarecrowRecordingArchiveOperations.ReadLease?
     private var segmentPlayer: ((ScarecrowRecordingAudioSegment, Double, @escaping (Result<Void, Error>) -> Void) -> (() -> Void))?
     private var injectedCancel: (() -> Void)?
@@ -33,20 +41,61 @@ public final class ScarecrowRecordingPlayback: ObservableObject {
     init(segmentPlayer: @escaping (ScarecrowRecordingAudioSegment, Double, @escaping (Result<Void, Error>) -> Void) -> (() -> Void)) {
         self.segmentPlayer = segmentPlayer
     }
-    func playVerifiedChannel(_ channel: ScarecrowRecordingAudioChannel, recordingID: String, mix: ScarecrowRecordingMix? = nil) {
-        playVerifiedChannelSetup(channel, recordingID: recordingID, mix: mix)
-        loadSegment(0, offset: 0, token: generation)
+    init(segmentPlayer: @escaping (ScarecrowRecordingAudioSegment, Double, @escaping (Result<Void, Error>) -> Void) -> (() -> Void),
+         verificationTimeout: TimeInterval,
+         assetVerifier: @escaping @Sendable (ScarecrowRecordingAssetVerification) -> (String?, (frames: Int64, rate: Int)?)) {
+        self.segmentPlayer = segmentPlayer
+        verificationTimeoutNanoseconds = UInt64(max(0.001, min(600, verificationTimeout)) * 1_000_000_000)
+        self.assetVerifier = assetVerifier
     }
-    private func playVerifiedChannelSetup(_ channel: ScarecrowRecordingAudioChannel, recordingID: String, mix: ScarecrowRecordingMix? = nil) {
+    init(verificationTimeout: TimeInterval = 60,
+         assetVerifier: (@Sendable (ScarecrowRecordingAssetVerification) -> (String?, (frames: Int64, rate: Int)?))? = nil) {
+        verificationTimeoutNanoseconds = UInt64(max(0.001, min(600, verificationTimeout)) * 1_000_000_000)
+        self.assetVerifier = assetVerifier ?? {
+            (ScarecrowRecordingPlayback.fileSHA256($0), ScarecrowRecordingMixedAlignment.audioFrames($0.url))
+        }
+    }
+    func playVerifiedChannel(_ channel: ScarecrowRecordingAudioChannel, recordingID: String,
+                             mix: ScarecrowRecordingMix? = nil, startingAt position: Double = 0,
+                             verification: ScarecrowRecordingAssetVerification? = nil,
+                             libraryRoot: URL? = nil) {
+        playVerifiedChannelSetup(channel, recordingID: recordingID, mix: mix, libraryRoot: libraryRoot)
+        guard let location = channel.locate(position) else {
+            fail("Audio position is unavailable.")
+            return
+        }
+        loadSegment(location.index, offset: location.offset, token: generation,
+                    verification: verification)
+    }
+    private func playVerifiedChannelSetup(_ channel: ScarecrowRecordingAudioChannel, recordingID: String,
+                                          mix: ScarecrowRecordingMix? = nil, libraryRoot: URL? = nil) {
         stop()
-        if let session = channel.segments.first?.url.deletingLastPathComponent() {
-            do { try admit(root: session.deletingLastPathComponent(), session: session) }
+        let assetDirectory = channel.segments.first?.url.deletingLastPathComponent()
+        let session: URL?
+        let root: URL?
+        if let libraryRoot {
+            let candidate = libraryRoot.appendingPathComponent(recordingID, isDirectory: true).standardizedFileURL
+            session = candidate
+            root = libraryRoot.standardizedFileURL
+        } else if assetDirectory?.lastPathComponent == ScarecrowSessionLayout.stateDirectoryName {
+            session = assetDirectory?.deletingLastPathComponent()
+            root = session?.deletingLastPathComponent()
+        } else {
+            session = assetDirectory
+            root = assetDirectory?.deletingLastPathComponent()
+        }
+        if let session, let root {
+            do { try admit(root: root, session: session) }
             catch { self.error = error.localizedDescription; return }
         }
         self.channel = channel; self.mix = mix; self.recordingID = recordingID; channelName = channel.name; duration = channel.duration
     }
-    func playVerifiedMix(_ mix: ScarecrowRecordingMix, recordingID: String) {
-        playVerifiedChannel(mix.channel, recordingID: recordingID, mix: mix)
+    func playVerifiedMix(_ mix: ScarecrowRecordingMix, recordingID: String,
+                         startingAt position: Double = 0,
+                         verification: ScarecrowRecordingAssetVerification? = nil,
+                         libraryRoot: URL? = nil) {
+        playVerifiedChannel(mix.channel, recordingID: recordingID, mix: mix,
+                           startingAt: position, verification: verification, libraryRoot: libraryRoot)
     }
     /// Prepare only files bound to this quote, even while post-stop processing owns the recording.
     public func playSpeakerSample(_ sample: ScarecrowSpeakerAudioSample, recordingID: String, libraryRoot: URL, requestID: String? = nil) {
@@ -63,15 +112,38 @@ public final class ScarecrowRecordingPlayback: ObservableObject {
                       ScarecrowMacRecordingAudioInventory.directory(session),
                       Self.speakerReviewReadable(session: session, recordingID: recordingID, requestID: requestID) else { return nil }
                 let segments = sample.ranges.enumerated().compactMap { index, range -> ScarecrowRecordingAudioSegment? in
-                    let url = session.appendingPathComponent(range.file) // layout-ok: quote audio file bound to the verified decision evidence
-                    guard url.deletingLastPathComponent() == session,
+                    let url: URL
+                    if range.file.hasPrefix(ScarecrowSessionLayout.supportAudioPrefix) {
+                        let assetID = String(range.file.dropLast(".wav".count))
+                        guard range.file.hasSuffix(".wav"),
+                              let supportURL = try? ScarecrowSessionLayout.supportAudioURL(
+                                for: session, assetID: assetID) else { return nil }
+                        url = supportURL
+                    } else {
+                        url = session.appendingPathComponent(range.file) // layout-ok: quote audio file bound to the verified decision evidence
+                    }
+                    guard url.lastPathComponent == range.file,
                           ScarecrowMacRecordingAudioInventory.regular(url),
                           let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
                           let date = attrs[.modificationDate] as? Date,
                           (attrs[.size] as? NSNumber)?.int64Value == range.byteCount,
                           abs(date.timeIntervalSince1970 - range.modified) < 0.00001 else { return nil }
+                    if let frames = range.assetFrames, let rate = range.sampleRate {
+                        guard let audio = ScarecrowRecordingMixedAlignment.audioFrames(url),
+                              audio.frames == frames, audio.rate == rate,
+                              abs(Double(audio.frames) / Double(audio.rate) - range.duration) < 1 / Double(audio.rate) else {
+                            return nil
+                        }
+                    } else if range.assetFrames != nil || range.sampleRate != nil || range.audioSHA256 != nil {
+                        // New evidence is all-or-nothing. Legacy excerpts retain their existing
+                        // size/date checks, while SHA/frame-bound quotes require WAV/FLAC metadata.
+                        return nil
+                    }
                     return .init(number: index + 1, url: url, duration: range.duration,
-                                 byteCount: range.byteCount, modifiedAt: date)
+                                 byteCount: range.byteCount, modifiedAt: date,
+                                 expectedSHA256: range.audioSHA256,
+                                 expectedFrames: range.assetFrames,
+                                 expectedSampleRate: range.sampleRate)
                 }
                 guard !segments.isEmpty, segments.count == sample.ranges.count else { return nil }
                 return .init(name: "speaker", segments: segments)
@@ -82,7 +154,8 @@ public final class ScarecrowRecordingPlayback: ObservableObject {
             // cancel itself: archive read leases correctly reject cancelled tasks.
             loadTask = nil
             guard let channel else { error = "This quote’s audio changed or is unavailable."; return }
-            playVerifiedExcerpts(channel, bounds: sample.ranges.map { ($0.start, $0.end) }, recordingID: recordingID)
+            playVerifiedExcerpts(channel, bounds: sample.ranges.map { ($0.start, $0.end) },
+                                 recordingID: recordingID, libraryRoot: libraryRoot)
         }
     }
 
@@ -107,8 +180,9 @@ public final class ScarecrowRecordingPlayback: ObservableObject {
 
     /// Shares the normal player's ownership, stale-callback fencing and teardown.
     func playVerifiedExcerpts(_ channel: ScarecrowRecordingAudioChannel,
-                              bounds: [(start: Double, end: Double)], recordingID: String) {
-        playVerifiedChannelSetup(channel, recordingID: recordingID)
+                              bounds: [(start: Double, end: Double)], recordingID: String,
+                              libraryRoot: URL? = nil) {
+        playVerifiedChannelSetup(channel, recordingID: recordingID, libraryRoot: libraryRoot)
         guard self.channel != nil, !bounds.isEmpty, bounds.count == channel.segments.count,
               zip(bounds, channel.segments).allSatisfy({ bound, segment in
                   bound.start.isFinite && bound.end.isFinite && bound.start >= 0
@@ -118,6 +192,12 @@ public final class ScarecrowRecordingPlayback: ObservableObject {
         loadSegment(0, offset: bounds[0].start, token: generation)
     }
     public var canSeek: Bool { duration != nil && error == nil && excerptBounds.isEmpty }
+    public var isBoundedQuotePlayback: Bool { !excerptBounds.isEmpty }
+    func reportUnavailable(_ message: String, recordingID: String? = nil) {
+        stop()
+        self.recordingID = recordingID
+        error = message
+    }
     public func play(recordingID: String, session: URL, libraryRoot: URL, channelName: String) {
         stop(); let token = generation
         do { try admit(root: libraryRoot, session: session) }
@@ -156,15 +236,25 @@ public final class ScarecrowRecordingPlayback: ObservableObject {
     public func resume() {
         guard error == nil, channel != nil else { return }
         if mixTask != nil && player == nil { isPlaying = true }
-        else if player == nil && injectedCancel == nil { loadSegment(0, offset: 0, token: generation) }
+        else if player == nil && injectedCancel == nil, let location = channel?.locate(position) {
+            let offset = excerptBounds.indices.contains(location.index)
+                ? min(max(location.offset, excerptBounds[location.index].start), excerptBounds[location.index].end)
+                : location.offset
+            loadSegment(location.index, offset: offset, token: generation)
+        }
         else { player?.play(); isPlaying = true }
     }
-    public func seek(to target: Double) {
+    public func seek(to target: Double, verification: ScarecrowRecordingAssetVerification? = nil) {
         guard let location = channel?.locate(target), canSeek else { return }
-        loadSegment(location.index, offset: location.offset, token: generation)
+        loadSegment(location.index, offset: location.offset, token: generation,
+                    verification: verification)
     }
     public func stop() {
-        generation += 1; loadTask?.cancel(); loadTask = nil; isPreparing = false; excerptBounds = []; tearDownPlayer()
+        generation += 1
+        loadTask?.cancel(); loadTask = nil
+        verificationTask?.cancel(); verificationTask = nil
+        verificationTimeoutTask?.cancel(); verificationTimeoutTask = nil
+        isPreparing = false; excerptBounds = []; tearDownPlayer()
         readLease?.close(); readLease = nil
         channel = nil; mix = nil; recordingID = nil; channelName = nil; position = 0; duration = nil; isPlaying = false; error = nil
     }
@@ -184,8 +274,13 @@ public final class ScarecrowRecordingPlayback: ObservableObject {
         player?.replaceCurrentItem(with: nil)
         player = nil
     }
-    private func loadSegment(_ index: Int, offset: Double, token: Int) {
+    private func loadSegment(_ index: Int, offset: Double, token: Int,
+                             verification: ScarecrowRecordingAssetVerification? = nil) {
         guard token == generation, let channel, channel.segments.indices.contains(index) else { return }
+        loadTask?.cancel()
+        loadTask = nil
+        verificationTask?.cancel(); verificationTask = nil
+        verificationTimeoutTask?.cancel(); verificationTimeoutTask = nil
         tearDownPlayer()
         let itemToken = itemGeneration
         let segment = channel.segments[index]
@@ -194,6 +289,69 @@ public final class ScarecrowRecordingPlayback: ObservableObject {
         }
         segmentIndex = index
         position = channel.globalPosition(index: index, localTime: offset) ?? offset
+        let segmentVerification: ScarecrowRecordingAssetVerification?
+        if let verification {
+            segmentVerification = verification
+        } else if let digest = segment.expectedSHA256,
+                  let frames = segment.expectedFrames,
+                  let rate = segment.expectedSampleRate {
+            segmentVerification = .init(url: segment.url, audioSHA256: digest,
+                                        assetFrames: frames, sampleRate: rate)
+        } else {
+            segmentVerification = nil
+        }
+        if let segmentVerification {
+            guard Self.verificationURL(segmentVerification.url, belongsTo: segment, mix: mix) else {
+                fail("Audio position does not match this recording."); return
+            }
+            isPreparing = true
+            isPlaying = false
+            let assetVerifier = self.assetVerifier
+            verificationTask = Task.detached(priority: .utility) {
+                assetVerifier(segmentVerification)
+            }
+            guard let verificationTask else { fail("Audio verification could not start."); return }
+            loadTask = Task { [weak self] in
+                let measured = await verificationTask.value
+                guard let self, token == generation, itemToken == itemGeneration,
+                      !Task.isCancelled else { return }
+                loadTask = nil
+                self.verificationTask = nil
+                verificationTimeoutTask?.cancel(); verificationTimeoutTask = nil
+                isPreparing = false
+                guard measured.0 == segmentVerification.audioSHA256,
+                      measured.1?.frames == segmentVerification.assetFrames,
+                      measured.1?.rate == segmentVerification.sampleRate,
+                      ScarecrowMacRecordingAudioInventory.regular(segmentVerification.url),
+                      segment.isCurrent(), mix?.isCurrent() ?? true,
+                      (try? readLease?.validate()) != nil else {
+                    fail("Audio changed since this position was recorded.")
+                    return
+                }
+                startSegment(segment, index: index, offset: offset, token: token,
+                             itemToken: itemToken)
+            }
+            let timeoutNanoseconds = verificationTimeoutNanoseconds
+            verificationTimeoutTask = Task { [weak self] in
+                do { try await Task.sleep(nanoseconds: timeoutNanoseconds) }
+                catch { return }
+                guard let self, token == generation, itemToken == itemGeneration, isPreparing else { return }
+                self.verificationTask?.cancel(); self.verificationTask = nil
+                self.loadTask?.cancel(); self.loadTask = nil
+                self.verificationTimeoutTask = nil
+                isPreparing = false
+                fail("Audio verification timed out. Try again.")
+            }
+            return
+        }
+        startSegment(segment, index: index, offset: offset, token: token,
+                     itemToken: itemToken)
+    }
+
+    private func startSegment(_ segment: ScarecrowRecordingAudioSegment, index: Int,
+                              offset: Double, token: Int, itemToken: Int) {
+        guard token == generation, itemToken == itemGeneration,
+              let channel, channel.segments.indices.contains(index) else { return }
         if let segmentPlayer {
             isPlaying = true
             injectedCancel = segmentPlayer(segment, offset) { [weak self] result in
@@ -215,6 +373,53 @@ public final class ScarecrowRecordingPlayback: ObservableObject {
             return
         }
         startPlayer(AVPlayerItem(url: segment.url), offset: offset, token: token, itemToken: itemToken, index: index)
+    }
+
+    nonisolated private static func verificationURL(_ url: URL,
+                                                     belongsTo segment: ScarecrowRecordingAudioSegment,
+                                                     mix: ScarecrowRecordingMix?) -> Bool {
+        let candidate = url.standardizedFileURL
+        if let mix {
+            return candidate == mix.mic.url.standardizedFileURL
+                || candidate == mix.system.url.standardizedFileURL
+        }
+        return candidate == segment.url.standardizedFileURL
+    }
+
+    nonisolated private static func fileSHA256(_ verification: ScarecrowRecordingAssetVerification) -> String? {
+        let url = verification.url
+        let descriptor = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard descriptor >= 0 else { return nil }
+        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        defer { try? handle.close() }
+        var before = Darwin.stat()
+        guard Darwin.fstat(descriptor, &before) == 0,
+              (before.st_mode & S_IFMT) == S_IFREG, before.st_size >= 0,
+              verification.byteCount == nil || Int64(before.st_size) == verification.byteCount else { return nil }
+        if let expected = verification.modifiedNanoseconds,
+           !ScarecrowMacRecordingAudioInventory.fileSizeAndModificationMatch(
+                url, byteCount: Int64(before.st_size), modifiedNanoseconds: expected) { return nil }
+        var hasher = SHA256()
+        var total: Int64 = 0
+        do {
+            while let data = try handle.read(upToCount: 1_048_576), !data.isEmpty {
+                guard !Task.isCancelled else { return nil }
+                total += Int64(data.count)
+                guard total <= Int64(before.st_size) else { return nil }
+                hasher.update(data: data)
+            }
+        } catch {
+            return nil
+        }
+        var after = Darwin.stat()
+        guard Darwin.fstat(descriptor, &after) == 0,
+              total == Int64(before.st_size), before.st_dev == after.st_dev,
+              before.st_ino == after.st_ino, before.st_size == after.st_size,
+              before.st_mtimespec.tv_sec == after.st_mtimespec.tv_sec,
+              before.st_mtimespec.tv_nsec == after.st_mtimespec.tv_nsec,
+              before.st_ctimespec.tv_sec == after.st_ctimespec.tv_sec,
+              before.st_ctimespec.tv_nsec == after.st_ctimespec.tv_nsec else { return nil }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
     private func startPlayer(_ item: AVPlayerItem, offset: Double, token: Int, itemToken: Int, index: Int, play: Bool = true) {
         guard let channel else { return }

@@ -421,8 +421,9 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
         assert ".contextMenu {" in source
         assert 'Button("Share Audio"' in source
 
-    runtime_protocol = (ROOT / "scarecrow" / "runtime_protocol.py").read_text()
-    assert 'NOTE = "note"' in runtime_protocol
+    from scarecrow.runtime_protocol import CommandName
+
+    assert CommandName.NOTE.value == "note"
     native_runtime = module_text("scarecrow/native_runtime")
     assert "CommandName.NOTE" in native_runtime
 

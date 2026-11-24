@@ -407,3 +407,85 @@ def test_successor_rejects_concurrent_revision_after_saved_split(tmp_path, monke
     monkeypatch.setattr(store, "load_document", concurrent_document)
     with pytest.raises(DocumentRevisionConflictError, match="unrelated or unretained"):
         finalize_speaker_admission(store, session.name, admission)
+
+
+def _audio_import_membership_admission(tmp_path):
+    from scarecrow.diarizer import save_segment_overrides
+    from scarecrow.native_runtime.summary_admission import (
+        prepare_pipeline_admission,
+    )
+    from scarecrow.recording_document_store import RecordingDocumentStore
+    from scarecrow.session_layout import NATIVE_PIPELINE, diarization_path
+    from scarecrow.summarizer.stored_snapshot import expand_snapshot
+    from tests._audio_import_fixtures import seed_import
+
+    import_root = tmp_path / "imports"
+    import_root.mkdir()
+    session = seed_import(import_root)
+    summary_root = tmp_path / "summary-fixture"
+    summary_root.mkdir()
+    _fixture_store, _fixture_session, job = synthetic(summary_root)
+    store = RecordingDocumentStore(import_root)
+    admission = prepare_pipeline_admission(
+        store, SimpleNamespace(session_dir=session), job, context_budget=4096
+    )
+    previous = expand_snapshot(admission.to_dict()["snapshot"])
+    assert not store.load_document(session.name).entries[1].membership_proven
+
+    receipt = json.loads((session / "audio_import.json").read_text())
+    diarization_path(session, "sys", 1).write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "run_id": "import-diarization-run",
+                "channel": "sys",
+                "segment": 1,
+                "audio_sha256": receipt["audio_sha256"],
+                "segments": [{"start": 0.0, "end": 2.0, "speaker": "SPEAKER_00"}],
+            }
+        )
+    )
+    save_segment_overrides(session, {"1": {"SPEAKER_00": "Alex"}})
+    checkpoint_path = NATIVE_PIPELINE.at(session)
+    checkpoint = json.loads(checkpoint_path.read_text())
+    checkpoint["completed"] = ["diarize", "speaker_review"]
+    checkpoint_path.write_text(json.dumps(checkpoint))
+    return store, session, admission, previous
+
+
+def test_successor_accepts_receipt_proven_import_membership_and_name(tmp_path):
+    from scarecrow.summarizer.stored_snapshot import expand_snapshot
+
+    store, session, admission, previous = _audio_import_membership_admission(tmp_path)
+    current = store.load_document(session.name)
+    assert current.entries[1].membership_proven
+    successor = finalize_speaker_admission(store, session.name, admission)
+    snapshot = successor.to_dict()["snapshot"]
+    transcript = expand_snapshot(snapshot)["effective_transcript"]
+    assert transcript[0]["speaker"] == "Alex"
+    assert snapshot["source_digest"] == previous["source_digest"]
+
+
+def test_successor_rejects_import_membership_outside_verified_audio_scope(
+    tmp_path, monkeypatch
+):
+    from scarecrow import recording_effective_snapshot
+
+    store, session, admission, _previous = _audio_import_membership_admission(tmp_path)
+    original_snapshot = recording_effective_snapshot.effective_snapshot_for_document
+
+    def altered_projection(doc, address):
+        projection = original_snapshot(doc, address).to_dict()
+        transcript = next(
+            row for row in projection["entries"] if row["entry_type"] == "transcript"
+        )
+        transcript["run_id"] = "unverified-run"
+        return SimpleNamespace(to_dict=lambda: projection)
+
+    monkeypatch.setattr(
+        recording_effective_snapshot,
+        "effective_snapshot_for_document",
+        altered_projection,
+    )
+    with pytest.raises(ValueError, match="summary_input_changed_after_speaker_review"):
+        finalize_speaker_admission(store, session.name, admission)

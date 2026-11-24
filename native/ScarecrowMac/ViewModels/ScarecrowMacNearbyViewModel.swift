@@ -23,20 +23,21 @@ public final class ScarecrowMacNearbyViewModel: ObservableObject {
     private let onRecordingCommitted: @MainActor @Sendable () -> Void
     private var receiver: ScarecrowNearbyReceiver?
     /// One aggregate disk reservation ledger that outlives receiver restarts.
-    private var importQuota: ScarecrowMacImportQuota
+    var importQuota: ScarecrowMacImportQuota
     private var approval: CheckedContinuation<Bool, Never>?
     private var foregroundEligible = false
 
     public init(
         keychain: ScarecrowNearbyKeychain = ScarecrowMacNearbyViewModel.defaultKeychain(),
         recordingsDirectory: URL? = nil,
+        importQuota: ScarecrowMacImportQuota? = nil,
         onRecordingCommitted: @escaping @MainActor @Sendable () -> Void = {}
     ) {
         self.keychain = keychain
         self.pairingServer = ScarecrowNearbyPairingServer(keychain: keychain)
         let directory = (recordingsDirectory ?? ScarecrowMacLibraryLocation.resolve()).standardizedFileURL
         self.recordingsDirectory = directory
-        self.importQuota = ScarecrowMacImportQuota(recordingsDirectory: directory)
+        self.importQuota = importQuota ?? ScarecrowMacImportQuota(recordingsDirectory: directory)
         self.onRecordingCommitted = onRecordingCommitted
         refreshPairState()
     }
@@ -104,13 +105,16 @@ public final class ScarecrowMacNearbyViewModel: ObservableObject {
     }
 
     @discardableResult
-    public func reconfigure(recordingsDirectory: URL) -> Bool {
+    public func reconfigure(
+        recordingsDirectory: URL,
+        importQuota: ScarecrowMacImportQuota? = nil
+    ) -> Bool {
         guard !isTransferActive else {
             status = "Wait for the current direct transfer to finish before changing folders."
             return false
         }
         self.recordingsDirectory = recordingsDirectory.standardizedFileURL
-        importQuota = ScarecrowMacImportQuota(recordingsDirectory: self.recordingsDirectory)
+        self.importQuota = importQuota ?? ScarecrowMacImportQuota(recordingsDirectory: self.recordingsDirectory)
         reconcileTransferListener()
         return true
     }

@@ -67,6 +67,22 @@
       "generator": "scripts/fixtures/aec-corpus-enrichment/generate_clips.py",
       "transform": "gain x0.10",
       "sha256": "5b3d7df08fcd56bf572b0bd9ff895b93b5dd624dbf0006a6d1baf7c935db74f6"
+    },
+    "native/ScarecrowMacTests/Fixtures/AudioImport/synthetic-tone.m4a": {
+      "kind": "synthetic",
+      "label": "CODEC_DECODE_TONE",
+      "source": "ffmpeg lavfi sine=frequency=440:sample_rate=44100:duration=1",
+      "generator": "ffmpeg AAC-LC encode at 96 kb/s, stereo, 44.1 kHz, fast-start M4A container",
+      "description": "One second of a generated 440 Hz tone for native M4A decoder tests; no captured audio.",
+      "sha256": "2ec0e60d38665e7978f285e47dcb8602910542dac2985ded44c07cb82c9a0313"
+    },
+    "native/ScarecrowMacTests/Fixtures/AudioImport/synthetic-tone.mp3": {
+      "kind": "synthetic",
+      "label": "CODEC_DECODE_TONE",
+      "source": "ffmpeg lavfi sine=frequency=440:sample_rate=44100:duration=1",
+      "generator": "ffmpeg libmp3lame encode at 96 kb/s, stereo, 44.1 kHz",
+      "description": "One second of a generated 440 Hz tone for native MP3 decoder tests; no captured audio.",
+      "sha256": "2de42013b2f3ae7c2cf17a6f2d6626947b1545989560f5633e41cbe797b80af7"
     }
   },
   "json_fixtures": {

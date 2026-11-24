@@ -285,6 +285,7 @@ class RecordingEntry:
     cluster_label: str | None = None
     membership_proven: bool = False
     words: tuple[tuple[float, float, str], ...] | None = None
+    is_audio_import: bool = False
 
     def to_dict(self) -> dict[str, object]:
         payload: dict[str, object] = {
@@ -316,6 +317,8 @@ class RecordingEntry:
             payload["is_sidecar_addition"] = True
         if self.words is not None:
             payload["words"] = [list(word) for word in self.words]
+        if self.is_audio_import:
+            payload["is_audio_import"] = True
         return payload
 
     @property
@@ -344,6 +347,7 @@ class RecordingEntry:
                 "segment_id": str,
                 "cluster_label": str,
                 "membership_proven": bool,
+                "is_audio_import": bool,
             },
         )
         return cls(
@@ -640,6 +644,7 @@ class RecordingDocument:
     participant_metadata: dict = field(default_factory=dict)
     feature_metadata: dict = field(default_factory=dict)
     document_version: int = 2
+    origin: str | None = None
 
     def history_metadata(self) -> dict[str, object]:
         """Versioned bounded undo horizon; checkpoint/delta bytes stay local."""
@@ -711,6 +716,11 @@ class RecordingDocument:
             }
         return {
             **metadata,
+            **(
+                {"origin": self.origin, "display_label": "Imported"}
+                if self.origin == "audio-file-import"
+                else {}
+            ),
             "document_version": self.document_version,
             **(
                 {"feature_metadata": self.feature_metadata}

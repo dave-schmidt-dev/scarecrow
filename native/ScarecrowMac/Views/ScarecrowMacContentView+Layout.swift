@@ -42,22 +42,35 @@ extension ScarecrowMacContentView {
         panel.canCreateDirectories = true
         panel.directoryURL = recordingsDirectory
         guard panel.runModal() == .OK, let selected = panel.url else { return }
+        guard selected.standardizedFileURL != recordingsDirectory.standardizedFileURL else { return }
         guard !nearby.isTransferActive else {
             nearby.receiveReceiverStatus(
                 "Wait for the current direct transfer to finish before changing folders.")
             return
         }
-        do {
-            let directory = try ScarecrowMacLibraryLocation.validateAndPersist(selected)
-            recordingsDirectory = directory
-            shareExporter = ScarecrowMacShareExporter(recordingsDirectory: directory)
-            recordings.reconfigure(recordingsDirectory: directory)
-            libraryDetail.reconfigure(client: ScarecrowRecordingDocumentClient(bridge: model.bridge, recordingsDirectory: directory))
-            Task { await libraryDetail.select(nil) }
-            guard nearby.reconfigure(recordingsDirectory: directory) else { return }
-            Task { await model.reconfigure(recordingsDirectory: directory) }
-        } catch {
-            recordings.reportActionError(error.localizedDescription)
+        Task { @MainActor in
+            do {
+                let directory = try ScarecrowMacLibraryLocation.validate(selected)
+                guard await audioImport.prepareForRootChange() else { return }
+                guard !nearby.isTransferActive else {
+                    nearby.receiveReceiverStatus(
+                        "Wait for the current direct transfer to finish before changing folders.")
+                    return
+                }
+                let quota = ScarecrowMacImportQuota(recordingsDirectory: directory)
+                guard nearby.reconfigure(recordingsDirectory: directory, importQuota: quota) else { return }
+                ScarecrowMacLibraryLocation.persist(directory)
+                importQuota = quota
+                audioImport.reconfigure(recordingsRoot: directory, quota: quota)
+                recordingsDirectory = directory
+                shareExporter = ScarecrowMacShareExporter(recordingsDirectory: directory)
+                recordings.reconfigure(recordingsDirectory: directory)
+                libraryDetail.reconfigure(client: ScarecrowRecordingDocumentClient(bridge: model.bridge, recordingsDirectory: directory))
+                Task { await libraryDetail.select(nil) }
+                await model.reconfigure(recordingsDirectory: directory)
+            } catch {
+                recordings.reportActionError(error.localizedDescription)
+            }
         }
     }
 

@@ -38,7 +38,11 @@ from pathlib import Path
 import numpy as np
 
 from scarecrow.batch_jobs.dropped_intervals import SIDECAR_SCHEMAS
-from scarecrow.recording_document import RecordingDocumentError, compute_digest
+from scarecrow.recording_document import (
+    RecordingDocumentError,
+    compute_digest,
+    compute_entry_digest,
+)
 from scarecrow.session.archive_spans import (
     ArchiveSpanError,
     canonical_asset_id,
@@ -74,6 +78,7 @@ class TurnAudioMap:
     journal_complete: bool = True
     _registry: dict | None = field(default=None, repr=False)
     _paths: dict[str, Path] = field(default_factory=dict, repr=False)
+    _source_digests: dict[str, str] = field(default_factory=dict, repr=False)
 
     def to_dict(self) -> dict:
         """Counts and coordinates only; no transcript text and no session path."""
@@ -93,6 +98,10 @@ class TurnAudioMap:
     def turn(self, turn_id: str) -> dict | None:
         """The turn entry for ``line-<n>``, if the transcript has that line."""
         return next((t for t in self.turns if t["turn_id"] == turn_id), None)
+
+    def source_digest_for_turn(self, turn_id: str) -> str | None:
+        """Return the raw transcript-entry digest without changing map output."""
+        return self._source_digests.get(turn_id)
 
     def read_range(self, item: dict, *, dtype: str = "int16") -> np.ndarray:
         """Return the exact frames of one located range as ``(frames, channels)``.
@@ -198,6 +207,7 @@ def _scan_transcript(raw: bytes):
                     "source": event["source"],
                     "elapsed": elapsed,
                     "digest": compute_digest(line),
+                    "entry_digest": compute_entry_digest(event),
                 }
             )
     return turns, boundaries, clock
@@ -428,6 +438,9 @@ def build_turn_audio_map(session_dir: Path | str, recording_id: str | None = Non
         journal_complete=not ARCHIVE_TURN_SPANS_INCOMPLETE.at(session).exists(),
     )
     result._registry = registry
+    result._source_digests = {
+        f"line-{ref['index']}": ref["entry_digest"] for ref in lines
+    }
     unknown = set(rows) - {f"line-{ref['index']}" for ref in lines}
     if unknown:
         return _unavailable(session, rid, "foreign_journal_turn")

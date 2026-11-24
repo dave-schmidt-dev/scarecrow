@@ -13,6 +13,7 @@ extension ScarecrowMacContentView {
                 ScarecrowRecordingLibraryView(
                     library: recordings,
                     client: ScarecrowRecordingDocumentClient(bridge: model.bridge, recordingsDirectory: recordingsDirectory),
+                    audioImport: audioImport,
                     capabilities: model.capabilities,
                     runtimeState: model.runtimeState,
                     detail: libraryDetail,
@@ -31,15 +32,18 @@ extension ScarecrowMacContentView {
                         }
                     },
                     recover: { row in
-                        selection = .capture
                         switch row.recoveryDisposition {
                         case .legacyReprocess(let markerDigest):
+                            selection = .capture
                             model.reprocessLegacyRecording(
                                 sessionID: row.canonicalDirectoryName,
                                 markerDigest: markerDigest)
                         case .nativeResume:
+                            selection = .capture
                             model.recoverProcessing(sessionID: row.canonicalDirectoryName)
-                        case .none, .legacyUnavailable, .unavailable, .noRecoverableAudio:
+                        case .audioImportResume(let stageID, let intentID, let intentDigest):
+                            Task { await audioImport.resume(stageID: stageID, intentID: intentID, intentDigest: intentDigest) }
+                        case .none, .legacyUnavailable, .unavailable, .noRecoverableAudio, .audioImportUnavailable:
                             break
                         }
                     })
@@ -384,7 +388,7 @@ private struct ScarecrowAudioExportHost<Content: View>: View {
             titleVisibility: .visible) {
             if let row = channelRow {
                 ForEach(row.audioInventory.channels.filter { $0.unavailableReason == nil && !$0.segments.isEmpty }, id: \.name) { channel in
-                    Button(channel.name == "mic" ? "Microphone" : "System Audio") {
+                    Button(ScarecrowRecordingAudioChannel.displayName(for: channel.name)) {
                         channelRow = nil; model.share(row, channelName: channel.name)
                     }
                 }

@@ -331,7 +331,7 @@ def _run_native_pipeline(
 
     def check_processing_control() -> None:
         action = processing_control() if processing_control is not None else None
-        if action in {"skip", "discard"}:
+        if action in {"skip", "discard", "hold"}:
             raise NativePipelineControlRequestedError(action)
 
     def controlled_request_decision(*args, **kwargs):

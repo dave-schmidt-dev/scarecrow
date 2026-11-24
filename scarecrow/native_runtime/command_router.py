@@ -41,6 +41,13 @@ class CommandRouterMixin(LiveSpeakersMixin, LiveSummaryMixin):
 
     def dispatch_archive_command(self, command):
         """Route prior-context work through the existing archive executor."""
+        if command.name in {
+            CommandName.IMPORT_AUDIO_BEGIN,
+            CommandName.IMPORT_AUDIO_STATUS,
+            CommandName.IMPORT_AUDIO_CANCEL,
+            CommandName.IMPORT_AUDIO_RESUME,
+        }:
+            return self.dispatch_import_audio_command(command)
         if command.name is CommandName.PRIOR_CONTEXT:
             from .prior_context import dispatch_prior_context_command
 

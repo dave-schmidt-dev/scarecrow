@@ -332,7 +332,7 @@ class HeadlessCaptureExecutor(
                 fields["code"] = code
             runtime.emit_status(message, warning=warning, error=error, **fields)
 
-    def begin_archive_model_job(self, worker) -> bool:
+    def begin_archive_model_job(self, worker, *, on_release=None) -> bool:
         """Use the existing post-session worker slot without a capture marker."""
         with self._lock:
             if (
@@ -352,6 +352,8 @@ class HeadlessCaptureExecutor(
                     with self._lock:
                         self._pipeline_thread = None
                         self._archive_pipeline_active = False
+                    if on_release is not None:
+                        on_release()
 
             self._archive_pipeline_active = True
             self._pipeline_thread = threading.Thread(

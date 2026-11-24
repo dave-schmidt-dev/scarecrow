@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
+import os
+import stat
 import tempfile
 import time
 import uuid
@@ -36,6 +39,34 @@ _EMBEDDING_MODEL_ID = "pyannote/wespeaker-voxceleb-resnet34-LM"
 
 class DiarizationFailedError(RuntimeError):
     """Diarization was attempted and failed (``diarize_session(strict=True)``)."""
+
+
+def _file_identity(info: os.stat_result) -> tuple[int, ...]:
+    """Return stable metadata for fencing imported audio replacement."""
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _verify_import_audio(path: Path, expected_digest: str) -> tuple[int, ...]:
+    """Hash a regular imported WAV without following links or accepting races."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        before = os.fstat(fd)
+        if not stat.S_ISREG(before.st_mode):
+            raise ValueError("imported_audio_not_regular")
+        digest = hashlib.sha256()
+        while block := os.read(fd, 1024 * 1024):
+            digest.update(block)
+        after = os.fstat(fd)
+        path_identity = _file_identity(path.stat(follow_symlinks=False))
+        if (
+            _file_identity(before) != _file_identity(after)
+            or _file_identity(after) != path_identity
+            or digest.hexdigest() != expected_digest
+        ):
+            raise ValueError("imported_audio_changed_during_diarization")
+        return path_identity
+    finally:
+        os.close(fd)
 
 
 def _diarization_path(session_dir: Path, channel: str, segment: int) -> Path:
@@ -121,6 +152,32 @@ def diarize_session(
 
     protected_names = protected_sidecars or set()
 
+    audio_import_receipt = None
+    from scarecrow.audio_import_receipt import (
+        AUDIO_FILENAME,
+        is_audio_import_address,
+        validate_audio_import,
+    )
+
+    if is_audio_import_address(session_dir.name):
+        try:
+            audio_import_receipt = validate_audio_import(session_dir)
+            if audio_import_receipt.get("recording_id") != session_dir.name:
+                raise ValueError("audio_import_recording_address_mismatch")
+            if n_segments != 1:
+                raise ValueError("audio_import_requires_one_segment")
+        except (OSError, ValueError, TypeError) as exc:
+            log.warning("Imported audio is not eligible for diarization: %s", exc)
+            _progress("Diarization skipped (imported audio verification failed).")
+            if strict:
+                raise DiarizationFailedError(
+                    "imported audio verification failed"
+                ) from exc
+            return False
+        # The imported WAV is the sole system channel, regardless of the
+        # capture-era flag supplied by ordinary recording callers.
+        sys_audio_enabled = True
+
     speakers = find_speakers_note(events)
     if speakers is None:
         _progress("Diarization skipped (no /speakers set).")
@@ -179,6 +236,15 @@ def diarize_session(
                     log.warning("Audio file not found: %s", audio)
                     continue
 
+                import_audio_identity = None
+                if audio_import_receipt is not None:
+                    expected_audio = session_dir / AUDIO_FILENAME
+                    if diarize_channel != "sys" or seg != 1 or audio != expected_audio:
+                        raise ValueError("unexpected_imported_audio_path")
+                    import_audio_identity = _verify_import_audio(
+                        audio, audio_import_receipt["audio_sha256"]
+                    )
+
                 from scarecrow.poststop_speaker_reconciliation import (
                     freeze_archive_input,
                 )
@@ -196,6 +262,14 @@ def diarize_session(
                     pipeline, mono_audio, num_speakers
                 )
                 wall_time = time.monotonic() - t0
+
+                if audio_import_receipt is not None:
+                    verified_identity = _verify_import_audio(
+                        audio, audio_import_receipt["audio_sha256"]
+                    )
+                    if verified_identity != import_audio_identity:
+                        raise ValueError("imported_audio_replaced_during_diarization")
+                    import_audio_identity = verified_identity
 
                 all_detected_speakers.update(
                     s["speaker"] for s in segments if s.get("speaker")
@@ -222,6 +296,8 @@ def diarize_session(
                     "wall_time_seconds": round(wall_time, 2),
                     "segments": segments,
                 }
+                if audio_import_receipt is not None:
+                    sidecar["audio_sha256"] = audio_import_receipt["audio_sha256"]
 
                 if archive_binding is not None:
                     from scarecrow.poststop_speaker_reconciliation import (
@@ -248,6 +324,14 @@ def diarize_session(
                         out_path,
                     )
                 else:
+                    if (
+                        audio_import_receipt is not None
+                        and _file_identity(audio.stat(follow_symlinks=False))
+                        != import_audio_identity
+                    ):
+                        raise ValueError(
+                            "imported_audio_replaced_before_sidecar_publish"
+                        )
                     atomic_write_text(out_path, json.dumps(sidecar, indent=2))
                 _progress(
                     f"  {len(segments)} segments, {wall_time:.1f}s ({device_used})"

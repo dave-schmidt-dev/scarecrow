@@ -247,6 +247,22 @@ def test_stop_in_flight_rejects_commands_and_decisions_but_pongs() -> None:
             )
             + encode_frame(
                 {
+                    "type": "command",
+                    "command": "import_audio_begin",
+                    "request_id": "import-begin",
+                    "payload": {},
+                }
+            )
+            + encode_frame(
+                {
+                    "type": "command",
+                    "command": "import_audio_resume",
+                    "request_id": "import-resume",
+                    "payload": {},
+                }
+            )
+            + encode_frame(
+                {
                     "type": "decision",
                     "request_id": "decision",
                     "kind": "summary",
@@ -256,7 +272,14 @@ def test_stop_in_flight_rejects_commands_and_decisions_but_pongs() -> None:
             + encode_frame({"type": "heartbeat", "request_id": "heartbeat"})
         )
         by_id = {}
-        expected_ids = {"pause", "duplicate", "decision", "heartbeat"}
+        expected_ids = {
+            "pause",
+            "duplicate",
+            "import-begin",
+            "import-resume",
+            "decision",
+            "heartbeat",
+        }
         while set(by_id) != expected_ids:
             frame = recv_frame(client)
             request_id = frame.get("request_id")
@@ -264,11 +287,15 @@ def test_stop_in_flight_rejects_commands_and_decisions_but_pongs() -> None:
                 by_id[request_id] = frame
         assert by_id["pause"]["error_code"] == "busy"
         assert by_id["duplicate"]["error_code"] == "busy"
+        assert by_id["import-begin"]["error_code"] == "busy"
+        assert by_id["import-resume"]["error_code"] == "busy"
         assert by_id["decision"]["error_code"] == "busy"
         # A refusal carries no payload, so the client cannot tell what was
         # refused from its shape; it has to be told.
         assert by_id["pause"]["command"] == "pause"
         assert by_id["duplicate"]["command"] == "stop"
+        assert by_id["import-begin"]["command"] == "import_audio_begin"
+        assert by_id["import-resume"]["command"] == "import_audio_resume"
         assert by_id["decision"]["command"] == "decision"
         assert by_id["heartbeat"]["type"] == "pong"
         # The bridge admits ordinary commands through dispatch_operation;

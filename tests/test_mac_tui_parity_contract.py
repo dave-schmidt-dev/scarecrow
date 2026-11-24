@@ -49,17 +49,18 @@ def test_stop_finalization_and_native_timeout_preserve_bridge_heartbeat() -> Non
 
 def test_processing_controls_are_persistent_across_processing_and_review_ui() -> None:
     app = mac_source()
-    protocol = (ROOT / "scarecrow/runtime_protocol.py").read_text(encoding="utf-8")
+    from scarecrow.runtime_protocol import PROCESSING_CONTROL_FILENAME, CommandName
+
     wrapper = ast.parse(
         function_sources("scarecrow/pipeline", "run_native_post_session_pipeline")[0]
     )
     for command in ("skip_processing", "discard_processing"):
         assert f'"{command}"' in app
-        assert f'"{command}"' in protocol
+        assert CommandName(command).value == command
     assert 'accessibilityIdentifier("skip-processing")' in app
     assert 'accessibilityIdentifier("discard-processing")' in app
     assert "model.runtimeState == .processing" in app
-    assert "PROCESSING_CONTROL_FILENAME" in protocol
+    assert PROCESSING_CONTROL_FILENAME == ".native-processing-control.json"
     imported = {
         (node.module, alias.name, alias.asname or alias.name)
         for node in ast.walk(wrapper)
@@ -151,7 +152,10 @@ def test_processing_controls_are_persistent_across_processing_and_review_ui() ->
             and node.test.left.id == "action"
         )
         assert isinstance(actions, ast.Set)
-        assert {node.value for node in actions.elts} == {"skip", "discard"}, module
+        expected_actions = {"skip", "discard"}
+        if entry == "run_native_pipeline":
+            expected_actions.add("hold")
+        assert {node.value for node in actions.elts} == expected_actions, module
         for name, effect in (
             ("controlled_request_decision", "request_decision"),
             ("resumable_diarize", "diarize"),

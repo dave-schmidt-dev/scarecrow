@@ -275,10 +275,16 @@ class ConnectionMixin:
                 )
                 return True
             archive_command_names = {name.value for name in ARCHIVE_COMMANDS}
-            if (
-                self._stop_finalizing.is_set()
-                and command not in archive_command_names
-                and command not in VOICE_CLIP_COMMANDS
+            stop_sensitive_import_commands = {
+                CommandName.IMPORT_AUDIO_BEGIN.value,
+                CommandName.IMPORT_AUDIO_RESUME.value,
+            }
+            if self._stop_finalizing.is_set() and (
+                command in stop_sensitive_import_commands
+                or (
+                    command not in archive_command_names
+                    and command not in VOICE_CLIP_COMMANDS
+                )
             ):
                 self._send_stop_busy(frame)
                 return True

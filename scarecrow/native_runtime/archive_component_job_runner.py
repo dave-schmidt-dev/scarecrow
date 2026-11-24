@@ -252,9 +252,11 @@ class ArchiveComponentJobRunnerMixin:
                         },
                     )
 
-    def drain_archive_jobs_for_start(self):
+    def drain_archive_jobs_for_start(self, *, timeout_seconds: float = 5.0):
         """Terminate and reap before the capture owner can open audio sources."""
-        deadline = time.monotonic() + 5.0
+        if type(timeout_seconds) not in (int, float) or timeout_seconds <= 0:
+            raise ValueError("invalid archive drain timeout")
+        deadline = time.monotonic() + timeout_seconds
         with self._archive_jobs_lock:
             self._archive_start_pending = True
             for job in self._archive_jobs.values():
@@ -262,6 +264,9 @@ class ArchiveComponentJobRunnerMixin:
                 if job["state"] in {"admitted", "deferred"}:
                     job["state"] = "cancelled"
             child = self._archive_model_child
+        drain_imports = getattr(self, "drain_audio_import_jobs_for_start", None)
+        if callable(drain_imports):
+            drain_imports()
         self.emit_status("Preparing recording resources")
         reaped = child is None or drain_child(child, deadline)
         wait = getattr(self.capture, "drain_archive_model_job", None)

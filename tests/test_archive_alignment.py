@@ -116,13 +116,25 @@ def test_recording_without_sidecar_reads_exactly_as_before(tmp_path):
     aligned = record(tmp_path / "a")
     legacy = record(tmp_path / "b", aligned=False)
     assert not (legacy.session_dir / ALIGNMENT_NAME).exists()
+
+    # Remove the newer stop-witness fields to model a registry written by an
+    # older release. The reader must continue to treat that asset as valid.
+    legacy_path = legacy.session_dir / REGISTRY_NAME
+    legacy_registry = json.loads(legacy_path.read_text())
+    for asset in legacy_registry["assets"]:
+        asset.pop("audio_sha256", None)
+        asset.pop("audio_identity", None)
+    legacy_path.write_text(json.dumps(legacy_registry))
     registry, alignment = loaded(legacy)
     assert alignment is None
     assert set(registry) == {"schema_version", "recording_id", "assets"}
-    # The registry itself is byte-for-byte the same schema with or without it.
+    # New readers can still load an authentic pre-witness registry unchanged.
     a = json.loads((aligned.session_dir / REGISTRY_NAME).read_text())
-    b = json.loads((legacy.session_dir / REGISTRY_NAME).read_text())
-    assert a == b
+    for asset in a["assets"]:
+        asset.pop("audio_sha256", None)
+        asset.pop("audio_identity", None)
+    assert registry == legacy_registry
+    assert registry == a
 
 
 def test_incomplete_asset_never_gains_alignment(tmp_path):

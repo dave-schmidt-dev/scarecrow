@@ -56,8 +56,28 @@ def test_detail_mutation_receipts_drafts_and_snapshot_rendering_are_connected():
     inline = (MAC / "Views/ScarecrowRecordingInlineEditor.swift").read_text()
     client = (MAC / "Services/ScarecrowRecordingDocumentClient.swift").read_text()
 
-    assert "ScarecrowRecordingTranscriptSection(detail: detail)" in view
-    assert "ScarecrowRecordingTranscriptRow(detail: detail, entry: entry)" in transcript
+    transcript_calls = view.split(
+        "private struct ScarecrowRecordingDetailAudioControls", 1
+    )[0]
+    assert transcript_calls.count("ScarecrowRecordingTranscriptSection(") == 2
+    assert (
+        len(
+            re.findall(
+                r"detail:\s*detail,\s*audioPlayback:\s*audioPlayback,\s*"
+                r"libraryRoot:\s*audioLibraryRoot,\s*"
+                r"selectedAudioChannel:\s*selectedAudioChannel",
+                transcript_calls,
+            )
+        )
+        == 2
+    )
+    assert re.search(
+        r"ScarecrowRecordingTranscriptRow\(detail: detail,\s*entry: entry,\s*"
+        r"audioPlayback: audioPlayback,\s*libraryRoot: libraryRoot,\s*"
+        r"selectedAudioChannel: selectedAudioChannel,\s*"
+        r"selectAudioChannel: selectAudioChannel\)",
+        transcript,
+    )
     assert (
         'ScarecrowRecordingInlineEditor(detail: detail, kind: "transcript", '
         "text: entry.text, entry: entry)" in transcript
@@ -144,6 +164,7 @@ def test_legacy_recovery_notice_routes_to_filter_and_requires_new_run_confirmati
     detail = (MAC / "Views/ScarecrowRecordingDetailView.swift").read_text()
     library = (MAC / "Views/ScarecrowRecordingLibraryView.swift").read_text()
     root = (MAC / "Views/ScarecrowMacContentView.swift").read_text()
+    layout = (MAC / "Views/ScarecrowMacContentView+Layout.swift").read_text()
     recordings = (MAC / "ViewModels/ScarecrowMacRecordingsViewModel.swift").read_text()
     row_types = (MAC / "Models/ScarecrowMacRecordingTypes.swift").read_text()
     controls = (
@@ -156,11 +177,13 @@ def test_legacy_recovery_notice_routes_to_filter_and_requires_new_run_confirmati
     assert "case .legacyReprocess(let markerDigest)" in screens
     assert '"action": "reprocess_legacy"' in controls
     assert "model.recoverProcessing(sessionID: row.canonicalDirectoryName)" in screens
+    assert "audioImport.reconfigure(recordingsRoot: directory, quota: quota)" in layout
+    assert "recordings.reconfigure(recordingsDirectory: directory)" in layout
     assert 'case recovery = "Needs recovery"' in recordings
     assert "case .recovery: matchesFilter = row.needsRecovery" in recordings
     assert (
-        "case .legacyReprocess, .legacyUnavailable, .noRecoverableAudio: true"
-        in row_types
+        "case .legacyReprocess, .legacyUnavailable, "
+        ".noRecoverableAudio, .audioImportResume: true" in row_types
     )
     assert 'Button("Reprocess as a new run")' in detail
     assert "does not resume that old decision" in detail

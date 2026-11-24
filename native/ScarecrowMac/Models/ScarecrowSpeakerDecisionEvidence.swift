@@ -1,4 +1,16 @@
 import Foundation
+import CoreFoundation
+
+private func audioSeekWireInt64(_ value: Any?) -> Int64? {
+    guard let number = value as? NSNumber,
+          CFGetTypeID(number) != CFBooleanGetTypeID(),
+          number.stringValue.range(of: #"^(0|[1-9][0-9]*)$"#, options: .regularExpression) != nil else { return nil }
+    return Int64(number.stringValue)
+}
+
+private func audioSeekWireInt(_ value: Any?) -> Int? {
+    audioSeekWireInt64(value).flatMap { Int(exactly: $0) }
+}
 
 public struct ScarecrowSpeakerSplitCandidate: Equatable, Sendable, Identifiable {
     public let entryID: String
@@ -261,6 +273,17 @@ public struct ScarecrowSpeakerAudioRange: Equatable, Sendable {
     public let duration: Double
     public let byteCount: Int64
     public let modified: Double
+    public let audioSHA256: String?
+    public let assetFrames: Int64?
+    public let sampleRate: Int?
+
+    public init(file: String, start: Double, end: Double, duration: Double,
+                byteCount: Int64, modified: Double, audioSHA256: String? = nil,
+                assetFrames: Int64? = nil, sampleRate: Int? = nil) {
+        self.file = file; self.start = start; self.end = end; self.duration = duration
+        self.byteCount = byteCount; self.modified = modified; self.audioSHA256 = audioSHA256
+        self.assetFrames = assetFrames; self.sampleRate = sampleRate
+    }
 
     static func decode(_ value: Any, source: String?) -> Self? {
         guard let raw = value as? [String: Any], let file = raw["file"] as? String,
@@ -270,6 +293,16 @@ public struct ScarecrowSpeakerAudioRange: Equatable, Sendable {
               let modified = raw["modified_s"] as? Double,
               [start, end, duration, modified].allSatisfy(\.isFinite),
               start >= 0, end > start, end <= duration + 0.0001 else { return nil }
+        let digest = raw["audio_sha256"] as? String
+        if let digest, digest.range(of: #"^[0-9a-f]{64}$"#, options: .regularExpression) == nil { return nil }
+        let assetFrames = recordingWireInteger(raw["asset_frames"]).flatMap(Int64.init(exactly:))
+        let sampleRate = recordingWireInteger(raw["sample_rate"])
+        if digest == nil {
+            guard assetFrames == nil, sampleRate == nil else { return nil }
+        } else {
+            guard let assetFrames, assetFrames > 0,
+                  let sampleRate, sampleRate > 0 else { return nil }
+        }
         let base: String
         switch source {
         case "sys": base = "audio_sys"
@@ -278,7 +311,16 @@ public struct ScarecrowSpeakerAudioRange: Equatable, Sendable {
         }
         guard file.range(of: "^" + base + "(?:_seg[1-9][0-9]*)?\\.(?:wav|flac)$",
                          options: .regularExpression) != nil else { return nil }
-        return .init(file: file, start: start, end: end, duration: duration, byteCount: bytes, modified: modified)
+        return .init(file: file, start: start, end: end, duration: duration, byteCount: bytes, modified: modified,
+                     audioSHA256: digest, assetFrames: assetFrames, sampleRate: sampleRate)
+    }
+
+    static func fromSeekRange(_ range: ScarecrowRecordingAudioSeekRange) -> Self {
+        .init(file: range.file, start: range.startSeconds, end: range.endSeconds,
+              duration: range.durationSeconds, byteCount: range.byteCount,
+              modified: Double(range.modifiedNanoseconds) / 1_000_000_000,
+              audioSHA256: range.audioSHA256, assetFrames: Int64(range.assetFrames),
+              sampleRate: range.sampleRate)
     }
 }
 
@@ -294,4 +336,110 @@ public struct ScarecrowSpeakerAudioSample: Equatable, Sendable {
         guard ranges.count == rows.count else { return nil }
         return .init(isExactQuote: kind == "quote", ranges: ranges)
     }
+}
+
+/// A transcript entry's verified position in one archived audio asset.
+public struct ScarecrowRecordingAudioSeekRange: Equatable, Sendable {
+    public let audioAssetID: String
+    public let file: String
+    public let startFrame: Int
+    public let endFrame: Int
+    public let sampleRate: Int
+    public let assetFrames: Int
+    public let audioSHA256: String
+    public let byteCount: Int64
+    public let modifiedNanoseconds: Int64
+
+    public var startSeconds: Double { Double(startFrame) / Double(sampleRate) }
+    public var endSeconds: Double { Double(endFrame) / Double(sampleRate) }
+    public var durationSeconds: Double { Double(assetFrames) / Double(sampleRate) }
+
+    static func decode(_ value: Any, source: String) -> Self? {
+        guard let raw = value as? [String: Any],
+              Set(raw.keys) == ["audio_asset_id", "file", "start_frame", "end_frame", "sample_rate",
+                                "asset_frames", "audio_sha256", "byte_count", "modified_ns"],
+              let assetID = raw["audio_asset_id"] as? String,
+              let file = raw["file"] as? String,
+              let start = audioSeekWireInt(raw["start_frame"]),
+              let end = audioSeekWireInt(raw["end_frame"]),
+              let rate = audioSeekWireInt(raw["sample_rate"]),
+              let frames = audioSeekWireInt(raw["asset_frames"]),
+              let digest = raw["audio_sha256"] as? String,
+              digest.range(of: #"^[0-9a-f]{64}$"#, options: .regularExpression) != nil,
+              let bytes = audioSeekWireInt64(raw["byte_count"]), bytes > 0,
+              let modified = audioSeekWireInt64(raw["modified_ns"]),
+              start >= 0, end > start, rate > 0, frames > 0, end <= frames,
+              validAsset(assetID, file: file, source: source) else { return nil }
+        return .init(audioAssetID: assetID, file: file, startFrame: start, endFrame: end,
+                     sampleRate: rate, assetFrames: frames, audioSHA256: digest,
+                     byteCount: bytes, modifiedNanoseconds: modified)
+    }
+
+    private static func validAsset(_ assetID: String, file: String, source: String) -> Bool {
+        guard let ext = file.split(separator: ".").last, ["wav", "flac"].contains(String(ext)),
+              file == "\(assetID).\(ext)" else { return false }
+        switch source {
+        case "mic":
+            return assetID.range(of: #"^(audio|aec_near_input)(?:_seg[2-9]|_seg[1-9][0-9]+)?$"#,
+                                 options: .regularExpression) != nil
+        case "sys":
+            return assetID.range(of: #"^audio_sys(?:_seg[2-9]|_seg[1-9][0-9]+)?$"#,
+                                 options: .regularExpression) != nil
+        default:
+            return false
+        }
+    }
+}
+
+/// Optional, source-bound replay evidence projected for one transcript entry.
+public struct ScarecrowRecordingAudioSeek: Equatable, Sendable {
+    public enum Status: String, Sendable { case seekable, quoteOnly = "quote_only", unavailable }
+    public enum Precision: String, Sendable { case exact, sttChunk = "stt_chunk" }
+
+    public let status: Status
+    public let reason: String?
+    public let entryID: String
+    public let sourceDigest: String?
+    public let source: String
+    public let precision: Precision
+    public let ranges: [ScarecrowRecordingAudioSeekRange]
+
+    static func decode(_ value: Any?, entryID: String, sourceDigest: String, source: String) -> Self? {
+        guard let raw = value as? [String: Any],
+              Set(raw.keys) == ["status", "entry_id", "source_digest", "source", "precision", "ranges"]
+                || Set(raw.keys) == ["status", "reason", "entry_id", "source_digest", "source", "precision", "ranges"],
+              let rawStatus = raw["status"] as? String, let status = Status(rawValue: rawStatus),
+              let rawEntryID = raw["entry_id"] as? String, rawEntryID == entryID,
+              let rawSource = raw["source"] as? String, rawSource == source,
+              ["mic", "sys"].contains(rawSource),
+              let rawPrecision = raw["precision"] as? String, let precision = Precision(rawValue: rawPrecision),
+              let rawRanges = raw["ranges"] as? [Any], rawRanges.count <= 64 else { return nil }
+        let digest = raw["source_digest"] as? String
+        guard raw["source_digest"] is NSNull || digest != nil else { return nil }
+        if let digest {
+            guard digest == sourceDigest,
+                  digest.range(of: #"^[0-9a-f]{64}$"#, options: .regularExpression) != nil else { return nil }
+        }
+        if let rawReason = raw["reason"] {
+            guard let value = rawReason as? String, !value.isEmpty, value.utf8.count <= 256 else { return nil }
+        }
+        let reason = raw["reason"] as? String
+        if let reason, reason.isEmpty || reason.utf8.count > 256 { return nil }
+        let ranges = rawRanges.compactMap { ScarecrowRecordingAudioSeekRange.decode($0, source: rawSource) }
+        guard ranges.count == rawRanges.count else { return nil }
+        switch status {
+        case .seekable:
+            guard digest != nil, reason == nil, ranges.count == 1,
+                  !ranges[0].audioAssetID.hasPrefix("aec_near_input") else { return nil }
+        case .quoteOnly:
+            guard digest != nil, reason == "aec_support_only", rawSource == "mic",
+                  !ranges.isEmpty, ranges.allSatisfy({ $0.audioAssetID.hasPrefix("aec_near_input") }) else { return nil }
+        case .unavailable:
+            guard ranges.isEmpty, let reason, !reason.isEmpty else { return nil }
+        }
+        return .init(status: status, reason: reason, entryID: rawEntryID, sourceDigest: digest,
+                     source: rawSource, precision: precision, ranges: ranges)
+    }
+
+    public var isApproximate: Bool { precision == .sttChunk }
 }

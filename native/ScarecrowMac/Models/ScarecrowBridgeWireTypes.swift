@@ -215,6 +215,7 @@ public enum ScarecrowBridgeFrameParser {
         "recording_report_templates", "recording_report_submit",
         "recording_report_status", "recording_report_cancel",
         "archive_job_admit", "archive_job_start", "archive_job_status", "archive_job_cancel",
+        "import_audio_begin", "import_audio_status", "import_audio_cancel", "import_audio_resume",
         "recording_trash_prepare", "recording_trash_status", "recording_trash_move",
         "recording_trash_result", "recording_trash_reconcile",
         "recording_read",

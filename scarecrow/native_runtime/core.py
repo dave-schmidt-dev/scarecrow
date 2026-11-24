@@ -16,6 +16,9 @@ from scarecrow.capture_executor import (
     RuntimeCommandError,
     _PreparedInputSwitch,  # noqa: F401 - compatibility import path
 )
+from scarecrow.capture_executor.imported_postprocessing import (
+    ImportedPostprocessingMixin,
+)
 from scarecrow.capture_lifecycle import (
     CaptureLifecycle,
     OperationHandle,
@@ -54,6 +57,7 @@ from .archive_operations import (
     is_read_only_snapshot,
     recovery_admission,
 )
+from .audio_import import RuntimeAudioImportMixin
 from .capture_controls import RuntimeCaptureControlsMixin
 from .command_router import CommandRouterMixin
 from .component_configuration import configure_components
@@ -79,6 +83,8 @@ class RuntimeCoordinator(
     ArchiveOperationsMixin,
     SummaryAdmissionMixin,
     ArchiveComponentJobsMixin,
+    ImportedPostprocessingMixin,
+    RuntimeAudioImportMixin,
     SummaryVersionsMixin,
     RuntimeVoicesMixin,
     RuntimeVoiceInferenceMixin,
@@ -156,6 +162,7 @@ class RuntimeCoordinator(
             component_state_root,
         )
         self._init_archive_jobs()
+        self._init_audio_import_jobs()
         initialize_enrichment(self, **enrichment_options)
         bind_runtime = getattr(self.capture, "bind_runtime", None)
         if callable(bind_runtime):
@@ -413,8 +420,18 @@ class RuntimeCoordinator(
         )
 
     def shutdown(self) -> None:
-        if self._archive_jobs or self._archive_model_child is not None:
-            self.drain_archive_jobs_for_start()
+        if (
+            self._archive_jobs
+            or self._archive_model_child is not None
+            or self._audio_import_jobs
+        ):
+            try:
+                # An import RPC may be completing its bounded 60-second warmup.
+                self.drain_archive_jobs_for_start(timeout_seconds=75.0)
+            except Exception:
+                # Shutdown still fences publication below. A late import worker
+                # may finish its RPC, but cannot publish after the fence.
+                log.exception("archive work did not drain before shutdown")
         self.shutdown_voice_clips()
         self.shutdown_voice_inference()
         self.shutdown_components()

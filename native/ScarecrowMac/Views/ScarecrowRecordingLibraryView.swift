@@ -1,9 +1,11 @@
 import AppKit
 import SwiftUI
 import ScarecrowShared
+import UniformTypeIdentifiers
 
 struct ScarecrowRecordingLibraryView: View {
     @ObservedObject var library: ScarecrowMacRecordingsViewModel
+    @StateObject private var audioImport: ScarecrowMacAudioImportViewModel
     @StateObject private var trash: ScarecrowRecordingTrash
     @State private var confirmsTrash: ScarecrowMacRecordingRow?
     @State private var confirmsRestore: ScarecrowRecordingTrash.Pending?
@@ -29,6 +31,7 @@ struct ScarecrowRecordingLibraryView: View {
     private var searchText: String { library.query }
 
     init(library: ScarecrowMacRecordingsViewModel, client: ScarecrowRecordingDocumentClient,
+         audioImport: ScarecrowMacAudioImportViewModel? = nil,
          autoRefresh: Bool = true, capabilities: Set<String> = [], runtimeState: ScarecrowBridgeRuntimeState = .idle,
          detail: ScarecrowRecordingDetailViewModel? = nil,
          audioExport: ScarecrowRecordingExportViewModel? = nil,
@@ -38,6 +41,12 @@ struct ScarecrowRecordingLibraryView: View {
          share: @escaping (ScarecrowMacRecordingRow) -> Void = { _ in },
          recover: @escaping (ScarecrowMacRecordingRow) -> Void = { _ in }) {
         self.library = library; self.client = client; self.capabilities = capabilities; self.autoRefresh = autoRefresh; self.runtimeState = runtimeState
+        _audioImport = StateObject(wrappedValue: audioImport ?? ScarecrowMacAudioImportViewModel(
+            bridge: client.bridge,
+            recordingsRoot: library.recordingsDirectory,
+            quota: ScarecrowMacImportQuota(recordingsDirectory: library.recordingsDirectory),
+            refreshLibrary: { [weak library] in library?.refresh() }
+        ))
         self.suggestTitle = suggestTitle
         self.rename = rename; self.editDetails = editDetails; self.share = share; self.recover = recover
         self.audioExport = audioExport ?? .inert
@@ -74,6 +83,7 @@ struct ScarecrowRecordingLibraryView: View {
                     }
                 }.accessibilityIdentifier("scarecrow.trash.recovery.\(pending.id)")
             }
+            audioImportStatus
             if selectedID != nil {
                 if landedReviewTimedOut, detail.selectedTab == "Summary" {
                     ScarecrowReviewTimeoutNotice()
@@ -91,11 +101,15 @@ struct ScarecrowRecordingLibraryView: View {
                    voiceReview: { label in
                     voiceCache.viewModel(capabilities: capabilities, bridge: client.bridge,
                                          recordingID: selectedID ?? "", label: label)
-                })
+                }, audioPlayback: library.playback, audioLibraryRoot: library.recordingsDirectory)
             } else {
                 HStack {
                     Text("Library").scarecrowFont(.title2)
                     Spacer()
+                    Button("Import Audio…", systemImage: "waveform.badge.plus") { chooseAudioFile() }
+                        .buttonStyle(ScarecrowMacActionButtonStyle(emphasis: .prominent))
+                        .disabled(!audioImport.canChooseFile || exportPending)
+                        .accessibilityIdentifier("scarecrow.recordings.importAudio")
                     refreshButton
                 }
                 TextField("Search title or transcript", text: Binding(get: { library.query }, set: { value in library.search(value) }))
@@ -199,6 +213,50 @@ struct ScarecrowRecordingLibraryView: View {
         }
     }
 
+    @ViewBuilder
+    private var audioImportStatus: some View {
+        if let message = audioImport.statusMessage {
+            ScarecrowSessionCard {
+                HStack(spacing: ScarecrowDesign.Spacing.m) {
+                    VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
+                        Text(message).scarecrowFont(.caption)
+                            .accessibilityIdentifier("scarecrow.recordings.importStatus")
+                        if let progress = audioImport.progressFraction {
+                            ProgressView(value: progress)
+                                .accessibilityLabel("Audio import progress")
+                        } else if audioImport.isBusy {
+                            ProgressView()
+                        }
+                    }
+                    Spacer(minLength: 0)
+                    if audioImport.canCancel {
+                        Button(audioImport.cancelLabel) { audioImport.cancel() }
+                            .buttonStyle(ScarecrowMacActionButtonStyle())
+                            .accessibilityIdentifier("scarecrow.recordings.importCancel")
+                    } else if audioImport.canRetry {
+                        Button(audioImport.retryLabel) { audioImport.retry() }
+                            .buttonStyle(ScarecrowMacActionButtonStyle(emphasis: .prominent))
+                            .accessibilityIdentifier("scarecrow.recordings.importResume")
+                    }
+                }
+            }
+        }
+    }
+
+    private func chooseAudioFile() {
+        let panel = NSOpenPanel()
+        panel.title = "Import Audio File"
+        panel.prompt = "Import Audio"
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = ["wav", "m4a", "mp3"].compactMap { UTType(filenameExtension: $0) }
+        panel.begin { result in
+            guard result == .OK, let url = panel.url else { return }
+            Task { @MainActor in audioImport.importFile(from: url) }
+        }
+    }
+
     private func recordingCard(_ row: ScarecrowMacRecordingRow) -> some View {
         ScarecrowSessionCard(padding: ScarecrowDesign.Spacing.m) {
             VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
@@ -229,12 +287,19 @@ struct ScarecrowRecordingLibraryView: View {
                 if case .noRecoverableAudio(let reason) = row.recoveryDisposition {
                     Text(reason).scarecrowFont(.caption).foregroundStyle(Color.scarecrowError)
                 }
+                if case .audioImportUnavailable(let reason) = row.recoveryDisposition {
+                    Text(reason).scarecrowFont(.caption).foregroundStyle(Color.scarecrowError)
+                }
                 if let phase = row.processingPhase { Text(phase).scarecrowFont(.caption.monospaced()) }
                 if let details = row.details { Text(details).scarecrowFont(.caption).foregroundStyle(Color.scarecrowTextSecondary) }
                 if let result = library.searchResults.first(where: { $0.address == row.canonicalDirectoryName }) {
                     Text(result.snippet).scarecrowFont(.caption).lineLimit(3)
                 }
                 Text(Self.locationLabel(row)).scarecrowFont(.caption).foregroundStyle(Color.scarecrowTextMuted)
+                if let provenance = row.importedSourceDescription {
+                    Text(provenance).scarecrowFont(.caption.monospaced()).foregroundStyle(Color.scarecrowTextMuted)
+                        .accessibilityIdentifier("scarecrow.recordings.importProvenance.\(row.canonicalDirectoryName)")
+                }
                 if let badge = row.transferBadge { Text(badge.rawValue).scarecrowFont(.caption) }
                 Text(row.artifacts.contains(where: { $0.kind == .summary }) ? "Summary saved" : "No summary saved")
                     .scarecrowFont(.caption).foregroundStyle(Color.scarecrowTextMuted)
@@ -271,6 +336,9 @@ struct ScarecrowRecordingLibraryView: View {
                 } else if case .nativeResume = row.recoveryDisposition {
                     Button(ScarecrowRecordingDetailView.recoveryLabel(for: row)) { recover(row) }
                         .disabled(recoveryIsBusy || exportPending)
+                    } else if case .audioImportResume = row.recoveryDisposition {
+                        Button("Resume import") { recover(row) }
+                            .disabled(audioImport.isBusy || recoveryIsBusy || exportPending)
                 }
             }
         }
@@ -361,7 +429,11 @@ struct ScarecrowRecordingLibraryView: View {
     }
     private static func locationLabel(_ row: ScarecrowMacRecordingRow) -> String {
         if row.location == .both { return "Available on Mac and iPhone" }
-        return row.source == .phone ? "From iPhone · saved on this Mac" : "Saved on this Mac"
+        return switch row.source {
+        case .phone: "From iPhone · saved on this Mac"
+        case .imported: "Imported audio · saved on this Mac"
+        case .local: "Saved on this Mac"
+        }
     }
     private static func recordingHeadline(_ row: ScarecrowMacRecordingRow) -> String {
         row.displayTitle ?? row.recordedAt.formatted(date: .abbreviated, time: .shortened)
@@ -380,7 +452,7 @@ private struct ScarecrowLibraryPlaybackControls: View {
         VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
             ForEach(row.audioInventory.channels, id: \.name) { channel in
                 HStack {
-                    channelButton(channel.name, title: channel.name == "mic" ? "Mic" : "System")
+                    channelButton(channel.name, title: Self.channelTitle(channel.name))
                         .disabled(channel.unavailableReason != nil)
                     if let reason = channel.unavailableReason { Text(reason).scarecrowFont(.caption).foregroundStyle(Color.scarecrowError) }
                 }
@@ -418,5 +490,14 @@ private struct ScarecrowLibraryPlaybackControls: View {
             Label(title, systemImage: selected && playback.isPlaying ? "pause.fill" : "play.fill")
         }.buttonStyle(ScarecrowMacArtifactChipStyle())
          .accessibilityIdentifier("scarecrow.recordings.play.\(row.canonicalDirectoryName).\(name)")
+    }
+
+    private static func channelTitle(_ name: String) -> String {
+        switch name {
+        case "mic": "Mic"
+        case "sys": "System"
+        case "imported": "Imported"
+        default: name.capitalized
+        }
     }
 }

@@ -64,7 +64,7 @@ public struct ScarecrowMacShareExporter: Sendable {
         let inventory = inventory ?? row.audioInventory
         guard inventory.unavailableReason == nil,
               let channel = inventory.channels.first(where: { $0.name == channelName }),
-              ["mic", "sys"].contains(channel.name), channel.unavailableReason == nil,
+              ["mic", "sys", "imported"].contains(channel.name), channel.unavailableReason == nil,
               !channel.segments.isEmpty, channel.duration != nil,
               channel.segments.map(\.number) == Array(1...channel.segments.count) else {
             throw ScarecrowMacShareExporterError.invalidSource

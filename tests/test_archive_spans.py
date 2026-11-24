@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import threading
@@ -12,6 +13,7 @@ import numpy as np
 import pytest
 import soundfile as sf
 
+import scarecrow.session.archive_spans as archive_spans_module
 from scarecrow.session import Session
 from scarecrow.session.archive_spans import (
     ArchiveSpanError,
@@ -145,9 +147,59 @@ def test_legacy_missing_corrupt_marker_and_symlink_assets(tmp_path):
     path.symlink_to(path.with_suffix(".original"))
     with pytest.raises(ArchiveSpanError):
         load_archive_spans(session.session_dir, "recording")
+    path.unlink()
     (session.session_dir / "archive_spans.json").write_text('{"schema_version":')
     with pytest.raises(ArchiveSpanError):
         load_archive_spans(session.session_dir, "recording")
+
+
+def test_terminal_pins_closed_audio_identity_outside_lock_with_marker_present(
+    tmp_path, monkeypatch
+):
+    session = Session(base_dir=tmp_path)
+    registry = session.begin_archive_spans("recording")
+    ctx = context()
+    registry.register(ctx)
+    wav = session.session_dir / "audio.wav"
+    sf.write(wav, np.arange(480, dtype=np.int16), 48000, subtype="PCM_16")
+    marker = wav.with_name(wav.name + ".incomplete")
+    marker.touch()
+    expected = hashlib.sha256(wav.read_bytes()).hexdigest()
+
+    original_pin = archive_spans_module._asset_identity
+    acquired = threading.Event()
+
+    def pin_without_holding_session_lock(directory, asset, path):
+        def acquire_from_another_thread():
+            with session._mutation_lock:
+                acquired.set()
+
+        contender = threading.Thread(target=acquire_from_another_thread)
+        contender.start()
+        assert acquired.wait(1), "audio hashing held the session mutation lock"
+        contender.join(1)
+        return original_pin(directory, asset, path)
+
+    monkeypatch.setattr(
+        archive_spans_module,
+        "_asset_identity",
+        pin_without_holding_session_lock,
+    )
+    registry.terminal(ctx, 480, True)
+    assert marker.exists()  # the producer removes it after the registry commit
+    marker.unlink()
+    loaded = load_archive_spans(session.session_dir, "recording")
+    assert loaded["assets"][0]["audio_sha256"] is None
+    assert loaded["assets"][0]["audio_identity"] is not None
+
+    from scarecrow.session.archive_asset_sealing import seal_closed_audio_assets
+
+    assert seal_closed_audio_assets(session.session_dir) == {
+        "sealed": 1,
+        "unavailable": 0,
+    }
+    loaded = load_archive_spans(session.session_dir, "recording")
+    assert loaded["assets"][0]["audio_sha256"] == expected
 
 
 def test_interval_requires_exact_context_and_ack(tmp_path):

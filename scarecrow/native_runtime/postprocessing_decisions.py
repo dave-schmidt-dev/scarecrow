@@ -86,6 +86,13 @@ class PostprocessingDecisionsMixin:
                     self._transition(
                         RuntimeState.DISCARDED if discarded else RuntimeState.STOPPED
                     )
+                elif (
+                    session is not None
+                    and session
+                    is getattr(self.capture, "_import_processing_session", None)
+                    and not self.capture.post_processing_pending
+                ):
+                    self._transition(RuntimeState.STOPPED)
             self._emit(
                 EventName.PIPELINE_FINISHED,
                 success=success,
@@ -244,11 +251,7 @@ class PostprocessingDecisionsMixin:
                 waiter,
                 wait=wait,
                 clock=time.monotonic,
-                heartbeat=lambda: self.emit_status(
-                    "Waiting for native decision",
-                    request_id=request.request_id,
-                    kind=request.kind.value,
-                ),
+                heartbeat=lambda: self._decision_wait_heartbeat(request),
             )
             if result is not None:
                 self._emit(
@@ -260,6 +263,21 @@ class PostprocessingDecisionsMixin:
                 )
             return result
         return None
+
+    def _decision_wait_heartbeat(self, request):
+        capture = self.capture
+        if getattr(capture, "_import_hold_requested", False) and (
+            capture.session is not None
+            and capture.session is getattr(capture, "_import_processing_session", None)
+        ):
+            from scarecrow.pipeline import NativePipelineControlRequestedError
+
+            raise NativePipelineControlRequestedError("hold")
+        self.emit_status(
+            "Waiting for native decision",
+            request_id=request.request_id,
+            kind=request.kind.value,
+        )
 
     def request_speaker_decision(
         self,

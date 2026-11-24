@@ -3,15 +3,40 @@ import CryptoKit
 import Darwin
 import Foundation
 
+public struct ScarecrowRecordingAssetVerification: Equatable, Sendable {
+    public let url: URL
+    public let audioSHA256: String
+    public let assetFrames: Int64
+    public let sampleRate: Int
+    public let byteCount: Int64?
+    public let modifiedNanoseconds: Int64?
+
+    public init(url: URL, audioSHA256: String, assetFrames: Int64, sampleRate: Int,
+                byteCount: Int64? = nil, modifiedNanoseconds: Int64? = nil) {
+        self.url = url
+        self.audioSHA256 = audioSHA256
+        self.assetFrames = assetFrames
+        self.sampleRate = sampleRate
+        self.byteCount = byteCount
+        self.modifiedNanoseconds = modifiedNanoseconds
+    }
+}
+
 public struct ScarecrowRecordingAudioSegment: Equatable, Sendable {
     public let number: Int
     public let url: URL
     public let duration: Double?
     public let byteCount: Int64
     public let modifiedAt: Date?
-    public init(number: Int, url: URL, duration: Double?, byteCount: Int64 = 0, modifiedAt: Date? = nil) {
+    public let expectedSHA256: String?
+    public let expectedFrames: Int64?
+    public let expectedSampleRate: Int?
+    public init(number: Int, url: URL, duration: Double?, byteCount: Int64 = 0, modifiedAt: Date? = nil,
+                expectedSHA256: String? = nil, expectedFrames: Int64? = nil,
+                expectedSampleRate: Int? = nil) {
         self.number = number; self.url = url; self.duration = duration
-        self.byteCount = byteCount; self.modifiedAt = modifiedAt
+        self.byteCount = byteCount; self.modifiedAt = modifiedAt; self.expectedSHA256 = expectedSHA256
+        self.expectedFrames = expectedFrames; self.expectedSampleRate = expectedSampleRate
     }
     public func isCurrent() -> Bool {
         guard ScarecrowMacRecordingAudioInventory.regular(url),
@@ -26,6 +51,15 @@ public struct ScarecrowRecordingAudioChannel: Equatable, Sendable {
     public let name: String
     public let segments: [ScarecrowRecordingAudioSegment]
     public let unavailableReason: String?
+    public static func displayName(for name: String) -> String {
+        switch name {
+        case "mic": "Mic"
+        case "sys": "System Audio"
+        case "imported": "Imported"
+        case ScarecrowRecordingMixedAlignment.channelName: "Mixed"
+        default: "Audio"
+        }
+    }
     public init(name: String, segments: [ScarecrowRecordingAudioSegment] = [], unavailableReason: String? = nil) {
         self.name = name; self.segments = segments; self.unavailableReason = unavailableReason
     }
@@ -73,9 +107,39 @@ public struct ScarecrowMacRecordingAudioInventory: Equatable, Sendable {
         return values.isDirectory == true && values.isSymbolicLink != true
             && url.standardizedFileURL.path == url.resolvingSymlinksInPath().standardizedFileURL.path
     }
+    static func verification(for range: ScarecrowRecordingAudioSeekRange,
+                             segment: ScarecrowRecordingAudioSegment) -> ScarecrowRecordingAssetVerification? {
+        guard segment.url.lastPathComponent == range.file,
+              segment.url.deletingPathExtension().lastPathComponent == range.audioAssetID,
+              regular(segment.url), segment.byteCount == range.byteCount,
+              fileSizeAndModificationMatch(segment.url, byteCount: range.byteCount,
+                                           modifiedNanoseconds: range.modifiedNanoseconds) else { return nil }
+        return .init(url: segment.url, audioSHA256: range.audioSHA256,
+                     assetFrames: Int64(range.assetFrames), sampleRate: range.sampleRate,
+                     byteCount: range.byteCount, modifiedNanoseconds: range.modifiedNanoseconds)
+    }
+    static func fileSizeAndModificationMatch(_ url: URL, byteCount: Int64,
+                                             modifiedNanoseconds: Int64) -> Bool {
+        var info = Darwin.stat()
+        guard Darwin.lstat(url.path, &info) == 0,
+              (info.st_mode & S_IFMT) == S_IFREG,
+              Int64(info.st_size) == byteCount,
+              info.st_mtimespec.tv_sec >= 0,
+              info.st_mtimespec.tv_sec <= Int64.max / 1_000_000_000 else { return false }
+        let seconds = Int64(info.st_mtimespec.tv_sec) * 1_000_000_000
+        let (actual, overflow) = seconds.addingReportingOverflow(Int64(info.st_mtimespec.tv_nsec))
+        return !overflow && actual == modifiedNanoseconds
+    }
     public static func scan(session: URL, libraryRoot: URL,
                             durationReader: @Sendable (URL) -> Double? = audioDuration,
                             frameReader: ScarecrowRecordingMixedAlignment.FrameReader = ScarecrowRecordingMixedAlignment.audioFrames) -> Self {
+        scan(session: session, libraryRoot: libraryRoot, durationReader: durationReader,
+             frameReader: frameReader, verifiedAudioImportReceipt: nil)
+    }
+    static func scan(session: URL, libraryRoot: URL,
+                     durationReader: @Sendable (URL) -> Double?,
+                     frameReader: ScarecrowRecordingMixedAlignment.FrameReader,
+                     verifiedAudioImportReceipt: ScarecrowMacAudioImportReceipt?) -> Self {
         let root = libraryRoot.standardizedFileURL; let session = session.standardizedFileURL
         guard directory(root), directory(session), session.deletingLastPathComponent() == root else {
             return .init(unavailableReason: "Audio is outside this library.")
@@ -111,6 +175,21 @@ public struct ScarecrowMacRecordingAudioInventory: Equatable, Sendable {
             let url = session.appendingPathComponent("audio.wav")
             return .init(channels: [.init(name: "mic", segments: [segment(url, number: 1, durationReader: durationReader)])])
         }
+        if names.contains("audio_import.json") {
+            guard let receipt = verifiedAudioImportReceipt ?? ScarecrowMacAudioImportReceipt.loadAndVerify(session: session),
+                  receipt.recordingID == session.lastPathComponent else {
+                return .init(unavailableReason: "Imported audio receipt could not be verified.")
+            }
+            let url = session.appendingPathComponent("audio_sys.wav")
+            guard let measured = frameReader(url), measured.frames == Int64(receipt.frames),
+                  measured.rate == 16_000 else {
+                return .init(unavailableReason: "Imported audio timing could not be verified.")
+            }
+            let imported = segment(url, number: 1, durationReader: durationReader,
+                                   expectedSHA256: receipt.audioSHA256,
+                                   expectedFrames: Int64(receipt.frames), expectedSampleRate: measured.rate)
+            return .init(channels: [.init(name: "imported", segments: [imported])])
+        }
         guard !names.contains("iphone_events.jsonl"), regular(session.appendingPathComponent("transcript.jsonl")) else { return .init(unavailableReason: "Recording source is unavailable.") }
         var channels: [ScarecrowRecordingAudioChannel] = []
         for channel in ["mic", "sys"] {
@@ -140,11 +219,16 @@ public struct ScarecrowMacRecordingAudioInventory: Equatable, Sendable {
             frameReader: frameReader)
         return .init(channels: channels, unavailableReason: channels.isEmpty ? "No verified playable audio." : nil, mixed: mixed)
     }
-    private static func segment(_ url: URL, number: Int, durationReader: (URL) -> Double?) -> ScarecrowRecordingAudioSegment {
+    private static func segment(_ url: URL, number: Int, durationReader: (URL) -> Double?,
+                                expectedSHA256: String? = nil, expectedFrames: Int64? = nil,
+                                expectedSampleRate: Int? = nil) -> ScarecrowRecordingAudioSegment {
         let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
         let duration = durationReader(url)
         return .init(number: number, url: url, duration: duration.flatMap { $0.isFinite && $0 > 0 ? $0 : nil },
-                     byteCount: (attrs?[.size] as? NSNumber)?.int64Value ?? -1, modifiedAt: attrs?[.modificationDate] as? Date)
+                     byteCount: (attrs?[.size] as? NSNumber)?.int64Value ?? -1,
+                     modifiedAt: attrs?[.modificationDate] as? Date,
+                     expectedSHA256: expectedSHA256, expectedFrames: expectedFrames,
+                     expectedSampleRate: expectedSampleRate)
     }
     private static func typedSupportTempNames(files: [URL], session: URL) -> Set<String>? {
         let expression = try! NSRegularExpression(

@@ -103,6 +103,9 @@ public struct ScarecrowMacRecordingCatalog: Sendable {
             if let indexed = indexedPhoneDirectories[directory.lastPathComponent] {
                 return phoneRow(directory, indexed: indexed, metadata: metadata[indexed.sessionID])
             }
+            if directory.lastPathComponent.contains("_audioimport_") {
+                return audioImportRow(directory, metadata: metadata[directory.lastPathComponent])
+            }
             return localRow(directory, metadata: metadata[directory.lastPathComponent])
         }.sorted { left, right in
             if left.recordedAt != right.recordedAt { return left.recordedAt > right.recordedAt }
@@ -217,6 +220,140 @@ public struct ScarecrowMacRecordingCatalog: Sendable {
                 ? "This recording's state folder is being reorganized. Keep its files unchanged."
                 : "Imported iPhone recordings cannot use Mac legacy recovery.")
         )
+    }
+
+    /// Imported audio addresses never fall through to the native Mac row.
+    /// A missing or invalid receipt stays visible but has no recovery or share action.
+    private func audioImportRow(
+        _ directory: URL,
+        metadata: ScarecrowMacRecordingMetadata?
+    ) -> ScarecrowMacRecordingRow? {
+        let name = directory.lastPathComponent
+        let recordedAt = timestamp(from: name)
+            ?? (try? directory.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)
+            ?? .distantPast
+        let receipt = ScarecrowMacAudioImportReceipt.loadAndVerify(session: directory)
+        let activeURL = directory.appendingPathComponent(".active")
+        let active = pathExists(activeURL)
+        let marker = active && isRegularFile(activeURL) ? activeMarker(at: activeURL) : nil
+        let phase = marker?.fields["phase"] as? String
+        var state: ScarecrowMacRecordingRow.ProcessingState = .complete
+        var disposition: ScarecrowMacRecordingRow.RecoveryDisposition = .none
+        var actions: Set<ScarecrowMacRecordingRow.Action> = []
+
+        if !Self.isAudioImportAddress(name) || receipt == nil {
+            state = .interruptedRecordingManual
+            disposition = .audioImportUnavailable(
+                reason: "The imported-audio receipt or its files failed verification. Keep this recording unchanged.")
+        } else if active {
+            guard let receipt, let marker,
+                  marker.fields["owner"] as? String == "local-capture",
+                  marker.fields["origin"] as? String == "audio-file-import",
+                  marker.fields["intent_id"] as? String == receipt.intentID,
+                  marker.fields["intent_digest"] as? String == receipt.intentDigest,
+                  let pid = recordingWireInteger(marker.fields["pid"]), pid > 0,
+                  let markerPhase = marker.fields["phase"] as? String,
+                  !markerPhase.isEmpty else {
+                state = .interruptedRecordingManual
+                disposition = .audioImportUnavailable(
+                    reason: "The imported-audio recovery marker is invalid. Keep this recording unchanged.")
+                return makeAudioImportRow(
+                    directory, metadata: metadata, recordedAt: recordedAt,
+                    receipt: receipt, state: state, phase: phase, disposition: disposition, actions: [])
+            }
+            if recordingWireBoolean(marker.fields["import_held"]) == true {
+                state = .interrupted
+                disposition = .audioImportResume(
+                    stageID: receipt.stageID, intentID: receipt.intentID, intentDigest: receipt.intentDigest)
+                actions = [.recover]
+            } else if markerOwnerIsLive(marker.fields, markerURL: activeURL) {
+                state = .processing
+                disposition = .audioImportUnavailable(reason: "Imported audio is still processing.")
+            } else {
+                state = .interrupted
+                disposition = .audioImportResume(
+                    stageID: receipt.stageID, intentID: receipt.intentID, intentDigest: receipt.intentDigest)
+                actions = [.recover]
+            }
+        } else if let receipt {
+            let completionURL = directory.appendingPathComponent("audio_import_complete.json")
+            if pathExists(completionURL) {
+                if receipt.completionMarkerMatches(session: directory) {
+                    let resolved = ScarecrowMacRecordingResolver.resolve(
+                        hasValidatedMacAsset: true,
+                        hasVerifiedIPhoneAsset: false,
+                        isComplete: true,
+                        isQuarantined: false,
+                        transferBadge: nil)
+                    actions = resolved.enabledActions.intersection([.rename, .editDetails, .shareAudio, .trash])
+                } else {
+                    state = .interruptedRecordingManual
+                    disposition = .audioImportUnavailable(
+                        reason: "The imported-audio completion receipt failed verification. Keep this recording unchanged.")
+                }
+            } else {
+                state = .interrupted
+                disposition = .audioImportResume(
+                    stageID: receipt.stageID, intentID: receipt.intentID, intentDigest: receipt.intentDigest)
+                actions = [.recover]
+            }
+        } else {
+            state = .interruptedRecordingManual
+            disposition = .audioImportUnavailable(
+                reason: "The imported-audio receipt failed verification. Keep this recording unchanged.")
+        }
+        return makeAudioImportRow(
+            directory, metadata: metadata, recordedAt: recordedAt,
+            receipt: receipt, state: state, phase: phase, disposition: disposition, actions: actions)
+    }
+
+    private func makeAudioImportRow(
+        _ directory: URL,
+        metadata: ScarecrowMacRecordingMetadata?,
+        recordedAt: Date,
+        receipt: ScarecrowMacAudioImportReceipt?,
+        state: ScarecrowMacRecordingRow.ProcessingState,
+        phase: String?,
+        disposition: ScarecrowMacRecordingRow.RecoveryDisposition,
+        actions: Set<ScarecrowMacRecordingRow.Action>
+    ) -> ScarecrowMacRecordingRow {
+        let resolved = ScarecrowMacRecordingResolver.resolve(
+            hasValidatedMacAsset: receipt != nil,
+            hasVerifiedIPhoneAsset: false,
+            isComplete: state == .complete,
+            isQuarantined: false,
+            transferBadge: nil)
+        return .init(
+            id: directory.lastPathComponent,
+            canonicalDirectoryName: directory.lastPathComponent,
+            displayTitle: metadata?.displayTitle,
+            details: metadata?.details,
+            recordedAt: recordedAt,
+            source: .imported,
+            importedSourceFormat: receipt?.source.format,
+            importedSourceSHA256: receipt?.source.sha256,
+            importedSourceBytes: receipt.map { Int64($0.source.bytes) },
+            byteCount: safeDirectoryByteCount(directory),
+            location: resolved.location,
+            transferBadge: nil,
+            enabledActions: actions,
+            audioURL: directory.appendingPathComponent("audio_sys.wav"),
+            audioInventory: ScarecrowMacRecordingAudioInventory.scan(
+                session: directory,
+                libraryRoot: recordingsDirectory,
+                durationReader: ScarecrowMacRecordingAudioInventory.audioDuration,
+                frameReader: ScarecrowRecordingMixedAlignment.audioFrames,
+                verifiedAudioImportReceipt: receipt),
+            artifacts: canonicalArtifacts(in: directory),
+            processingState: state,
+            processingPhase: phase,
+            recoveryDisposition: disposition)
+    }
+
+    private static func isAudioImportAddress(_ value: String) -> Bool {
+        value.range(
+            of: #"^[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}-[0-9]{2}_audioimport_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"#,
+            options: .regularExpression) != nil
     }
 
     private func localRow(
@@ -396,7 +533,8 @@ public struct ScarecrowMacRecordingCatalog: Sendable {
                 enabledActions = interruptedCaptureMayTrash ? [.recover, .reprocess, .trash] : [.recover, .reprocess]
             case .legacyReprocess: enabledActions = [.recover]
             case .noRecoverableAudio: enabledActions = [.trash]
-            case .none, .legacyUnavailable, .unavailable: enabledActions = []
+            case .none, .legacyUnavailable, .audioImportResume, .audioImportUnavailable, .unavailable:
+                enabledActions = []
             }
         }
         return .init(

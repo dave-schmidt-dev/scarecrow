@@ -34,6 +34,51 @@ final class ScarecrowSpeakerDecisionEvidenceTests: XCTestCase {
         XCTAssertNil(try decision(context: invalidEnd).speakerEvidence?.sampleAudio[0])
     }
 
+    func testTranscriptSeekDecoderBindsEntryDigestAndExactAssetMetadata() throws {
+        let digest = String(repeating: "a", count: 64)
+        let audioDigest = String(repeating: "b", count: 64)
+        let modified = Int64(1_700_000_000_123_456_789)
+        let range: [String: Any] = [
+            "audio_asset_id": "audio_sys_seg2", "file": "audio_sys_seg2.flac",
+            "start_frame": 1_600, "end_frame": 3_200, "sample_rate": 16_000,
+            "asset_frames": 8_000, "audio_sha256": audioDigest,
+            "byte_count": 4_096, "modified_ns": modified,
+        ]
+        let seek: [String: Any] = [
+            "status": "seekable", "entry_id": "entry-1", "source_digest": digest,
+            "source": "sys", "precision": "stt_chunk", "ranges": [range],
+        ]
+        func decode(_ audioSeek: [String: Any]) -> ScarecrowRecordingEntry? {
+            ScarecrowRecordingEntry.fromDictionary([
+                "entry_id": "entry-1", "line_index": 0, "source_digest": digest,
+                "entry_type": "transcript", "source": "sys", "elapsed": 9.0,
+                "text": "imported words", "audio_seek": audioSeek,
+            ])
+        }
+        let entry = try XCTUnwrap(decode(seek))
+        XCTAssertEqual(entry.audioSeek?.status, .seekable)
+        XCTAssertEqual(entry.audioSeek?.precision, .sttChunk)
+        XCTAssertEqual(try XCTUnwrap(entry.audioSeek?.ranges.first?.startSeconds), 0.1, accuracy: 1e-9)
+        XCTAssertEqual(entry.audioSeek?.ranges.first?.modifiedNanoseconds, modified)
+        XCTAssertTrue(try XCTUnwrap(entry.audioSeek).isApproximate)
+
+        var staleEntry = seek; staleEntry["entry_id"] = "other"
+        var staleDigest = seek; staleDigest["source_digest"] = String(repeating: "c", count: 64)
+        var badRange = range; badRange["file"] = "../audio_sys_seg2.flac"
+        var unsafeAsset = seek; unsafeAsset["ranges"] = [badRange]
+        var unavailableWithRange = seek; unavailableWithRange["status"] = "unavailable"
+        unavailableWithRange["reason"] = "missing_map"
+        var unavailableNoReason = seek; unavailableNoReason["status"] = "unavailable"
+        unavailableNoReason["ranges"] = []; unavailableNoReason["reason"] = ""
+        for invalidSeek in [staleEntry, staleDigest, unsafeAsset,
+                            unavailableWithRange, unavailableNoReason] {
+            let retainedTranscript = try XCTUnwrap(decode(invalidSeek))
+            XCTAssertEqual(retainedTranscript.text, "imported words")
+            XCTAssertNil(retainedTranscript.audioSeek,
+                         "Invalid replay metadata must be dropped without hiding transcript text")
+        }
+    }
+
     func testShortMicSpeakerShowsSeconds() throws {
         let evidence = try XCTUnwrap(try decision(context: #"{"source":"mic","duration_s":12.6,"samples":[]}"#).speakerEvidence)
         XCTAssertEqual(evidence.summaryLabel, "13 s of speech · Mic")

@@ -159,7 +159,10 @@ def test_mac_library_location_picker_and_reconfiguration_contract() -> None:
     assert "public enum ScarecrowMacLibraryLocation" in app
     assert 'userDefaultsKey = "ScarecrowMacRecordingsDirectory"' in app
     assert 'environment["SCARECROW_DEFAULT_RECORDINGS_DIR"]' in app
-    assert "defaults.set(standardized.path, forKey: userDefaultsKey)" in app
+    assert (
+        "defaults.set(directory.standardizedFileURL.path, forKey: userDefaultsKey)"
+        in app
+    )
     assert "private var refreshGeneration = 0" in app
     assert "guard generation == refreshGeneration else { return }" in app
     assert "ScarecrowMacLibraryLocation.hasEnvironmentOverride()" in app
@@ -173,7 +176,11 @@ def test_mac_library_location_picker_and_reconfiguration_contract() -> None:
     assert "nearby.isTransferActive" in app
     assert "Wait for the current phone transfer to finish" in app
     assert "recordings.reconfigure(recordingsDirectory: directory)" in app
-    assert "nearby.reconfigure(recordingsDirectory: directory)" in app
+    assert "await audioImport.prepareForRootChange()" in app
+    assert (
+        "nearby.reconfigure(recordingsDirectory: directory, importQuota: quota)" in app
+    )
+    assert "audioImport.reconfigure(recordingsRoot: directory, quota: quota)" in app
     assert "await model.reconfigure(recordingsDirectory: directory)" in app
     assert "func reconfigure(recordingsDirectory: URL) async" in bridge
     assert "return try dependencies.launch(" in bridge

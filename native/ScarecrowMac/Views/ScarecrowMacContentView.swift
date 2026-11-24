@@ -51,6 +51,8 @@ public struct ScarecrowMacContentView: View {
     @StateObject var componentsModel: ScarecrowModelsViewModel
     @StateObject var recordings: ScarecrowMacRecordingsViewModel
     @StateObject var libraryDetail: ScarecrowRecordingDetailViewModel
+    @StateObject var audioImport: ScarecrowMacAudioImportViewModel
+    @State var importQuota: ScarecrowMacImportQuota
     private var loadsLibraryAtLaunch = false
     @Environment(\.undoManager) private var undoManager
     @Environment(\.scenePhase) private var scenePhase
@@ -193,10 +195,19 @@ public struct ScarecrowMacContentView: View {
         _shareExporter = State(initialValue: ScarecrowMacShareExporter(recordingsDirectory: directory))
         let recordingsModel = recordingsModel ?? ScarecrowMacRecordingsViewModel(recordingsDirectory: directory)
         _recordings = StateObject(wrappedValue: recordingsModel)
+        let quota = nearbyModel?.importQuota ?? ScarecrowMacImportQuota(recordingsDirectory: directory)
+        _importQuota = State(initialValue: quota)
+        _audioImport = StateObject(wrappedValue: ScarecrowMacAudioImportViewModel(
+            bridge: model.bridge,
+            recordingsRoot: directory,
+            quota: quota,
+            refreshLibrary: { [weak recordingsModel] in recordingsModel?.refresh() }
+        ))
         _libraryDetail = StateObject(wrappedValue: ScarecrowRecordingDetailViewModel(
             client: ScarecrowRecordingDocumentClient(bridge: model.bridge, recordingsDirectory: directory)))
         _nearby = StateObject(wrappedValue: nearbyModel ?? ScarecrowMacNearbyViewModel(
             recordingsDirectory: directory,
+            importQuota: quota,
             onRecordingCommitted: { [weak recordingsModel] in recordingsModel?.refresh() }
         ))
     }

@@ -9,6 +9,8 @@ enum ScarecrowRecordingDetailLayout {
 
 struct ScarecrowRecordingDetailView: View {
     @ObservedObject var detail: ScarecrowRecordingDetailViewModel
+    @ObservedObject var audioPlayback: ScarecrowRecordingPlayback
+    let audioLibraryRoot: URL?
     let back: () -> Void
     let runtimeState: ScarecrowBridgeRuntimeState
     let recover: (ScarecrowMacRecordingRow) -> Void
@@ -32,6 +34,7 @@ struct ScarecrowRecordingDetailView: View {
     @State private var showsExport = false
     @State private var showsReport = false
     @State private var pendingLegacyReprocess: ScarecrowMacRecordingRow?
+    @State private var selectedAudioChannel = "mic"
 
 
     init(detail: ScarecrowRecordingDetailViewModel, back: @escaping () -> Void,
@@ -40,7 +43,10 @@ struct ScarecrowRecordingDetailView: View {
          priorContextCapabilities: Set<String> = [],
          recoveryEvidence: (root: URL, player: ScarecrowRecoveryAudioPlayer)? = nil,
          moveToTrash: ((ScarecrowMacRecordingRow) -> Void)? = nil,
-         voiceReview: ((String) -> ScarecrowVoiceReviewViewModel?)? = nil) {
+         voiceReview: ((String) -> ScarecrowVoiceReviewViewModel?)? = nil,
+         audioPlayback: ScarecrowRecordingPlayback = .init(), audioLibraryRoot: URL? = nil) {
+        _audioPlayback = ObservedObject(wrappedValue: audioPlayback)
+        self.audioLibraryRoot = audioLibraryRoot
         self.recoveryEvidence = recoveryEvidence
         self.moveToTrash = moveToTrash
         self.readingAnchor = readingAnchor
@@ -89,6 +95,13 @@ struct ScarecrowRecordingDetailView: View {
                 Text(row.processingState.libraryLabel).foregroundStyle(Color.scarecrowTextSecondary)
                 if let details = row.details { Text(details).foregroundStyle(Color.scarecrowTextSecondary) }
                 if let phase = row.processingPhase { Text("Phase: \(phase)").scarecrowFont(.caption) }
+                if row.processingState == .complete,
+                   row.audioInventory.channels.contains(where: { $0.unavailableReason == nil && !$0.segments.isEmpty }),
+                   let audioLibraryRoot {
+                    ScarecrowRecordingDetailAudioControls(
+                        row: row, playback: audioPlayback, libraryRoot: audioLibraryRoot,
+                        selection: $selectedAudioChannel)
+                }
                 if priorContextCapabilities.contains(ScarecrowBridgePriorContextService.capability),
                    let bridge = participantBridge as? ScarecrowBridgeClient {
                     ScarecrowRecordingLinksContainer(
@@ -113,6 +126,8 @@ struct ScarecrowRecordingDetailView: View {
                             if case .legacyReprocess = row.recoveryDisposition {
                                 pendingLegacyReprocess = row
                             } else if case .nativeResume = row.recoveryDisposition {
+                                recover(row)
+                            } else if case .audioImportResume = row.recoveryDisposition {
                                 recover(row)
                             }
                         }
@@ -178,7 +193,11 @@ struct ScarecrowRecordingDetailView: View {
                     HStack(alignment: .top, spacing: ScarecrowDesign.Spacing.m) {
                         ScrollView {
                             VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.m) {
-                                ScarecrowRecordingTranscriptSection(detail: detail, highlightsLinkedRows: true)
+                                ScarecrowRecordingTranscriptSection(
+                                    detail: detail, audioPlayback: audioPlayback,
+                                    libraryRoot: audioLibraryRoot, selectedAudioChannel: selectedAudioChannel,
+                                    selectAudioChannel: { selectedAudioChannel = $0 },
+                                    highlightsLinkedRows: true)
                                     .scrollTargetLayout()
                                 transcriptExtras(document)
                             }
@@ -194,7 +213,11 @@ struct ScarecrowRecordingDetailView: View {
                     summaryPane(document)
                 } else {
                     ScrollView {
-                        ScarecrowRecordingTranscriptSection(detail: detail).scrollTargetLayout()
+                        ScarecrowRecordingTranscriptSection(
+                            detail: detail, audioPlayback: audioPlayback,
+                            libraryRoot: audioLibraryRoot, selectedAudioChannel: selectedAudioChannel,
+                            selectAudioChannel: { selectedAudioChannel = $0 })
+                            .scrollTargetLayout()
                     }.frame(minHeight: 240, maxHeight: 600)
                      .scrollPosition(id: readingAnchor ?? $richTranscriptAnchor, anchor: .top)
                     transcriptExtras(document)
@@ -304,6 +327,8 @@ struct ScarecrowRecordingDetailView: View {
         }
         switch row.recoveryDisposition {
         case .legacyUnavailable(let reason), .unavailable(let reason), .noRecoverableAudio(let reason): return reason
+        case .audioImportUnavailable(let reason): return reason
+        case .audioImportResume: return "Resume continues imported audio processing from its saved checkpoint."
         case .none, .nativeResume, .legacyReprocess: break
         }
         return "This recording is read-only while active, processing, or awaiting recovery."
@@ -406,4 +431,148 @@ extension ScarecrowMacRecordingRow.ProcessingState {
 @MainActor
 func recordingDetailNotice(_ text: String) -> some View {
     Text(text).scarecrowFont(.callout).foregroundStyle(Color.scarecrowError).textSelection(.enabled)
+}
+
+private struct ScarecrowRecordingDetailAudioControls: View {
+    let row: ScarecrowMacRecordingRow
+    @ObservedObject var playback: ScarecrowRecordingPlayback
+    let libraryRoot: URL
+    @Binding var selection: String
+    @State private var scrubPosition = 0.0
+    @State private var isScrubbing = false
+
+    private var channels: [ScarecrowRecordingAudioChannel] {
+        row.audioInventory.channels.filter { $0.unavailableReason == nil && !$0.segments.isEmpty }
+    }
+
+    private var options: [String] {
+        channels.map(\.name) + (row.audioInventory.mixed?.mix == nil ? [] : [ScarecrowRecordingMixedAlignment.channelName])
+    }
+
+    private var ownsCurrentPlayback: Bool {
+        playback.recordingID == row.canonicalDirectoryName
+            && (playback.channelName == selection || playback.isBoundedQuotePlayback)
+    }
+    private var isCurrentPlaybackPlaying: Bool { ownsCurrentPlayback && playback.isPlaying }
+    private var canSkip: Bool { ownsCurrentPlayback && playback.canSeek && !playback.isPreparing }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
+            HStack(spacing: ScarecrowDesign.Spacing.s) {
+                Picker("Audio source", selection: $selection) {
+                    ForEach(options, id: \.self) { name in
+                        Text(ScarecrowRecordingAudioChannel.displayName(for: name)).tag(name)
+                    }
+                }
+                .pickerStyle(.menu)
+                .accessibilityIdentifier("scarecrow.recording.audio.source")
+                if playback.recordingID == row.canonicalDirectoryName,
+                   playback.isPlaying, !ownsCurrentPlayback,
+                   let active = playback.channelName {
+                    Text("Playing \(ScarecrowRecordingAudioChannel.displayName(for: active))")
+                        .scarecrowFont(.caption).foregroundStyle(Color.scarecrowTextSecondary)
+                }
+                Button {
+                    if playback.recordingID == row.canonicalDirectoryName,
+                       ownsCurrentPlayback {
+                        playback.isPlaying ? playback.pause() : playback.resume()
+                    } else {
+                        start(selection)
+                    }
+                } label: {
+                    Image(systemName: isCurrentPlaybackPlaying ? "pause.fill" : "play.fill")
+                }
+                .buttonStyle(ScarecrowMacActionButtonStyle(emphasis: .prominent))
+                .disabled(playback.isPreparing)
+                .help(isCurrentPlaybackPlaying ? "Pause audio" : "Play audio")
+                .accessibilityLabel(isCurrentPlaybackPlaying ? "Pause audio" : "Play audio")
+                .accessibilityIdentifier("scarecrow.recording.audio.playPause")
+                Button { playback.seek(to: max(0, playback.position - 15)) } label: {
+                    Image(systemName: "gobackward.15")
+                }
+                .buttonStyle(ScarecrowMacActionButtonStyle())
+                .disabled(!canSkip)
+                .help("Go back 15 seconds")
+                .accessibilityIdentifier("scarecrow.recording.audio.back15")
+                Button { playback.seek(to: min(playback.duration ?? 0, playback.position + 15)) } label: {
+                    Image(systemName: "goforward.15")
+                }
+                .buttonStyle(ScarecrowMacActionButtonStyle())
+                .disabled(!canSkip)
+                .help("Go forward 15 seconds")
+                .accessibilityIdentifier("scarecrow.recording.audio.forward15")
+                Text(positionLabel).scarecrowFont(.caption.monospaced()).foregroundStyle(Color.scarecrowTextSecondary)
+                    .accessibilityIdentifier("scarecrow.recording.audio.position")
+                Button { playback.stop() } label: { Image(systemName: "stop.fill") }
+                    .buttonStyle(ScarecrowMacActionButtonStyle())
+                    .disabled(playback.recordingID != row.canonicalDirectoryName)
+                    .help("Stop audio")
+                    .accessibilityIdentifier("scarecrow.recording.audio.stop")
+            }
+            if let duration = playback.duration, duration > 0,
+               playback.recordingID == row.canonicalDirectoryName, playback.canSeek {
+                Slider(value: $scrubPosition, in: 0...duration, onEditingChanged: { editing in
+                    isScrubbing = editing
+                    if editing { scrubPosition = playback.position }
+                    else { playback.seek(to: scrubPosition) }
+                })
+                .accessibilityLabel("Playback position")
+                .disabled(playback.isPreparing)
+                .accessibilityIdentifier("scarecrow.recording.audio.seek")
+            } else if playback.recordingID == row.canonicalDirectoryName,
+                      playback.isBoundedQuotePlayback {
+                Text("Verified quote playback · seeking is disabled.")
+                    .scarecrowFont(.caption).foregroundStyle(Color.scarecrowTextMuted)
+            }
+            if playback.isPreparing, playback.recordingID == row.canonicalDirectoryName {
+                ProgressView("Verifying audio…").controlSize(.small)
+            }
+            if let error = playback.error, playback.recordingID == row.canonicalDirectoryName {
+                Text(error).scarecrowFont(.caption).foregroundStyle(Color.scarecrowError)
+                    .accessibilityIdentifier("scarecrow.recording.audio.error")
+            }
+        }
+        .padding(ScarecrowDesign.Spacing.s)
+        .background(Color.scarecrowSurface, in: RoundedRectangle(cornerRadius: CGFloat(ScarecrowDesign.Metrics.cardCornerRadius)))
+        .onAppear {
+            if playback.recordingID == row.canonicalDirectoryName,
+               let active = playback.channelName, options.contains(active) {
+                selection = active
+            } else if !options.contains(selection) {
+                selection = defaultChannel
+            }
+        }
+        .onChange(of: row.canonicalDirectoryName) { _, _ in selection = defaultChannel }
+        .onChange(of: playback.position) { _, position in
+            if !isScrubbing, playback.recordingID == row.canonicalDirectoryName { scrubPosition = position }
+        }
+        .onChange(of: playback.duration) { _, duration in
+            scrubPosition = min(playback.position, duration ?? 0)
+        }
+    }
+
+    private var defaultChannel: String {
+        if options.contains("imported") { return "imported" }
+        if options.contains("mic") { return "mic" }
+        return options.first ?? "sys"
+    }
+
+    private var positionLabel: String {
+        let duration = playback.recordingID == row.canonicalDirectoryName ? playback.duration : nil
+        let position = playback.recordingID == row.canonicalDirectoryName ? playback.position : 0
+        return "\(ScarecrowSpeakerTurnRow.elapsedLabel(position)) / \(duration.map(ScarecrowSpeakerTurnRow.elapsedLabel) ?? "--:--")"
+    }
+
+    private func start(_ name: String) {
+        if name == ScarecrowRecordingMixedAlignment.channelName,
+           let mix = row.audioInventory.mixed?.mix {
+            playback.playVerifiedMix(mix, recordingID: row.canonicalDirectoryName, libraryRoot: libraryRoot)
+        } else if let channel = channels.first(where: { $0.name == name }) {
+            playback.playVerifiedChannel(channel, recordingID: row.canonicalDirectoryName,
+                                         libraryRoot: libraryRoot)
+        } else {
+            playback.reportUnavailable("This audio channel is no longer available.",
+                                        recordingID: row.canonicalDirectoryName)
+        }
+    }
 }

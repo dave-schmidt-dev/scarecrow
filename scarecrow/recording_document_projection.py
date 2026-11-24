@@ -375,6 +375,31 @@ def legacy_display_name(entry, evidence: dict, base_mapping: dict) -> str | None
     """Preserve v1 display fallback while keeping elapsed-only membership unknown."""
     if entry.entry_type != "transcript":
         return None
+    if entry.is_audio_import:
+        if not entry.membership_proven or not entry.cluster_label:
+            return None
+        try:
+            segment = int(entry.segment_id)
+        except (TypeError, ValueError):
+            return None
+        key = scope_key(entry.run_id, segment, entry.source, entry.cluster_label)
+        exact = base_mapping.get(key)
+        if isinstance(exact, dict) and isinstance(exact.get("name"), str):
+            return exact["name"]
+        legacy_key = scope_key(None, segment, "unknown", entry.cluster_label)
+        legacy = base_mapping.get(legacy_key)
+        if (
+            isinstance(legacy, dict)
+            and legacy.get("provenance") == "legacy_unknown"
+            and isinstance(legacy.get("name"), str)
+        ):
+            return legacy["name"]
+        labels = evidence.get("imported_labels", [])
+        if entry.cluster_label in labels:
+            index = labels.index(entry.cluster_label)
+            letter = chr(ord("A") + index) if index < 26 else str(index)
+            return f"Speaker {letter}"
+        return entry.cluster_label
     segment = evidence.get("display_segments", {}).get(entry.source_digest, 1)
     diar = evidence.get("sidecars", {}).get(str(segment))
     if not diar:

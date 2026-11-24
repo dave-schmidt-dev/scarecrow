@@ -398,6 +398,10 @@
             "archive_job_cancel",
             "archive_job_start",
             "archive_job_status",
+            "import_audio_begin",
+            "import_audio_cancel",
+            "import_audio_resume",
+            "import_audio_status",
             "prior_context",
             "recording_document",
             "recording_edit",
@@ -610,6 +614,22 @@
             [
               "HEARTBEAT",
               "heartbeat"
+            ],
+            [
+              "IMPORT_AUDIO_BEGIN",
+              "import_audio_begin"
+            ],
+            [
+              "IMPORT_AUDIO_CANCEL",
+              "import_audio_cancel"
+            ],
+            [
+              "IMPORT_AUDIO_RESUME",
+              "import_audio_resume"
+            ],
+            [
+              "IMPORT_AUDIO_STATUS",
+              "import_audio_status"
             ],
             [
               "INPUT_DEVICES",

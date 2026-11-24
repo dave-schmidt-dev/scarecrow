@@ -25,6 +25,8 @@ ROOT = Path(__file__).resolve().parents[2]
 SOURCE_FILES = (
     "scarecrow/native_bridge/framing.py",
     "scarecrow/runtime_protocol.py",
+    "scarecrow/runtime_commands.py",
+    "scarecrow/recording_document_wire.py",
     "scarecrow/__init__.py",
     "scarecrow/meeting_types.py",
     "scarecrow/mic_speaker_defaults.py",
@@ -38,6 +40,8 @@ LOADED_MODULE_NAMES = (
     "scarecrow.mic_speaker_defaults",
     "scarecrow.runtime_protocol",
     "_task32_prep_framing",
+    "scarecrow.runtime_commands",
+    "scarecrow.recording_document_wire",
 )
 
 
@@ -90,7 +94,7 @@ def load_wire_modules(
     frozen_hashes: Mapping[str, str] | None = None,
     verify_surface: bool = True,
 ) -> tuple[dict[str, ModuleType], dict[str, str], dict[str, str]]:
-    """Load the five wire sources and optionally verify their semantic surface.
+    """Load the wire sources and optionally verify their semantic surface.
 
     Args:
         root: Checkout root to load from. Defaults to this module's root.
@@ -130,8 +134,15 @@ def load_wire_modules(
             expected_hashes=hashes,
             root=base,
         )
-        # Manual source loading bypasses import machinery, so attach only these
-        # two hash-checked pure helpers before executing runtime_protocol.
+        # Manual loading must bind each dependency from the same checkout.
+        for helper in ("runtime_commands", "recording_document_wire"):
+            module = _load(
+                f"scarecrow.{helper}",
+                base / "scarecrow" / f"{helper}.py",
+                expected_hashes=hashes,
+                root=base,
+            )
+            setattr(package, helper, module)
         package.meeting_types = meeting_types
         package.mic_speaker_defaults = mic_defaults
         runtime_protocol = _load(
@@ -210,7 +221,10 @@ def _enums(module: ModuleType) -> list[list[object]]:
     for name, value in vars(module).items():
         if name.startswith("_") or not isinstance(value, type):
             continue
-        if not issubclass(value, Enum) or value.__module__ != module.__name__:
+        if not issubclass(value, Enum) or (
+            value.__module__ != module.__name__
+            and name not in getattr(module, "__all__", ())
+        ):
             continue
         values[name] = _pairs(
             {

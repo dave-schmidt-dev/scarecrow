@@ -1669,6 +1669,23 @@ Otherwise Mixed is disabled and its tooltip says why; recordings made before the
 verdict existed stay unavailable. Active, incomplete, processing and recovery rows
 remain guarded.
 
+#### Review and import audio on Mac
+
+Open a recording to play, pause or skip 15 seconds. A playable transcript timestamp
+takes you to the corresponding archived audio. A timestamp marked ≈ plays from
+the start of the transcription chunk. Some microphone quotes have a
+verified echo-cancellation support clip and play as a bounded excerpt. A timestamp
+without verified audio stays unavailable. Wide windows show the transcript and
+summary together and let you scroll each pane independently.
+
+In Recordings, choose **Import Audio** to select a WAV, M4A or MP3. Scarecrow
+reads the file locally, creates its first transcript and hands the completed
+recording to the speaker and summary workflow. The original audio file stays
+where you selected it. The library identifies the single audio track as
+**Imported**. Cancelling before the recording appears stops the import. After
+the recording appears, you can pause processing and resume it from Recordings
+without transcribing it again.
+
 #### Effective snapshot, edits and receipts
 
 Search, export, report and archive-model inputs use one effective snapshot of the

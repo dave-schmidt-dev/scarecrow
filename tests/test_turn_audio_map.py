@@ -82,6 +82,16 @@ async def _until(owner, condition, timeout: float = 8.0) -> bool:
     return False
 
 
+async def _wait_for_support_writes(owner, timeout: float = 8.0) -> None:
+    """Wait until every queued AEC support write has been acknowledged."""
+    support = owner.aec_capture._support_archive
+    assert support is not None
+    deadline = time.monotonic() + timeout
+    while support._queue.unfinished_tasks and time.monotonic() < deadline:
+        await asyncio.sleep(0.01)
+    assert support._queue.unfinished_tasks == 0, "AEC support writes did not settle"
+
+
 def _text_event(amplitude: int):
     return lambda e: (
         e.get("type") == "transcript" and e.get("text") == f"burst {amplitude}"
@@ -98,6 +108,10 @@ async def test_rotation_drop_and_mic_limit_on_the_real_pipeline(tmp_path):
             first = feeder.burst(10000)
             assert await wait_for_event(owner, _text_event(10000))
             inject_mic_burst(owner, amplitude=8000)
+            # Synthetic input advances faster than real time. Let the separate
+            # support writer acknowledge these frames before the poll drains
+            # their provisional spans for the turn journal.
+            await _wait_for_support_writes(owner)
             assert await wait_for_event(owner, is_transcript("mic"))
             owner._default_cfg().SEGMENT_DURATION_SECONDS = 2
             owner.poll(elapsed=2)

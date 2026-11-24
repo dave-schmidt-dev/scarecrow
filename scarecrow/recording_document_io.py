@@ -237,6 +237,7 @@ class ImportVerificationCache:
     def __init__(self, capacity: int = 64) -> None:
         self.capacity = capacity
         self.proofs: OrderedDict[str, tuple] = OrderedDict()
+        self.audio_proofs: OrderedDict[str, tuple] = OrderedDict()
         self.lock = threading.Lock()
 
 
@@ -440,7 +441,7 @@ def parse_sidecar_envelope(raw: bytes) -> dict:
     return data
 
 
-def load_source_entries(session_dir: Path):
+def load_source_entries(session_dir: Path, *, audio_import_receipt: dict | None = None):
     """Load immutable source anchors and explicit producer membership fields."""
     from .recording_document import (
         MAX_DOCUMENT_BYTES,
@@ -463,9 +464,19 @@ def load_source_entries(session_dir: Path):
     except OSError as exc:
         raise DocumentCorruptError(f"could not read transcript.jsonl: {exc}") from exc
 
+    from .recording_audio_import_document import (
+        bind_audio_import_memberships,
+        resolve_audio_import_receipt,
+    )
+
+    receipt = resolve_audio_import_receipt(session_dir, audio_import_receipt)
     source, entries = parse_source_entries(transcript_bytes)
 
-    if any(
+    if receipt is not None:
+        entries = bind_audio_import_memberships(
+            session_dir, transcript_bytes, entries, receipt
+        )
+    elif any(
         path.exists() or path.is_symlink()
         for path in (
             ARCHIVE_TURN_SPANS.at(session_dir),
@@ -606,8 +617,18 @@ def display_segments_of(source: str) -> dict:
     return result
 
 
-def load_display_evidence(session_dir: Path) -> dict:
+def load_display_evidence(
+    session_dir: Path, *, audio_import_receipt: dict | None = None
+) -> dict:
     """Load legacy display inputs without promoting them to membership evidence."""
+    from .recording_audio_import_document import (
+        audio_import_display_evidence,
+        resolve_audio_import_receipt,
+    )
+
+    receipt = resolve_audio_import_receipt(session_dir, audio_import_receipt)
+    if receipt is not None:
+        return audio_import_display_evidence(session_dir, receipt)
     journal = ARCHIVE_TURN_SPANS.at(session_dir)
     if journal.exists() or journal.is_symlink():
         from .poststop_speaker_reconciliation import reconcile_recording

@@ -7,7 +7,7 @@ import SwiftUI
 import ScarecrowShared
 
 public struct ScarecrowMacRecordingRow: Identifiable, Equatable, Sendable {
-    public enum Source: String, Sendable { case local = "Mac", phone = "iPhone" }
+    public enum Source: String, Sendable { case local = "Mac", phone = "iPhone", imported = "Imported" }
 
     public enum Location: String, Sendable {
         case mac = "Mac"
@@ -42,6 +42,8 @@ public struct ScarecrowMacRecordingRow: Identifiable, Equatable, Sendable {
         case nativeResume
         case legacyReprocess(markerDigest: String)
         case legacyUnavailable(reason: String)
+        case audioImportResume(stageID: String, intentID: String, intentDigest: String)
+        case audioImportUnavailable(reason: String)
         case unavailable(reason: String)
         /// A dead capture that never wrote audio: nothing to process, only Move to Trash.
         case noRecoverableAudio(reason: String)
@@ -76,6 +78,9 @@ public struct ScarecrowMacRecordingRow: Identifiable, Equatable, Sendable {
     public let details: String?
     public let recordedAt: Date
     public let source: Source
+    public let importedSourceFormat: String?
+    public let importedSourceSHA256: String?
+    public let importedSourceBytes: Int64?
     public let byteCount: Int64?
     public let location: Location
     public let transferBadge: TransferBadge?
@@ -88,6 +93,14 @@ public struct ScarecrowMacRecordingRow: Identifiable, Equatable, Sendable {
     public let recoveryDisposition: RecoveryDisposition
 
     public var name: String { displayTitle ?? canonicalDirectoryName }
+    public var importedSourceDescription: String? {
+        guard source == .imported,
+              let format = importedSourceFormat,
+              let digest = importedSourceSHA256,
+              let bytes = importedSourceBytes else { return nil }
+        let size = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+        return "Source: \(format.uppercased()) · SHA-256 \(digest.prefix(12))… · \(size) · checked on this Mac"
+    }
 
     /// A dead native capture, cut off mid-recording, that still has audio and was never
     /// recovered. The catalog grants `.trash` to exactly this shape, and Move to Trash
@@ -101,9 +114,9 @@ public struct ScarecrowMacRecordingRow: Identifiable, Equatable, Sendable {
     /// Legacy recordings awaiting review, and native captures cut off mid-recording.
     public var needsRecovery: Bool {
         switch recoveryDisposition {
-        case .legacyReprocess, .legacyUnavailable, .noRecoverableAudio: true
+        case .legacyReprocess, .legacyUnavailable, .noRecoverableAudio, .audioImportResume: true
         case .nativeResume: [.interruptedRecording, .interruptedRecordingManual].contains(processingState)
-        case .none, .unavailable: false
+        case .none, .audioImportUnavailable, .unavailable: false
         }
     }
 
@@ -114,6 +127,9 @@ public struct ScarecrowMacRecordingRow: Identifiable, Equatable, Sendable {
         details: String? = nil,
         recordedAt: Date,
         source: Source,
+        importedSourceFormat: String? = nil,
+        importedSourceSHA256: String? = nil,
+        importedSourceBytes: Int64? = nil,
         byteCount: Int64?,
         location: Location,
         transferBadge: TransferBadge?,
@@ -131,6 +147,9 @@ public struct ScarecrowMacRecordingRow: Identifiable, Equatable, Sendable {
         self.details = details
         self.recordedAt = recordedAt
         self.source = source
+        self.importedSourceFormat = importedSourceFormat
+        self.importedSourceSHA256 = importedSourceSHA256
+        self.importedSourceBytes = importedSourceBytes
         self.byteCount = byteCount
         self.location = location
         self.transferBadge = transferBadge
@@ -150,11 +169,16 @@ extension ScarecrowLegacyRecoveryNotice {
         let remaining = rows.filter(\.needsRecovery)
         guard !remaining.isEmpty else { return nil }
         let empty = remaining.filter(\.recoveryDisposition.isNoRecoverableAudio)
+        let imports = remaining.filter {
+            if case .audioImportResume = $0.recoveryDisposition { return true }
+            return false
+        }
         let legacy = remaining.filter {
             $0.recoveryDisposition != .nativeResume && !$0.recoveryDisposition.isNoRecoverableAudio
+                && !isAudioImportResume($0.recoveryDisposition)
         }
         var sentences: [String] = []
-        let interrupted = remaining.count - legacy.count - empty.count
+        let interrupted = remaining.count - legacy.count - empty.count - imports.count
         if interrupted > 0 {
             sentences.append(interrupted == 1
                 ? "1 recording was interrupted before it finished. Open Recordings and choose Recover to process it."
@@ -164,6 +188,11 @@ extension ScarecrowLegacyRecoveryNotice {
             sentences.append(empty.count == 1
                 ? "1 interrupted recording has no audio to recover. Open Recordings to move it to Trash."
                 : "\(empty.count) interrupted recordings have no audio to recover. Open Recordings to move them to Trash.")
+        }
+        if !imports.isEmpty {
+            sentences.append(imports.count == 1
+                ? "1 imported recording is paused and can resume from its saved checkpoint."
+                : "\(imports.count) imported recordings are paused and can resume from their saved checkpoints.")
         }
         if !legacy.isEmpty {
             let count = legacy.count
@@ -177,6 +206,13 @@ extension ScarecrowLegacyRecoveryNotice {
             }
         }
         return .init(count: remaining.count, message: sentences.joined(separator: " "))
+    }
+
+    private static func isAudioImportResume(
+        _ disposition: ScarecrowMacRecordingRow.RecoveryDisposition
+    ) -> Bool {
+        if case .audioImportResume = disposition { return true }
+        return false
     }
 }
 

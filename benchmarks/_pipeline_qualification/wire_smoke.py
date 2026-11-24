@@ -79,6 +79,8 @@ def load_framer() -> tuple[ModuleType, dict]:
             for name in (
                 "scarecrow/meeting_types.py",
                 "scarecrow/mic_speaker_defaults.py",
+                "scarecrow/runtime_commands.py",
+                "scarecrow/recording_document_wire.py",
             )
         },
         "session_defaults_reader": "loaded, never invoked",

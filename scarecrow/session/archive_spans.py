@@ -3,21 +3,33 @@
 from __future__ import annotations
 
 import contextlib
-import hashlib
 import json
 import logging
-import os
-import re
-import stat
 from pathlib import Path
 
 from scarecrow.atomic_io import atomic_write_bytes
-from scarecrow.session_layout import (
-    ARCHIVE_SPANS,
-    audio_asset_dir,
-    open_state_dir_fd,
-    support_provenance_path,
+from scarecrow.session.archive_asset_files import (
+    ASSET_RE,
+    SUPPORT_ASSET_RE,
+    SUPPORT_PROVENANCE_SUFFIX,
+    SUPPORT_ROLE,
+    ArchiveSpanError,
+    ArchiveUnavailableError,
+    canonical_asset_id,
 )
+from scarecrow.session.archive_asset_files import (
+    asset_identity as _asset_identity,
+)
+from scarecrow.session.archive_asset_files import (
+    asset_path as _asset_path,
+)
+from scarecrow.session.archive_asset_files import (
+    closed_asset_path as _closed_asset_path,
+)
+from scarecrow.session.archive_asset_files import (
+    validate_support_provenance as _validate_support_provenance,
+)
+from scarecrow.session_layout import ARCHIVE_SPANS, audio_asset_dir
 from scarecrow.source_sample_clock import (
     ClockContext,
     canonical_digest,
@@ -29,36 +41,6 @@ REGISTRY_NAME = ARCHIVE_SPANS.name
 MAX_REGISTRY_BYTES = 1024 * 1024
 MAX_ASSETS = 512
 MAX_CONTEXTS = 4096
-ASSET_RE = re.compile(r"(audio(?:_sys)?)(?:_seg([2-9]|[1-9][0-9]+))?\Z")
-SUPPORT_ASSET_RE = re.compile(r"(aec_near_input)(?:_seg([2-9]|[1-9][0-9]+))?\Z")
-SUPPORT_ROLE = "aec_near_support"
-SUPPORT_PROVENANCE_SUFFIX = ".provenance.jsonl"
-SUPPORT_PROVENANCE_SCHEMA = "scarecrow.aec_near_support.v1"
-MAX_SUPPORT_PROVENANCE_BYTES = 128 * 1024 * 1024
-
-
-class ArchiveSpanError(ValueError):
-    """Producer metadata is unavailable or cannot safely authorize extraction."""
-
-
-class ArchiveUnavailableError(ArchiveSpanError):
-    """An incomplete archive is retained but unavailable to extraction."""
-
-
-def canonical_asset_id(value):
-    """Normalize only exact canonical stems and known filename aliases."""
-    if not isinstance(value, str):
-        raise ArchiveSpanError("invalid asset identity")
-    stem = (
-        value[:-4]
-        if value.endswith(".wav")
-        else value[:-5]
-        if value.endswith(".flac")
-        else value
-    )
-    if not (ASSET_RE.fullmatch(stem) or SUPPORT_ASSET_RE.fullmatch(stem)):
-        raise ArchiveSpanError("invalid asset identity")
-    return stem
 
 
 def atomic_json(path, value):
@@ -94,120 +76,6 @@ def _context(value):
         return ctx
     except (TypeError, ValueError) as exc:
         raise ArchiveSpanError("invalid archive context") from exc
-
-
-def _asset_path(directory, asset):
-    stem = asset["audio_asset_id"]
-    asset_dir = audio_asset_dir(directory, stem)
-    candidates = [asset_dir / (stem + suffix) for suffix in (".wav", ".flac")]
-    for candidate in candidates:
-        if candidate.is_symlink():
-            raise ArchiveSpanError("symlink audio asset")
-        if candidate.with_name(candidate.name + ".incomplete").exists():
-            raise ArchiveUnavailableError("incomplete audio marker")
-    existing = [p for p in candidates if p.is_file()]
-    if not existing:
-        raise ArchiveUnavailableError("missing audio asset")
-    import soundfile as sf
-
-    for path in existing:
-        try:
-            info = sf.info(path)
-            if (
-                info.frames != asset["written_frames"]
-                or info.samplerate != asset["sample_rate"]
-                or info.channels != len(asset["channel_layout"])
-            ):
-                raise ArchiveSpanError("audio extent/format mismatch")
-        except (OSError, RuntimeError) as exc:
-            raise ArchiveSpanError("unreadable audio asset") from exc
-    return existing[-1]  # verified lossless FLAC, when present
-
-
-def _validate_support_provenance(directory, asset, recording_id):
-    """Bind the recognized support WAV to its bounded, typed sidecar digest."""
-    path = support_provenance_path(directory, asset["audio_asset_id"])
-    recording_fd = directory_fd = fd = None
-    try:
-        recording_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        directory_fd = open_state_dir_fd(recording_fd)
-        if not stat.S_ISDIR(os.fstat(directory_fd).st_mode):
-            raise ArchiveUnavailableError("support provenance sidecar unavailable")
-        fd = os.open(
-            path.name,  # layout-ok: fd: relative to state-dir fd
-            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
-            dir_fd=directory_fd,
-        )
-        before = os.fstat(fd)
-        if not stat.S_ISREG(before.st_mode):
-            raise ArchiveUnavailableError("support provenance sidecar unavailable")
-        size = before.st_size
-        if size <= 0 or size > MAX_SUPPORT_PROVENANCE_BYTES:
-            raise ArchiveSpanError("support provenance capacity exceeded")
-        digest = hashlib.sha256()
-        header = bytearray()
-        total_bytes = 0
-        with os.fdopen(fd, "rb") as handle:
-            fd = None
-            first = handle.readline(64 * 1024 + 1)
-            if len(first) > 64 * 1024 or not first.endswith(b"\n"):
-                raise ArchiveSpanError("invalid support provenance header")
-            header.extend(first)
-            digest.update(first)
-            total_bytes = len(first)
-            while block := handle.read(1024 * 1024):
-                total_bytes += len(block)
-                if total_bytes > MAX_SUPPORT_PROVENANCE_BYTES:
-                    raise ArchiveSpanError("support provenance capacity exceeded")
-                digest.update(block)
-            if total_bytes != size or handle.read(1):
-                raise ArchiveSpanError("support provenance changed during read")
-            after = os.fstat(handle.fileno())
-            if (
-                before.st_dev,
-                before.st_ino,
-                before.st_size,
-                before.st_mtime_ns,
-                before.st_ctime_ns,
-            ) != (
-                after.st_dev,
-                after.st_ino,
-                after.st_size,
-                after.st_mtime_ns,
-                after.st_ctime_ns,
-            ):
-                raise ArchiveSpanError("support provenance changed during read")
-        value = json.loads(header)
-        input_rate = value.get("input_rate") if isinstance(value, dict) else None
-        integer_ratio = value.get("integer_ratio") if isinstance(value, dict) else None
-        if (
-            not isinstance(value, dict)
-            or value.get("type") != "header"
-            or value.get("schema") != SUPPORT_PROVENANCE_SCHEMA
-            or value.get("asset_role") != SUPPORT_ROLE
-            or value.get("recording_id") != recording_id
-            or value.get("audio_asset_id") != asset["audio_asset_id"]
-            or type(input_rate) is not int
-            or input_rate < 16000
-            or input_rate % 16000
-            or value.get("apm_rate") != 16000
-            or type(integer_ratio) is not int
-            or integer_ratio < 1
-            or integer_ratio != input_rate // 16000
-            or digest.hexdigest() != asset["provenance_sha256"]
-        ):
-            raise ArchiveSpanError("support provenance binding mismatch")
-    except (OSError, ValueError, TypeError, RecursionError) as exc:
-        if isinstance(exc, ArchiveSpanError):
-            raise
-        raise ArchiveSpanError("invalid support provenance sidecar") from exc
-    finally:
-        if fd is not None:
-            os.close(fd)
-        if directory_fd is not None:
-            os.close(directory_fd)
-        if recording_fd is not None:
-            os.close(recording_fd)
 
 
 def load_archive_spans(session_dir, recording_id):
@@ -246,14 +114,32 @@ def load_archive_spans(session_dir, recording_id):
                 "unknown_reason",
                 "contexts",
             }
+            raw_variants = tuple(
+                raw_fields | extra
+                for extra in (
+                    set(),
+                    {"audio_sha256"},
+                    {"audio_identity"},
+                    {"audio_sha256", "audio_identity"},
+                )
+            )
             support_fields = raw_fields | {
                 "asset_role",
                 "provenance_file",
                 "provenance_sha256",
             }
+            support_variants = tuple(
+                support_fields | extra
+                for extra in (
+                    set(),
+                    {"audio_sha256"},
+                    {"audio_identity"},
+                    {"audio_sha256", "audio_identity"},
+                )
+            )
             if not isinstance(asset, dict) or set(asset) not in (
-                raw_fields,
-                support_fields,
+                *raw_variants,
+                *support_variants,
             ):
                 raise ArchiveSpanError("invalid asset schema")
             stem = canonical_asset_id(asset["audio_asset_id"])
@@ -265,7 +151,7 @@ def load_archive_spans(session_dir, recording_id):
             is_support = support_match is not None
             if is_support:
                 if (
-                    set(asset) != support_fields
+                    set(asset) not in support_variants
                     or asset["asset_role"] != SUPPORT_ROLE
                     or asset["source"] != "mic"
                     or asset["segment_id"] != (support_match.group(2) or "1")
@@ -282,7 +168,7 @@ def load_archive_spans(session_dir, recording_id):
                 ):
                     raise ArchiveSpanError("invalid support provenance digest")
             elif (
-                set(asset) != raw_fields
+                set(asset) not in raw_variants
                 or match is None
                 or asset["source"] != ("sys" if "_sys" in stem else "mic")
                 or asset["segment_id"] != (match.group(2) or "1")
@@ -290,10 +176,31 @@ def load_archive_spans(session_dir, recording_id):
                 raise ArchiveSpanError("asset source/segment mismatch")
             integer(asset["sample_rate"], "sample_rate", 1)
             integer(asset["written_frames"], "written_frames")
+            audio_digest = asset.get("audio_sha256")
+            audio_identity = asset.get("audio_identity")
+            if audio_digest is not None and (
+                not isinstance(audio_digest, str)
+                or len(audio_digest) != 64
+                or any(c not in "0123456789abcdef" for c in audio_digest)
+            ):
+                raise ArchiveSpanError("invalid audio asset digest")
+            if audio_identity is not None and (
+                not isinstance(audio_identity, list)
+                or len(audio_identity) != 5
+                or any(type(value) is not int for value in audio_identity)
+                or audio_identity[0] < 0
+                or audio_identity[1] < 0
+                or audio_identity[2] <= 0
+            ):
+                raise ArchiveSpanError("invalid audio asset identity witness")
+            if audio_digest is not None and audio_identity is None:
+                raise ArchiveSpanError("audio digest has no close identity witness")
             terminal = asset["terminal_status"]
             if terminal == "complete":
                 if asset["unknown_reason"] is not None:
                     raise ArchiveSpanError("complete asset has unknown reason")
+            elif audio_digest is not None or audio_identity is not None:
+                raise ArchiveSpanError("incomplete asset has close identity evidence")
             elif is_support and terminal in ("writing", "incomplete"):
                 if (
                     asset["unknown_reason"] is None
@@ -393,6 +300,7 @@ class ArchiveRegistry:
         self.assets = {}
         self._retryable_preopen = set()
         self._failed_context_assets = set()
+        self._sealing_assets = set()
         self._terminal_assets = set()
         self._alignment = {}
         self._gain = {}
@@ -415,6 +323,7 @@ class ArchiveRegistry:
             asset_dir = audio_asset_dir(self.session.session_dir, stem)
             return (
                 stem in self._retryable_preopen
+                and stem not in self._sealing_assets
                 and asset is not None
                 and asset["terminal_status"] == "incomplete"
                 and asset["written_frames"] == 0
@@ -486,6 +395,8 @@ class ArchiveRegistry:
                 terminal_status="writing",
                 unknown_reason="writer active",
                 contexts=[context.wire_identity()],
+                audio_sha256=None,
+                audio_identity=None,
             )
             self._publish()
 
@@ -536,34 +447,19 @@ class ArchiveRegistry:
                 asset_role=SUPPORT_ROLE,
                 provenance_file=f"{stem}{SUPPORT_PROVENANCE_SUFFIX}",
                 provenance_sha256=None,
+                audio_sha256=None,
+                audio_identity=None,
             )
             self._publish()
 
     def terminal_support(self, context, frames, complete, *, provenance_sha256=None):
         """Commit support completeness only after its media and sidecar are durable."""
-        with self.session._mutation_lock:
-            asset = self.assets.get(context.audio_asset_id)
-            if (
-                asset is None
-                or asset.get("asset_role") != SUPPORT_ROLE
-                or context.wire_identity() not in asset["contexts"]
-                or (
-                    complete
-                    and (
-                        not isinstance(provenance_sha256, str)
-                        or len(provenance_sha256) != 64
-                        or any(c not in "0123456789abcdef" for c in provenance_sha256)
-                    )
-                )
-                or (not complete and provenance_sha256 is not None)
-            ):
-                raise ArchiveSpanError("invalid AEC support terminal proof")
-            asset["provenance_sha256"] = provenance_sha256
-            try:
-                self.terminal(context, frames, complete)
-            except Exception:
-                asset["provenance_sha256"] = None
-                raise
+        self._terminal(
+            context,
+            frames,
+            complete,
+            support_provenance_sha256=provenance_sha256,
+        )
 
     def append_context(self, previous, context, frames, *, current):
         """Append a same-resource epoch at the writer's measured drained cursor.
@@ -582,6 +478,7 @@ class ArchiveRegistry:
                 or asset is None
                 or asset["terminal_status"] != "writing"
                 or stem in self._failed_context_assets
+                or stem in self._sealing_assets
                 or previous.wire_identity() not in asset["contexts"]
                 or previous.recording_id != self.recording_id
                 or frames < asset["written_frames"]
@@ -616,7 +513,10 @@ class ArchiveRegistry:
             except Exception:
                 self._failed_context_assets.add(stem)
                 asset.update(
-                    terminal_status="incomplete", unknown_reason="epoch commit failed"
+                    terminal_status="incomplete",
+                    unknown_reason="epoch commit failed",
+                    audio_sha256=None,
+                    audio_identity=None,
                 )
                 # Best effort preserves an explicit failure after a stale late
                 # publication; a failed retry cannot authorize any subsequent PCM.
@@ -632,33 +532,130 @@ class ArchiveRegistry:
     def terminal(self, context, frames, complete, *, alignment=None, capture_gain=None):
         """Publish an asset's terminal state; a complete one also records its
         host-clock ``alignment`` (``ArchiveAlignment``) in the sidecar."""
+        self._terminal(
+            context, frames, complete, alignment=alignment, capture_gain=capture_gain
+        )
+
+    def _terminal(
+        self,
+        context,
+        frames,
+        complete,
+        *,
+        alignment=None,
+        capture_gain=None,
+        support_provenance_sha256=None,
+    ):
+        """Pin a closed asset identity, then publish terminal state once."""
+        stem = context.audio_asset_id
         with self.session._mutation_lock:
             integer(frames, "written_frames")
-            asset = self.assets[context.audio_asset_id]
+            asset = self.assets.get(stem)
+            if asset is None:
+                raise ArchiveSpanError("unknown terminal asset")
             if context.wire_identity() not in asset["contexts"]:
                 raise ArchiveSpanError("unknown terminal context")
-            if context.audio_asset_id in self._failed_context_assets:
+            if stem in self._failed_context_assets:
                 raise OSError("prior epoch commit failed")
-            if context.audio_asset_id in self._terminal_assets:
+            if stem in self._terminal_assets:
                 return
+            support = asset.get("asset_role") == SUPPORT_ROLE
+            valid_support_digest = (
+                isinstance(support_provenance_sha256, str)
+                and len(support_provenance_sha256) == 64
+                and all(c in "0123456789abcdef" for c in support_provenance_sha256)
+            )
+            if support and (
+                (complete and not valid_support_digest)
+                or (not complete and support_provenance_sha256 is not None)
+            ):
+                raise ArchiveSpanError("invalid AEC support terminal proof")
+            if not support and support_provenance_sha256 is not None:
+                raise ArchiveSpanError("support proof on regular archive asset")
+            if not complete:
+                asset.update(
+                    written_frames=frames,
+                    terminal_status="incomplete",
+                    unknown_reason="writer terminal failed",
+                    audio_sha256=None,
+                    audio_identity=None,
+                    **({"provenance_sha256": None} if support else {}),
+                )
+                try:
+                    self._publish()
+                    self._terminal_assets.add(stem)
+                except Exception:
+                    asset.update(
+                        terminal_status="incomplete",
+                        unknown_reason="registry commit failed",
+                    )
+                    raise
+                self._publish_mixed()
+                return
+            if stem in self._sealing_assets:
+                raise ArchiveUnavailableError("asset seal already in progress")
+            self._sealing_assets.add(stem)
+            snapshot = dict(asset)
+            snapshot["contexts"] = list(asset["contexts"])
+
+        audio_identity = None
+        try:
+            path = _closed_asset_path(self.session.session_dir, snapshot, frames)
+            audio_identity = _asset_identity(self.session.session_dir, snapshot, path)
+        except ArchiveSpanError:
+            # Capture remains complete and readable; post-call seeking fails
+            # closed when this lightweight stop-time witness is unavailable.
+            logging.getLogger(__name__).warning(
+                "Audio asset identity unavailable for %s", stem, exc_info=True
+            )
+        except BaseException:
+            with self.session._mutation_lock:
+                self._sealing_assets.discard(stem)
+            raise
+
+        with self.session._mutation_lock:
+            self._sealing_assets.discard(stem)
+            asset = self.assets[stem]
+            if (
+                asset["terminal_status"] != "writing"
+                or asset["contexts"] != snapshot["contexts"]
+                or asset["written_frames"] > frames
+            ):
+                asset.update(
+                    terminal_status="incomplete",
+                    unknown_reason="asset changed during close identity pin",
+                    audio_sha256=None,
+                    audio_identity=None,
+                    **({"provenance_sha256": None} if support else {}),
+                )
+                with contextlib.suppress(Exception):
+                    self._publish()
+                raise ArchiveUnavailableError("asset changed during close identity pin")
             asset.update(
                 written_frames=frames,
-                terminal_status="complete" if complete else "incomplete",
-                unknown_reason=None if complete else "writer terminal failed",
+                terminal_status="complete",
+                unknown_reason=None,
+                audio_sha256=None,
+                audio_identity=audio_identity,
+                **({"provenance_sha256": support_provenance_sha256} if support else {}),
             )
             try:
                 self._publish()
-                self._terminal_assets.add(context.audio_asset_id)
+                self._terminal_assets.add(stem)
             except Exception:
                 asset.update(
                     terminal_status="incomplete",
                     unknown_reason="registry commit failed",
+                    audio_sha256=None,
+                    audio_identity=None,
+                    **({"provenance_sha256": None} if support else {}),
                 )
                 raise
-            if complete and alignment is not None:
-                self._publish_alignment(asset, alignment)
-            if complete and capture_gain is not None:
-                self._publish_capture_gain(asset, capture_gain)
+        if complete and alignment is not None:
+            self._publish_alignment(asset, alignment)
+        if complete and capture_gain is not None:
+            self._publish_capture_gain(asset, capture_gain)
+        if complete:
             self._publish_mixed()
 
     def _publish_mixed(self):

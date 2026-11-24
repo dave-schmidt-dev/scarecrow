@@ -224,6 +224,17 @@ class RecordingDocumentsMixin(RecordingSpeakerCorrectionsMixin):
                 recovered = read_recording_recovered_intervals(
                     self.document_store.validate_address(session_id)
                 )
+                from scarecrow.recording_audio_seek import RecordingAudioSeekProjector
+
+                audio_seek_projector = RecordingAudioSeekProjector(
+                    self.document_store.validate_address(session_id),
+                    doc.session_id,
+                    doc.source_sha256,
+                )
+
+                def enrich_audio_seek(entry):
+                    return audio_seek_projector.for_entry(entry)
+
                 doc, human_draft = overlay_document(
                     doc, self.document_store.validate_address(session_id)
                 )
@@ -245,6 +256,7 @@ class RecordingDocumentsMixin(RecordingSpeakerCorrectionsMixin):
                     state=self.state,
                     recovered_intervals=recovered.page_rows(),
                     recovered_intervals_identity=recovered.identity,
+                    entry_enrichment=enrich_audio_seek,
                 )
                 if payload.get("participant_metadata_context") is True:
                     if (

@@ -79,6 +79,16 @@ public enum ScarecrowMacLibraryLocation {
         fileManager: FileManager = .default,
         defaults: UserDefaults = .standard
     ) throws -> URL {
+        let standardized = try validate(directory, fileManager: fileManager)
+        defaults.set(standardized.path, forKey: userDefaultsKey)
+        return standardized
+    }
+
+    /// Validates and creates a local library folder without changing the saved root.
+    public static func validate(
+        _ directory: URL,
+        fileManager: FileManager = .default
+    ) throws -> URL {
         guard directory.isFileURL else { throw ScarecrowMacLibraryLocationError.notLocalDirectory }
         let standardized = directory.standardizedFileURL
         var isDirectory: ObjCBool = false
@@ -87,8 +97,11 @@ public enum ScarecrowMacLibraryLocation {
         } else {
             try fileManager.createDirectory(at: standardized, withIntermediateDirectories: true)
         }
-        defaults.set(standardized.path, forKey: userDefaultsKey)
         return standardized
+    }
+
+    public static func persist(_ directory: URL, defaults: UserDefaults = .standard) {
+        defaults.set(directory.standardizedFileURL.path, forKey: userDefaultsKey)
     }
 
     private static func nonEmptyPath(_ path: String) -> String? {

@@ -1,4 +1,6 @@
 import AVFoundation
+import CryptoKit
+import Darwin
 import XCTest
 @testable import ScarecrowMac
 
@@ -17,6 +19,43 @@ final class ScarecrowMacLibraryStateTests: XCTestCase {
         let inventory = ScarecrowMacRecordingAudioInventory.scan(session: session, libraryRoot: root,
             durationReader: { $0.lastPathComponent == "audio.wav" ? 2 : 3 })
         return try XCTUnwrap(inventory.channels.first)
+    }
+    private func writeCanonicalPCM16WAV(_ url: URL, frames: Int, rate: UInt32) throws {
+        func append<T: FixedWidthInteger>(_ value: T, to data: inout Data) {
+            var littleEndian = value.littleEndian
+            Swift.withUnsafeBytes(of: &littleEndian) { data.append(contentsOf: $0) }
+        }
+        let pcmBytes = frames * MemoryLayout<Int16>.size
+        var wav = Data("RIFF".utf8)
+        append(UInt32(pcmBytes + 36), to: &wav)
+        wav.append(contentsOf: "WAVEfmt ".utf8)
+        append(UInt32(16), to: &wav)
+        append(UInt16(1), to: &wav)
+        append(UInt16(1), to: &wav)
+        append(rate, to: &wav)
+        append(rate * UInt32(MemoryLayout<Int16>.size), to: &wav)
+        append(UInt16(MemoryLayout<Int16>.size), to: &wav)
+        append(UInt16(16), to: &wav)
+        wav.append(contentsOf: "data".utf8)
+        append(UInt32(pcmBytes), to: &wav)
+        wav.append(Data(repeating: 0, count: pcmBytes))
+        XCTAssertEqual(wav.count, pcmBytes + 44)
+        try wav.write(to: url)
+    }
+    private func writeAudio(_ url: URL, frames: Int, rate: Double = 8_000) throws {
+        let format = try XCTUnwrap(AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: rate, channels: 1, interleaved: false))
+        let file = try AVAudioFile(forWriting: url, settings: format.settings, commonFormat: .pcmFormatInt16, interleaved: false)
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames)))
+        buffer.frameLength = AVAudioFrameCount(frames)
+        try file.write(from: buffer)
+    }
+    private func fileDigest(_ url: URL) throws -> String {
+        SHA256.hash(data: try Data(contentsOf: url)).map { String(format: "%02x", $0) }.joined()
+    }
+    private func modificationNanoseconds(_ url: URL) throws -> Int64 {
+        var info = Darwin.stat()
+        XCTAssertEqual(Darwin.lstat(url.path, &info), 0)
+        return Int64(info.st_mtimespec.tv_sec) * 1_000_000_000 + Int64(info.st_mtimespec.tv_nsec)
     }
     func testRelaunchRestoresAndStaleWriteCannotOverwriteNewerState() throws {
         let root = try scratch(); let store = ScarecrowLibraryReadingStateStore(root: root)
@@ -74,6 +113,112 @@ final class ScarecrowMacLibraryStateTests: XCTestCase {
         service.playVerifiedChannel(channel, recordingID: "synthetic")
         callbacks.last?(.success(())); callbacks.last?(.success(()))
         XCTAssertEqual(service.position, 5); XCTAssertFalse(service.isPlaying)
+    }
+
+    func testVerifiedTranscriptSeekUsesSegmentPrefixAndFileLocalFrameOffset() async throws {
+        let root = try scratch()
+        let session = root.appendingPathComponent("synthetic")
+        try FileManager.default.createDirectory(at: session, withIntermediateDirectories: true)
+        try Data([0]).write(to: session.appendingPathComponent("transcript.jsonl"))
+        try writeAudio(session.appendingPathComponent("audio.wav"), frames: 16_000)
+        try writeAudio(session.appendingPathComponent("audio_seg2.wav"), frames: 24_000)
+        let channel = try XCTUnwrap(ScarecrowMacRecordingAudioInventory.scan(
+            session: session, libraryRoot: root).channels.first)
+        let second = try XCTUnwrap(channel.segments.last)
+        let verification = ScarecrowRecordingAssetVerification(
+            url: second.url, audioSHA256: try fileDigest(second.url), assetFrames: 24_000,
+            sampleRate: 8_000, byteCount: second.byteCount,
+            modifiedNanoseconds: try modificationNanoseconds(second.url))
+        var starts: [(Int, Double)] = []
+        let playback = ScarecrowRecordingPlayback(segmentPlayer: { segment, offset, _ in
+            starts.append((segment.number, offset)); return {}
+        })
+        playback.playVerifiedChannel(channel, recordingID: "synthetic", startingAt: 2.25,
+                                     verification: verification, libraryRoot: root)
+        for _ in 0..<200 where playback.isPreparing { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertNil(playback.error)
+        XCTAssertEqual(starts.map(\.0), [2])
+        XCTAssertEqual(starts.first?.1 ?? -1, 0.25, accuracy: 1e-9)
+        XCTAssertEqual(playback.position, 2.25, accuracy: 1e-9)
+        XCTAssertEqual(playback.duration ?? 0, 5, accuracy: 1e-9)
+        playback.stop()
+    }
+
+    func testChangedAudioAndVerificationTimeoutNeverStartPlayback() async throws {
+        let root = try scratch()
+        let session = root.appendingPathComponent("synthetic")
+        try FileManager.default.createDirectory(at: session, withIntermediateDirectories: true)
+        try Data([0]).write(to: session.appendingPathComponent("transcript.jsonl"))
+        let audioURL = session.appendingPathComponent("audio.wav")
+        try writeAudio(audioURL, frames: 8_000)
+        let oldDigest = try fileDigest(audioURL)
+        var bytes = try Data(contentsOf: audioURL)
+        bytes[44] = 1 // Change one PCM sample while keeping the WAV layout and file size.
+        try bytes.write(to: audioURL)
+        let channel = try XCTUnwrap(ScarecrowMacRecordingAudioInventory.scan(
+            session: session, libraryRoot: root).channels.first)
+        let segment = try XCTUnwrap(channel.segments.first)
+        let changedFile = ScarecrowRecordingAssetVerification(
+            url: audioURL, audioSHA256: oldDigest, assetFrames: 8_000, sampleRate: 8_000,
+            byteCount: segment.byteCount, modifiedNanoseconds: try modificationNanoseconds(audioURL))
+        var starts = 0
+        let mismatch = ScarecrowRecordingPlayback(segmentPlayer: { _, _, _ in starts += 1; return {} })
+        mismatch.playVerifiedChannel(channel, recordingID: "synthetic", verification: changedFile, libraryRoot: root)
+        for _ in 0..<200 where mismatch.isPreparing { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(starts, 0)
+        XCTAssertNotNil(mismatch.error)
+
+        let timeout = ScarecrowRecordingPlayback(segmentPlayer: { _, _, _ in starts += 1; return {} },
+            verificationTimeout: 0.005, assetVerifier: { verification in
+                Thread.sleep(forTimeInterval: 0.08)
+                return (verification.audioSHA256, (frames: verification.assetFrames, rate: verification.sampleRate))
+            })
+        timeout.playVerifiedChannel(channel, recordingID: "synthetic",
+            verification: .init(url: audioURL, audioSHA256: oldDigest, assetFrames: 8_000, sampleRate: 8_000,
+                                byteCount: segment.byteCount, modifiedNanoseconds: try modificationNanoseconds(audioURL)),
+            libraryRoot: root)
+        for _ in 0..<200 where timeout.isPreparing { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(starts, 0)
+        XCTAssertTrue(timeout.error?.localizedCaseInsensitiveContains("timed out") == true)
+    }
+
+    func testImportedAudioChannelIsBoundToItsReceipt() throws {
+        let root = try scratch()
+        let recordingID = "2026-11-23_14-10-00_audioimport_12345678-1234-1234-1234-123456789abc"
+        let session = root.appendingPathComponent(recordingID)
+        try FileManager.default.createDirectory(at: session, withIntermediateDirectories: true)
+        let audioURL = session.appendingPathComponent("audio_sys.wav")
+        let transcriptURL = session.appendingPathComponent("transcript.jsonl")
+        try writeCanonicalPCM16WAV(audioURL, frames: 16_000, rate: 16_000)
+        let transcript = Data("{\"type\":\"note\",\"tag\":\"SPEAKERS\",\"text\":\"\"}\n".utf8)
+        try transcript.write(to: transcriptURL)
+        let receipt: [String: Any] = [
+            "schema_version": 1, "origin": "audio-file-import",
+            "stage_id": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+            "intent_id": "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+            "intent_digest": String(repeating: "c", count: 64), "recording_id": recordingID,
+            "source": ["sha256": String(repeating: "d", count: 64), "bytes": 64,
+                       "format": "wav", "verification": "mac-attested"],
+            "audio_file": "audio_sys.wav", "audio_sha256": try fileDigest(audioURL),
+            "audio_bytes": (try Data(contentsOf: audioURL)).count, "sample_rate": 16_000,
+            "channels": 1, "sample_format": "s16le", "frames": 16_000,
+            "transcript_file": "transcript.jsonl", "transcript_sha256": SHA256.hash(data: transcript)
+                .map { String(format: "%02x", $0) }.joined(),
+            "transcript_bytes": transcript.count, "transcript_entries": 1,
+            "transcript_segments": 0, "speaker_input": "auto_detect",
+        ]
+        try JSONSerialization.data(withJSONObject: receipt).write(to: session.appendingPathComponent("audio_import.json"))
+
+        let inventory = ScarecrowMacRecordingAudioInventory.scan(session: session, libraryRoot: root)
+        let imported = try XCTUnwrap(inventory.channels.first)
+        XCTAssertEqual(imported.name, "imported")
+        XCTAssertEqual(imported.segments.first?.expectedSHA256, receipt["audio_sha256"] as? String)
+        XCTAssertEqual(imported.segments.first?.expectedFrames, 16_000)
+        XCTAssertEqual(imported.segments.first?.expectedSampleRate, 16_000)
+
+        try Data([1]).write(to: audioURL)
+        XCTAssertEqual(ScarecrowMacRecordingAudioInventory.scan(session: session, libraryRoot: root).unavailableReason,
+                       "Imported audio receipt could not be verified.")
     }
     func testSpeakerExcerptsUseIndependentOffsetsAndFenceReplacedCallbacks() throws {
         let channel = try syntheticInventory(scratch())
