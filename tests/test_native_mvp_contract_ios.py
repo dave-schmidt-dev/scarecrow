@@ -425,8 +425,8 @@ def test_ios_app_version_and_project_settings_contract() -> None:
         settings = configuration_settings(project_text, identifier)
         assert "GENERATE_INFOPLIST_FILE = NO;" in settings
         assert "INFOPLIST_FILE = ScarecrowiOS-Info.plist;" in settings
-        assert "MARKETING_VERSION = 0.2.0;" in settings
-        assert "CURRENT_PROJECT_VERSION = 2;" in settings
+        assert "MARKETING_VERSION = 0.3.0;" in settings
+        assert "CURRENT_PROJECT_VERSION = 3;" in settings
         assert "PRODUCT_BUNDLE_IDENTIFIER = com.zerodelta.scarecrow.ios;" in settings
         assert (
             "INFOPLIST_KEY_NSLocalNetworkUsageDescription = "
