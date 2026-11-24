@@ -21,17 +21,27 @@ public protocol ScarecrowNearbySending: Sendable {
         packageDirectory: URL,
         onProgress: @Sendable @escaping (ScarecrowProgress) -> Void
     ) async throws -> ScarecrowNearbyReceiptEnvelope
+
+    /// The authenticated pair that would receive the next send. `nil` means
+    /// this sender has no pair evidence; a package then has no result owner.
+    func destinationPairID() throws -> String?
 }
 
-public protocol ScarecrowNearbyEndpointDiscovering: Sendable {
-    func discoverTransferEndpoint(
-        timeout: TimeInterval,
-        onStatus: @Sendable @escaping (String) -> Void
-    ) async throws -> NWEndpoint
+public extension ScarecrowNearbySending {
+    func destinationPairID() throws -> String? { nil }
 }
 
-/// User-started Bonjour pairing client. Constructing this type does not browse;
-/// the Local Network prompt can only be reached from `pair`, after the UI tap.
+/// Phone-side versioned result query. The phone asks only about a recording it
+/// owns, and only the pair that received its bytes may answer.
+public protocol ScarecrowNearbyResultQuerying: Sendable {
+    func destinationPairID() throws -> String?
+    func queryResult(
+        source: ScarecrowNearbyResultSource,
+        onProgress: @Sendable @escaping (ScarecrowProgress) -> Void
+    ) async throws -> ScarecrowNearbyResultSnapshot
+}
+
+
 public protocol ScarecrowNearbyPairing: Sendable {
     func pair(
         displayName: String?,
@@ -232,11 +242,29 @@ public final class ScarecrowNearbyPairingClient: ScarecrowNearbyPairing, @unchec
     }
 }
 
-/// Loads credentials at delivery time so a newly completed pairing is usable without relaunching.
-public final class ScarecrowKeychainNearbySender: ScarecrowNearbySending, @unchecked Sendable {
+
+public final class ScarecrowKeychainNearbySender: ScarecrowNearbySending, ScarecrowNearbyResultQuerying, @unchecked Sendable {
     private let keychain: ScarecrowNearbyKeychain
 
     public init(keychain: ScarecrowNearbyKeychain) { self.keychain = keychain }
+
+    public func destinationPairID() throws -> String? {
+        try keychain.selectedPair()?.pairID
+    }
+
+    public func queryResult(
+        source: ScarecrowNearbyResultSource,
+        onProgress: @Sendable @escaping (ScarecrowProgress) -> Void
+    ) async throws -> ScarecrowNearbyResultSnapshot {
+        guard let pair = try keychain.selectedPair(), pair.pairID == source.pairID else {
+            // An unpair or re-pair never rebinds an earlier recording's owner.
+            throw ScarecrowNearbyResultError.notFound
+        }
+        return try await ScarecrowNearbySender(
+            pair: pair,
+            identity: keychain.loadOrCreateIdentity()
+        ).queryResult(source: source, onProgress: onProgress)
+    }
 
     public func send(
         record: ScarecrowOutboxRecord,
@@ -254,84 +282,6 @@ public final class ScarecrowKeychainNearbySender: ScarecrowNearbySending, @unche
     }
 }
 
-public final class ScarecrowBonjourTransferDiscovery: ScarecrowNearbyEndpointDiscovering, @unchecked Sendable {
-    private let queue = DispatchQueue(label: "com.zerodelta.scarecrow.nearby.discovery")
-
-    public init() {}
-
-    public func discoverTransferEndpoint(
-        timeout: TimeInterval = 8,
-        onStatus: @Sendable @escaping (String) -> Void
-    ) async throws -> NWEndpoint {
-        onStatus("Looking for the paired Mac on the local network")
-        return try await ScarecrowNearbyCancellation.run { cancellation in
-            try await withCheckedThrowingContinuation { continuation in
-                    let browser = NWBrowser(
-                        for: .bonjour(type: ScarecrowNearbyConstants.transferServiceType, domain: nil),
-                        using: ScarecrowNearbyParameters.transfer())
-                    final class State: @unchecked Sendable {
-                        let lock = NSLock()
-                        var finished = false
-                        var browser: NWBrowser?
-                    }
-                    let state = State()
-                    state.browser = browser
-                    let deadline = DispatchWorkItem {
-                        let shouldResume = state.lock.withLock {
-                            guard !state.finished else { return false }
-                            state.finished = true
-                            return true
-                        }
-                        if shouldResume {
-                            browser.cancel()
-                            continuation.resume(throwing: ScarecrowNearbyError.invalidFrame("discovery timed out"))
-                        }
-                    }
-                    cancellation.onCancel {
-                        let shouldResume = state.lock.withLock {
-                            guard !state.finished else { return false }
-                            state.finished = true
-                            return true
-                        }
-                        if shouldResume {
-                            deadline.cancel()
-                            browser.cancel()
-                            continuation.resume(throwing: CancellationError())
-                        }
-                    }
-                    browser.stateUpdateHandler = { browserState in
-                        if case .failed = browserState {
-                            let shouldResume = state.lock.withLock {
-                                guard !state.finished else { return false }
-                                state.finished = true
-                                return true
-                            }
-                            if shouldResume {
-                                deadline.cancel()
-                                browser.cancel()
-                                continuation.resume(throwing: ScarecrowNearbyError.invalidFrame("discovery failed"))
-                            }
-                        }
-                    }
-                    browser.browseResultsChangedHandler = { results, _ in
-                        guard let endpoint = results.first?.endpoint else { return }
-                        let shouldResume = state.lock.withLock {
-                            guard !state.finished else { return false }
-                            state.finished = true
-                            return true
-                        }
-                        if shouldResume {
-                            deadline.cancel()
-                            browser.cancel()
-                            continuation.resume(returning: endpoint)
-                        }
-                    }
-                    browser.start(queue: queue)
-                    queue.asyncAfter(deadline: .now() + max(1, timeout), execute: deadline)
-            }
-        }
-    }
-}
 
 public final class ScarecrowNearbySender: ScarecrowNearbySending, @unchecked Sendable {
     private let pair: ScarecrowNearbyPairRecord
@@ -368,6 +318,176 @@ public final class ScarecrowNearbySender: ScarecrowNearbySending, @unchecked Sen
                 record: record, packageDirectory: packageDirectory,
                 cancellation: cancellation, onProgress: onProgress)
         }
+    }
+
+    public func destinationPairID() throws -> String? { pair.pairID }
+
+    /// Optional result operation. It shares the authenticated hello and frame
+    /// deadlines with uploads but never sends package bytes.
+    public func queryResult(
+        source: ScarecrowNearbyResultSource,
+        onProgress: @Sendable @escaping (ScarecrowProgress) -> Void
+    ) async throws -> ScarecrowNearbyResultSnapshot {
+        try await ScarecrowNearbyCancellation.run { cancellation in
+            try await queryAttempt(
+                source: source, cancellation: cancellation, onProgress: onProgress)
+        }
+    }
+
+    private func queryAttempt(
+        source: ScarecrowNearbyResultSource,
+        cancellation: ScarecrowNearbyCancellation,
+        onProgress: @Sendable @escaping (ScarecrowProgress) -> Void
+    ) async throws -> ScarecrowNearbyResultSnapshot {
+        guard pair.pairID == source.pairID else { throw ScarecrowNearbyResultError.notFound }
+        let connection = try await openAuthenticatedConnection(
+            sessionID: source.sessionID, cancellation: cancellation, onProgress: onProgress)
+        defer { connection.cancel() }
+        do {
+            onProgress(.init(phase: .validating, message: "Asking the paired Mac for results", fraction: 0.2))
+            var sequence = 1
+            try await sendFrame(
+                .init(
+                    kind: .resultQuery,
+                    sequence: sequence,
+                    payload: try encode(ScarecrowNearbyResultQuery(source: source))),
+                on: connection.connection,
+                expiresAt: connection.expiresAt,
+                phase: "result query send")
+            sequence += 1
+            let first = try await receiveFrame(
+                on: connection.connection, expiresAt: connection.expiresAt, phase: "result query receive")
+            guard first.sequence == sequence else {
+                throw ScarecrowNearbyResultError.unsupported
+            }
+            switch first.kind {
+            case .resultUnavailable:
+                let unavailable = try JSONDecoder().decode(
+                    ScarecrowNearbyResultUnavailable.self, from: first.payload)
+                switch unavailable.reason {
+                case .notFound: throw ScarecrowNearbyResultError.notFound
+                case .notReady: throw ScarecrowNearbyResultError.notReady
+                case .unsupported: throw ScarecrowNearbyResultError.unsupported
+                case .retry: throw ScarecrowNearbyResultError.retry
+                }
+            case .error:
+                let failure = try JSONDecoder().decode(
+                    ScarecrowNearbyFailureEnvelope.self, from: first.payload)
+                guard failure.sessionID == source.sessionID else {
+                    throw ScarecrowNearbyResultError.invalidResult("result failure session changed")
+                }
+                throw failure.disposition == ScarecrowTransferFailureDisposition.contentInvalid
+                    ? ScarecrowNearbyResultError.invalidResult(failure.message)
+                    : ScarecrowNearbyResultError.retry
+            case .resultSnapshot:
+                let header = try JSONDecoder().decode(
+                    ScarecrowNearbyResultHeader.self, from: first.payload)
+                guard header.source == source else {
+                    throw ScarecrowNearbyResultError.invalidResult("result source changed")
+                }
+                var assembler = ScarecrowNearbyResultAssembler(header: header)
+                sequence += 1
+                while !assembler.isComplete {
+                    guard sequence < ScarecrowNearbyConstants.maximumTransferFrames else {
+                        throw ScarecrowNearbyResultError.invalidResult("too many result frames")
+                    }
+                    let frame = try await receiveFrame(
+                        on: connection.connection, expiresAt: connection.expiresAt, phase: "result receive")
+                    guard frame.sequence == sequence, frame.kind == .resultChunk else {
+                        throw ScarecrowNearbyResultError.invalidResult("unexpected result frame")
+                    }
+                    try assembler.append(frame.payload)
+                    sequence += 1
+                }
+                let content = try assembler.finish()
+                guard content.source == source else {
+                    throw ScarecrowNearbyResultError.invalidResult("result source changed")
+                }
+                onProgress(.init(phase: .complete, message: "Results match this recording", fraction: 1))
+                return ScarecrowNearbyResultSnapshot(header: header, content: content)
+            default:
+                throw ScarecrowNearbyResultError.unsupported
+            }
+        } catch let error as ScarecrowNearbyResultError {
+            throw error
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as ScarecrowNearbyError {
+            if case .timeout = error { throw ScarecrowNearbyResultError.retry }
+            throw ScarecrowNearbyResultError.unsupported
+        } catch {
+            throw ScarecrowNearbyResultError.unsupported
+        }
+    }
+
+    private func openAuthenticatedConnection(
+        sessionID: String,
+        cancellation: ScarecrowNearbyCancellation,
+        onProgress: @Sendable @escaping (ScarecrowProgress) -> Void
+    ) async throws -> ResultConnection {
+        let endpoint = try await discovery.discoverTransferEndpoint(timeout: discoveryTimeout) { message in
+            onProgress(.init(phase: .validating, message: message, fraction: 0.05))
+        }
+        let expiresAt = Date().addingTimeInterval(max(1, transferOverallTimeout))
+        onProgress(.init(phase: .validating, message: "Connecting to the paired Mac", fraction: 0.1))
+        let parameters = try ScarecrowNearbyTLSProfile.parameters(
+            psk: pair.psk,
+            opaqueIdentity: pair.pskIdentity,
+            server: false)
+        let connection = NWConnection(to: endpoint, using: parameters)
+        cancellation.onCancel { connection.cancel() }
+        do {
+            try Task.checkCancellation()
+            try await ready(connection, expiresAt: expiresAt)
+            try ScarecrowNearbyTLSProfile.validate(
+                metadata: connection.metadata(definition: NWProtocolTLS.definition) as? NWProtocolTLS.Metadata)
+            let localNonce = try ScarecrowSecureRandom.data(count: 32)
+            let hello = try ScarecrowNearbyHello.make(
+                role: .phone,
+                identity: identity,
+                pairID: pair.pairID,
+                sessionID: sessionID,
+                nonce: localNonce,
+                peerNonce: Data(repeating: 0, count: 32),
+                transcriptDigest: pair.pairingTranscriptDigest)
+            try await sendFrame(
+                .init(kind: .hello, sequence: 0, payload: try encode(hello)),
+                on: connection,
+                expiresAt: expiresAt,
+                phase: "hello send")
+            let peerFrame = try await receiveFrame(on: connection, expiresAt: expiresAt, phase: "hello receive")
+            guard peerFrame.kind == .hello, peerFrame.sequence == 0 else {
+                throw ScarecrowNearbyError.invalidFrame("missing Mac hello")
+            }
+            let peerHello = try JSONDecoder().decode(ScarecrowNearbyHello.self, from: peerFrame.payload)
+            var consumed = Set<Data>()
+            try peerHello.validate(
+                pair: pair,
+                expectedRole: .mac,
+                expectedSessionID: sessionID,
+                expectedPeerNonce: localNonce,
+                consumedNonces: &consumed)
+            guard peerHello.transcriptDigest == pair.pairingTranscriptDigest else {
+                throw ScarecrowNearbyError.identityMismatch
+            }
+            ScarecrowNearbyContactStore.markSeen(pairID: pair.pairID)
+            return ResultConnection(connection, expiresAt: expiresAt)
+        } catch {
+            connection.cancel()
+            throw error
+        }
+    }
+
+    private struct ResultConnection {
+        let connection: NWConnection
+        let expiresAt: Date
+
+        init(_ connection: NWConnection, expiresAt: Date) {
+            self.connection = connection
+            self.expiresAt = expiresAt
+        }
+
+        func cancel() { connection.cancel() }
     }
 
     private func attempt(

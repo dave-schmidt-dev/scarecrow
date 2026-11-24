@@ -52,6 +52,7 @@ class CommandName(StrEnum):
     RECORDING_VOICE_READ = "recording_voice_read"
     RECORDING_VOICE_ASSIGN = "recording_voice_assign"
     RECORDING_SNAPSHOT = "recording_snapshot"
+    PHONE_RESULT_SNAPSHOT = "phone_result_snapshot"
     RECORDING_EXPORT = "recording_export"
     RECORDING_TRASH_PREPARE = "recording_trash_prepare"
     RECORDING_TRASH_STATUS = "recording_trash_status"
@@ -77,6 +78,11 @@ class CommandName(StrEnum):
     IMPORT_AUDIO_STATUS = "import_audio_status"
     IMPORT_AUDIO_CANCEL = "import_audio_cancel"
     IMPORT_AUDIO_RESUME = "import_audio_resume"
+    PHONE_IMPORT_ADMIT = "phone_import_admit"
+    PHONE_IMPORT_STATUS = "phone_import_status"
+    PHONE_IMPORT_HOLD = "phone_import_hold"
+    PHONE_IMPORT_RESUME = "phone_import_resume"
+    PHONE_IMPORT_RECONCILE = "phone_import_reconcile"
     VOICE_CLIP_OPEN = "voice_clip_open"
     VOICE_CLIP_PAGE = "voice_clip_page"
     VOICE_CLIP_CANCEL = "voice_clip_cancel"
@@ -119,6 +125,11 @@ ARCHIVE_COMMANDS = frozenset(
         CommandName.IMPORT_AUDIO_STATUS,
         CommandName.IMPORT_AUDIO_CANCEL,
         CommandName.IMPORT_AUDIO_RESUME,
+        CommandName.PHONE_IMPORT_ADMIT,
+        CommandName.PHONE_IMPORT_STATUS,
+        CommandName.PHONE_IMPORT_HOLD,
+        CommandName.PHONE_IMPORT_RESUME,
+        CommandName.PHONE_IMPORT_RECONCILE,
         CommandName.RECORDING_DOCUMENT,
         CommandName.RECORDING_READ,
         CommandName.RECORDING_EDIT,
@@ -127,6 +138,7 @@ ARCHIVE_COMMANDS = frozenset(
         CommandName.RECORDING_VOICE_READ,
         CommandName.RECORDING_VOICE_ASSIGN,
         CommandName.RECORDING_SNAPSHOT,
+        CommandName.PHONE_RESULT_SNAPSHOT,
         CommandName.RECORDING_EXPORT,
         CommandName.RECORDING_TRASH_PREPARE,
         CommandName.RECORDING_TRASH_STATUS,

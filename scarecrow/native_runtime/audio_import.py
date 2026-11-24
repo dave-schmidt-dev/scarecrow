@@ -78,11 +78,13 @@ from scarecrow.native_runtime.audio_import_storage import (
     write_json as _write_json,
 )
 from scarecrow.native_runtime.audio_import_worker import AudioImportWorkerMixin
+from scarecrow.native_runtime.phone_import_commands import PhoneImportCommandMixin
 from scarecrow.native_runtime.primitives import log
 
 
 class RuntimeAudioImportMixin(
     AudioImportCommandMixin,
+    PhoneImportCommandMixin,
     AudioImportWorkerMixin,
     RuntimeAudioImportFinalizationMixin,
 ):

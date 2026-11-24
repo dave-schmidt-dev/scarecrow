@@ -53,6 +53,7 @@ public struct ScarecrowMacContentView: View {
     @StateObject var libraryDetail: ScarecrowRecordingDetailViewModel
     @StateObject var audioImport: ScarecrowMacAudioImportViewModel
     @State var importQuota: ScarecrowMacImportQuota
+    @State var phoneProcessingAdmission: ScarecrowPhoneProcessingAdmission?
     private var loadsLibraryAtLaunch = false
     @Environment(\.undoManager) private var undoManager
     @Environment(\.scenePhase) private var scenePhase
@@ -205,11 +206,29 @@ public struct ScarecrowMacContentView: View {
         ))
         _libraryDetail = StateObject(wrappedValue: ScarecrowRecordingDetailViewModel(
             client: ScarecrowRecordingDocumentClient(bridge: model.bridge, recordingsDirectory: directory)))
+        let admission = ScarecrowPhoneProcessingAdmission(recordingsDirectory: directory) { name, payload in
+            let response = try await model.bridge.sendDocumentCommand(name: name, payload: payload)
+            guard response.ok else {
+                throw ScarecrowBridgeClientError.commandFailed(
+                    response.error ?? "Phone import command failed.",
+                    code: response.errorCode ?? "phone_import_failed")
+            }
+            return response.payloadDictionary
+        }
+        _phoneProcessingAdmission = State(initialValue: admission)
         _nearby = StateObject(wrappedValue: nearbyModel ?? ScarecrowMacNearbyViewModel(
             recordingsDirectory: directory,
             importQuota: quota,
-            onRecordingCommitted: { [weak recordingsModel] in recordingsModel?.refresh() }
+            onRecordingCommitted: { [weak recordingsModel] in recordingsModel?.refresh() },
+            onImportPublished: { [admission] result in
+                if let pairID = result.pairID, !pairID.isEmpty {
+                    admission.notePublished(pairID: pairID, result: result)
+                }
+                recordingsModel.refresh()
+            },
+            resultPages: ScarecrowMacBridgeResultPageProvider(bridge: model.bridge)
         ))
+        admission.reconcileOnStartup()
     }
 
     public var body: some View {

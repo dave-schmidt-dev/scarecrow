@@ -43,6 +43,12 @@ public final class ScarecrowiOSViewModel: ObservableObject {
     @Published public private(set) var recordings: [ScarecrowRecordingCatalogItem] = []
     @Published public internal(set) var incompleteLegacyRecoverySessionIDs: [String] = []
     @Published public private(set) var recordingCatalogState: ScarecrowRecordingCatalogState = .loading
+    @Published public internal(set) var savedRecordingDetail: ScarecrowSavedRecordingDetail?
+    @Published public internal(set) var savedRecordingDetailSessionID: String?
+    @Published public internal(set) var savedRecordingDetailError: String?
+    @Published public internal(set) var isLoadingSavedRecordingDetail = false
+    public let savedLinePlayback = ScarecrowSavedLinePlaybackOwner()
+    var savedRecordingDetailGeneration = 0
     @Published public internal(set) var isRecordingPaused = false
     @Published public internal(set) var lastSpokenCommandConfirmation: String?
     /// A mid-recording capture or transcription problem, shown in the recording card.
@@ -152,6 +158,8 @@ public final class ScarecrowiOSViewModel: ObservableObject {
         nextCaptureCommitSequence = 0
         activeAnnotationEditor = nil
         annotationEditorDraft = ""
+        closeSavedRecording()
+        syncSavedLinePlaybackCaptureInterlock()
     }
 
     public init(
@@ -371,6 +379,7 @@ public final class ScarecrowiOSViewModel: ObservableObject {
                 updatePendingSaveCount()
                 if pendingSaveCount == 0 { pendingSaveError = nil }
             }
+            syncSavedLinePlaybackCaptureInterlock()
             incompleteCaptureForRecovery = nil
             recoveredRecorder = nil
             await refreshRecordings()
@@ -531,6 +540,7 @@ public final class ScarecrowiOSViewModel: ObservableObject {
             annotationDraftSessionID = sessionID
             invalidateDeliveryPresentation()
             captureState = .recording
+            syncSavedLinePlaybackCaptureInterlock()
             scheduleElapsedTicker()
             if let castRecorder = newRecorder as? any ScarecrowiOSLiveAudioRecording {
                 observeSpeechEngine(castRecorder)

@@ -137,6 +137,8 @@ struct ScarecrowRecordingDetailView: View {
                                 recover(row)
                             } else if case .audioImportResume = row.recoveryDisposition {
                                 recover(row)
+                            } else if case .phoneImportResume = row.recoveryDisposition {
+                                recover(row)
                             }
                         }
                         .buttonStyle(ScarecrowMacActionButtonStyle())
@@ -323,8 +325,9 @@ struct ScarecrowRecordingDetailView: View {
         }
         switch row.recoveryDisposition {
         case .legacyUnavailable(let reason), .unavailable(let reason), .noRecoverableAudio(let reason): return reason
-        case .audioImportUnavailable(let reason): return reason
+        case .audioImportUnavailable(let reason), .phoneImportUnavailable(let reason): return reason
         case .audioImportResume: return "Resume continues imported audio processing from its saved checkpoint."
+        case .phoneImportResume: return "Resume continues iPhone import processing from its saved checkpoint."
         case .none, .nativeResume, .legacyReprocess: break
         }
         return "This recording is read-only while active, processing, or awaiting recovery."

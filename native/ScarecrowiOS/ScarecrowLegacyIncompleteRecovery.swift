@@ -124,6 +124,7 @@ final class ScarecrowLegacyIncompleteRecovery {
                 captureOffsetMilliseconds: startMilliseconds,
                 commitSequence: commitSequence,
                 sourceID: "legacy-file-catch-up",
+                wavFrameTimelineVersion: 1,
                 timestamp: record.createdAt.addingTimeInterval(transcript.startSeconds),
                 id: "legacy-catchup-\(Self.eventDigest(record.sessionID, range, transcript.text))")
             if needsSeparator {

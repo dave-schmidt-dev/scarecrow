@@ -45,7 +45,12 @@ extension ScarecrowiOSContentView {
                                 retryAllButton
                             }
                             ForEach(model.recordings) { recording in
-                                recordingRow(recording)
+                                NavigationLink {
+                                    savedRecordingDetail(recording)
+                                } label: {
+                                    recordingRow(recording)
+                                }
+                                .buttonStyle(.plain)
                             }
                         }
                     }
@@ -55,6 +60,7 @@ extension ScarecrowiOSContentView {
             .scrollIndicators(.hidden)
             .background(Color.scarecrowBackground.ignoresSafeArea())
             .task { await model.refreshRecordings() }
+            .onDisappear { model.closeSavedRecording() }
         }
         .accessibilityIdentifier(ScarecrowDesign.Destination.recordings.pageIdentifier)
     }

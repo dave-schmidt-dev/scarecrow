@@ -1,3 +1,4 @@
+import AVFoundation
 import CryptoKit
 import Foundation
 import ScarecrowShared
@@ -159,5 +160,310 @@ final class ScarecrowSavedRecordingIntegrationTests: XCTestCase {
         _ = try await restored.retryPersistedUpload(sessionID: runtimeSessionID, onProgress: { _ in })
         let afterDuplicate = await sender.attempts()
         XCTAssertEqual(afterDuplicate.count, 2, "Exact acknowledgement makes later retry idempotent")
+
+        // Post-receipt retention keeps the library WAV and events for saved detail.
+        let retainedDetail = try await restoredLibrary.savedLineDetail(for: runtimeSessionID)
+        XCTAssertEqual(retainedDetail.audioSHA256, sourceManifest.chunkSHA256)
+        XCTAssertEqual(retainedDetail.eventsSHA256, sourceManifest.eventsSHA256)
+        XCTAssertEqual(try Data(contentsOf: retainedDetail.audioURL), audio)
+    }
+
+    func testPM4DroppedBufferAndRestartProvenRangesDisableAmbiguousSeek() async throws {
+        let sessionID = "00000000-0000-4000-8000-0000000000e4"
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("saved-pm4-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        // Distinct signals on either side of a restart at frame 16_000.
+        let before = [Int16](repeating: 12_000, count: 16_000)
+        let after = [Int16](repeating: -12_000, count: 16_000)
+        let audioURL = root.appendingPathComponent("audio.wav")
+        try writeWAV(before + after, to: audioURL)
+        let audio = try Data(contentsOf: audioURL)
+        let audioDigest = digest(audio)
+
+        let started = Date(timeIntervalSince1970: 1_700_000_000)
+        let provenBefore = ScarecrowSessionEvent.transcriptSegment(
+            text: "before drop",
+            rangeStartMilliseconds: 0,
+            rangeEndMilliseconds: 500,
+            captureOffsetMilliseconds: 0,
+            commitSequence: 1,
+            wavFrameTimelineVersion: 1,
+            timestamp: started,
+            id: "line-before")
+        let ambiguous = ScarecrowSessionEvent.transcriptSegment(
+            text: "across restart",
+            rangeStartMilliseconds: 500,
+            rangeEndMilliseconds: 1_500,
+            captureOffsetMilliseconds: 0,
+            commitSequence: 2,
+            wavFrameTimelineVersion: 1,
+            timestamp: started.addingTimeInterval(1),
+            id: "line-ambiguous")
+        let provenAfter = ScarecrowSessionEvent.transcriptSegment(
+            text: "after restart",
+            rangeStartMilliseconds: 1_000,
+            rangeEndMilliseconds: 1_500,
+            captureOffsetMilliseconds: 0,
+            commitSequence: 3,
+            wavFrameTimelineVersion: 1,
+            timestamp: started.addingTimeInterval(2),
+            id: "line-after")
+        let transition = ScarecrowSessionEvent.lifecycle(
+            event: "capture_transition",
+            metadata: [
+                "sample_frame": "16000",
+                "sample_rate": "16000",
+                "elapsed_gap": "0.250",
+                "transition_kind": "interruption",
+                "phase": "ended",
+            ],
+            timestamp: started.addingTimeInterval(0.5),
+            id: "transition-restart")
+        let gapOutcome = ScarecrowSpeechCloseOutcome(
+            microphone: .stopped,
+            audio: .durablyClosed,
+            speech: .incomplete(reason: "fixture gap"),
+            audioCoverage: .init(
+                coveredAudioRange: .init(startSeconds: 0, endSeconds: 0.75),
+                uncoveredAudioRange: .init(startSeconds: 0.75, endSeconds: 0.875)))
+        let coverageGap = try XCTUnwrap(ScarecrowTranscriptCoverageGapEvents.make(
+            gapOutcome, timestamp: started.addingTimeInterval(0.6)).first)
+        XCTAssertEqual(coverageGap.lifecycleEvent, "transcript_coverage_gap")
+        XCTAssertEqual(
+            coverageGap.metadata?[ScarecrowEventMetadataKey.wavFrameTimelineVersion], "1")
+        let untimed = ScarecrowSessionEvent(
+            id: "line-untimed",
+            kind: .transcriptSegment,
+            timestamp: started.addingTimeInterval(3),
+            text: "legacy untimed text")
+        let unprovenLegacy = ScarecrowSessionEvent.transcriptSegment(
+            text: "legacy timed text",
+            rangeStartMilliseconds: 1_500,
+            rangeEndMilliseconds: 1_650,
+            captureOffsetMilliseconds: 0,
+            commitSequence: 4,
+            timestamp: started.addingTimeInterval(3.5),
+            id: "line-legacy-timed")
+        let exactReplay = ScarecrowSessionEvent.transcriptSegment(
+            text: "verified replay line",
+            rangeStartMilliseconds: 1_700,
+            rangeEndMilliseconds: 1_900,
+            captureOffsetMilliseconds: 1_700,
+            commitSequence: 5,
+            sourceID: "file-catch-up",
+            timestamp: started.addingTimeInterval(4),
+            id: "catchup-verified-fixture")
+        let eventsAsset = ScarecrowEventsAsset(events: [
+            provenBefore, transition, coverageGap, ambiguous, provenAfter, untimed,
+            unprovenLegacy, exactReplay,
+        ])
+        let eventsData = try eventsAsset.canonicalJSONLData()
+
+        let libraryDirectory = root.appendingPathComponent("Library")
+        let library = ScarecrowRecordingLibrary(libraryDirectory: libraryDirectory)
+        try await library.start()
+        _ = try await library.commitLocalRecording(
+            sessionID: sessionID,
+            createdAt: started,
+            audioSourceURL: audioURL,
+            isIncomplete: false,
+            eventsAsset: eventsAsset)
+
+        let detail = try await library.savedLineDetail(for: sessionID)
+        XCTAssertEqual(detail.wavFrameCount, 32_000)
+        XCTAssertEqual(detail.lines.map(\.id), [
+            "line-before", "line-ambiguous", "line-after", "line-untimed",
+            "line-legacy-timed", "catchup-verified-fixture",
+        ])
+
+        let beforeLine = try XCTUnwrap(detail.lines.first { $0.id == "line-before" })
+        XCTAssertEqual(beforeLine.provenFrameRange, .init(startFrame: 0, endFrame: 8_000))
+        let beforePCM = try ScarecrowSavedLineTimeline.pcmSlice(
+            wavData: audio, range: try XCTUnwrap(beforeLine.provenFrameRange))
+        XCTAssertEqual(beforePCM.count, 8_000 * 2)
+        XCTAssertTrue(beforePCM.withUnsafeBytes { raw in
+            (0..<8_000).allSatisfy { index in
+                raw.loadUnaligned(fromByteOffset: index * 2, as: Int16.self).littleEndian == 12_000
+            }
+        })
+
+        let afterLine = try XCTUnwrap(detail.lines.first { $0.id == "line-after" })
+        XCTAssertEqual(afterLine.provenFrameRange, .init(startFrame: 16_000, endFrame: 24_000))
+        let afterPCM = try ScarecrowSavedLineTimeline.pcmSlice(
+            wavData: audio, range: try XCTUnwrap(afterLine.provenFrameRange))
+        XCTAssertTrue(afterPCM.withUnsafeBytes { raw in
+            (0..<8_000).allSatisfy { index in
+                raw.loadUnaligned(fromByteOffset: index * 2, as: Int16.self).littleEndian == -12_000
+            }
+        })
+
+        let ambiguousLine = try XCTUnwrap(detail.lines.first { $0.id == "line-ambiguous" })
+        XCTAssertEqual(ambiguousLine.seekability, .ambiguous)
+        XCTAssertFalse(ambiguousLine.canSeek)
+        XCTAssertEqual(ambiguousLine.text, "across restart")
+
+        let untimedLine = try XCTUnwrap(detail.lines.first { $0.id == "line-untimed" })
+        XCTAssertEqual(untimedLine.seekability, .untimed)
+        XCTAssertFalse(untimedLine.canSeek)
+
+        let legacyTimedLine = try XCTUnwrap(detail.lines.first { $0.id == "line-legacy-timed" })
+        XCTAssertEqual(legacyTimedLine.seekability, .ambiguous)
+        XCTAssertEqual(legacyTimedLine.text, "legacy timed text")
+        XCTAssertFalse(legacyTimedLine.canSeek)
+
+        let exactReplayLine = try XCTUnwrap(detail.lines.first { $0.id == "catchup-verified-fixture" })
+        XCTAssertEqual(exactReplayLine.provenFrameRange, .init(startFrame: 27_200, endFrame: 30_400))
+
+        // Playback owner plays proven endpoints and switches cleanly.
+        let owner = ScarecrowSavedLinePlaybackOwner()
+        let firstPreparation = Task {
+            try await owner.play(line: beforeLine, detail: detail)
+        }
+        while owner.preparingLineID == nil { await Task.yield() }
+        try await owner.play(line: beforeLine, detail: detail)
+        XCTAssertEqual(owner.preparingLineID, "line-before")
+        try await firstPreparation.value
+        XCTAssertEqual(owner.playingLineID, "line-before")
+        XCTAssertTrue(owner.isPlaying)
+        try await owner.play(line: afterLine, detail: detail)
+        XCTAssertEqual(owner.playingLineID, "line-after")
+        owner.stop()
+        XCTAssertNil(owner.playingLineID)
+        XCTAssertFalse(owner.isPlaying)
+
+        do {
+            try await owner.play(line: ambiguousLine, detail: detail)
+            XCTFail("an ambiguous line must not seek")
+        } catch {
+            XCTAssertEqual(error as? ScarecrowSavedLinePlaybackError, .rangeUnavailable)
+        }
+
+        owner.setCaptureActive(true)
+        do {
+            try await owner.play(line: beforeLine, detail: detail)
+            XCTFail("saved playback must not take audio from capture")
+        } catch {
+            XCTAssertEqual(error as? ScarecrowSavedLinePlaybackError, .captureActive)
+        }
+        owner.setCaptureActive(false)
+
+        // Source mismatch refuses playback without inventing an offset.
+        var alteredAudio = audio
+        alteredAudio[alteredAudio.count - 1] ^= 0x01
+        try alteredAudio.write(to: detail.audioURL, options: .atomic)
+        do {
+            try await owner.play(line: beforeLine, detail: detail)
+            XCTFail("a changed WAV must not play")
+        } catch {
+            XCTAssertEqual(error as? ScarecrowSavedLinePlaybackError, .sourceMismatch)
+        }
+        // Restore original bytes for derived-sidecar and interruption checks below.
+        try audio.write(to: detail.audioURL, options: .atomic)
+
+        // Simulated interruption relinquishes ownership.
+        try await owner.play(line: beforeLine, detail: detail)
+        NotificationCenter.default.post(
+            name: AVAudioSession.routeChangeNotification,
+            object: AVAudioSession.sharedInstance(),
+            userInfo: [AVAudioSessionRouteChangeReasonKey: AVAudioSession.RouteChangeReason.categoryChange.rawValue])
+        let categoryChangeDoesNotStopPlayback = expectation(description: "own category change does not stop playback")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+            XCTAssertEqual(owner.playingLineID, "line-before")
+            categoryChangeDoesNotStopPlayback.fulfill()
+        }
+        await fulfillment(of: [categoryChangeDoesNotStopPlayback], timeout: 1)
+        NotificationCenter.default.post(
+            name: AVAudioSession.interruptionNotification,
+            object: AVAudioSession.sharedInstance(),
+            userInfo: [AVAudioSessionInterruptionTypeKey: AVAudioSession.InterruptionType.began.rawValue])
+        let interrupted = expectation(description: "interruption relinquishes")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+            XCTAssertNil(owner.playingLineID)
+            interrupted.fulfill()
+        }
+        await fulfillment(of: [interrupted], timeout: 1)
+
+        // Recovered derived sidecar identity remains the active timed journal.
+        let derivedRelative = "RecoveryRevisions/recovered-\(audioDigest).jsonl"
+        let assetDirectory = libraryDirectory.appendingPathComponent("Assets/\(sessionID)")
+        let derivedURL = assetDirectory.appendingPathComponent(derivedRelative)
+        try FileManager.default.createDirectory(
+            at: derivedURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let derivedEvents = ScarecrowEventsAsset(events: eventsAsset.events + [
+            .transcriptSegment(
+                text: "recovered line",
+                rangeStartMilliseconds: 1_500,
+                rangeEndMilliseconds: 1_750,
+                captureOffsetMilliseconds: 0,
+                commitSequence: 4,
+                sourceID: "legacy-file-catch-up",
+                timestamp: started.addingTimeInterval(4),
+                id: "legacy-catchup-verified-fixture"),
+        ])
+        let derivedData = try derivedEvents.canonicalJSONLData()
+        try derivedData.write(to: derivedURL, options: .atomic)
+        guard var record = await library.record(for: sessionID) else {
+            return XCTFail("expected library record for derived sidecar promotion")
+        }
+        record.originalEventsFileName = record.eventsFileName
+        record.originalEventsByteCount = record.eventsByteCount
+        record.originalEventsSHA256 = record.eventsSHA256
+        record.eventsByteCount = Int64(derivedData.count)
+        record.eventsSHA256 = digest(derivedData)
+        record.derivedEventsFileName = derivedRelative
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        try encoder.encode([record]).write(
+            to: libraryDirectory.appendingPathComponent("recording_library.json"), options: .atomic)
+        let relaunched = ScarecrowRecordingLibrary(libraryDirectory: libraryDirectory)
+        try await relaunched.start()
+        let derivedDetail = try await relaunched.savedLineDetail(for: sessionID)
+        XCTAssertEqual(derivedDetail.derivedEventsFileName, derivedRelative)
+        XCTAssertEqual(derivedDetail.eventsSHA256, digest(derivedData))
+        XCTAssertTrue(derivedDetail.lines.contains { $0.id == "legacy-catchup-verified-fixture" })
+        let recovered = try XCTUnwrap(derivedDetail.lines.first { $0.id == "legacy-catchup-verified-fixture" })
+        XCTAssertEqual(recovered.provenFrameRange, .init(startFrame: 24_000, endFrame: 28_000))
+    }
+
+    func testSavedLineDetailRejectsUnavailableProofAndKeepsIncompleteReadable() async throws {
+        let sessionID = "00000000-0000-4000-8000-0000000000e5"
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("saved-untimed-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let audioURL = root.appendingPathComponent("audio.wav")
+        try writeWAV([Int16](repeating: 0, count: 1_600), to: audioURL)
+        let events = ScarecrowEventsAsset(events: [
+            .init(id: "note-1", kind: .note, timestamp: Date(), text: "manual note"),
+            .init(id: "t-1", kind: .transcriptSegment, timestamp: Date(), text: "incomplete text"),
+            .transcriptSegment(
+                text: "legacy range outside wav",
+                rangeStartMilliseconds: 0,
+                rangeEndMilliseconds: 5_000,
+                captureOffsetMilliseconds: 0,
+                commitSequence: 1,
+                id: "t-legacy"),
+        ])
+        let library = ScarecrowRecordingLibrary(libraryDirectory: root.appendingPathComponent("Library"))
+        try await library.start()
+        _ = try await library.commitLocalRecording(
+            sessionID: sessionID,
+            createdAt: Date(),
+            audioSourceURL: audioURL,
+            isIncomplete: true,
+            eventsAsset: events)
+        let detail = try await library.savedLineDetail(for: sessionID)
+        XCTAssertTrue(detail.isIncomplete)
+        XCTAssertEqual(detail.lines.map(\.id), ["t-1", "t-legacy"])
+        XCTAssertTrue(detail.lines.allSatisfy { !$0.canSeek })
+        XCTAssertEqual(detail.lines.map(\.text), ["incomplete text", "legacy range outside wav"])
+    }
+
+    private func writeWAV(_ samples: [Int16], to url: URL) throws {
+        let writer = ScarecrowWAVWriter(url: url)
+        try writer.open()
+        try samples.withUnsafeBufferPointer { try writer.append($0) }
+        try writer.closeDurably()
     }
 }

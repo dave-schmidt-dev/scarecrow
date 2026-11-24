@@ -320,7 +320,7 @@ extension ScarecrowOutbox {
     /// but does not make the file or its directory durable across a sudden
     /// power loss. Keep the temporary file private, sync it, replace the
     /// journal, then sync the containing directory.
-    private func durableAtomicWrite(_ data: Data, to url: URL) throws {
+    fileprivate func durableAtomicWrite(_ data: Data, to url: URL) throws {
         let directory = url.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let temporaryURL = directory.appendingPathComponent(
@@ -381,8 +381,7 @@ extension ScarecrowOutbox {
         }
     }
 
-    func loadJournalAndDiscoverPackages() async throws {
-        records.removeAll()
+    func loadJournalAndDiscoverPackages() async throws {        records.removeAll()
         packageDirectories.removeAll()
         var aliases: [String: String] = [:]
         let rawContents = try FileManager.default.contentsOfDirectory(
@@ -521,7 +520,8 @@ extension ScarecrowOutbox {
                             lastError: nil,
                             retryCount: loaded.retryCount,
                             updatedAt: loaded.updatedAt,
-                            isMarkedIncomplete: false)
+                            isMarkedIncomplete: false,
+                            destinationPairID: loaded.destinationPairID)
                     }
                     continue
                 }
@@ -545,7 +545,8 @@ extension ScarecrowOutbox {
                     retryCount: loaded.retryCount,
                     updatedAt: loaded.updatedAt,
                     isMarkedIncomplete: discovered.isMarkedIncomplete,
-                    failureDisposition: Self.reloadedDisposition(of: loaded))
+                    failureDisposition: Self.reloadedDisposition(of: loaded),
+                    destinationPairID: loaded.destinationPairID)
                 records[sessionID] = discovered
             }
         }
@@ -560,5 +561,101 @@ extension ScarecrowOutbox {
             try purgePackageFiles(for: record.sessionID)
         }
         try saveJournal()
+    }
+}
+
+/// Last good derived result persisted away from package bytes. Audio,
+/// transcript, receipt and user metadata are never rewritten by results.
+struct ScarecrowOutboxStoredResult: Codable, Equatable, Sendable {
+    static let currentVersion = 1
+
+    let version: Int
+    let sessionID: String
+    let destinationPairID: String
+    let manifestDigest: String
+    let revision: Int
+    let contentDigest: String
+    let contentData: Data
+    let updatedAt: Date
+
+    enum CodingKeys: String, CodingKey {
+        case version = "v"
+        case sessionID = "session_id"
+        case destinationPairID = "destination_pair_id"
+        case manifestDigest = "manifest_digest"
+        case revision
+        case contentDigest = "content_digest"
+        case contentData = "content"
+        case updatedAt = "updated_at"
+    }
+}
+
+extension ScarecrowOutbox {
+    /// A sibling of the outbox root so package discovery never mistakes result
+    /// files for a transferable recording.
+    nonisolated var resultsDirectory: URL {
+        outboxDirectory.deletingLastPathComponent()
+            .appendingPathComponent("OutboxResults", isDirectory: true)
+    }
+
+    nonisolated func resultsFileURL(for sessionID: String) -> URL {
+        resultsDirectory.appendingPathComponent("\(sessionID).json")
+    }
+
+    func storedResult(for sessionID: String) throws -> ScarecrowNearbyResultSnapshot? {
+        let url = resultsFileURL(for: sessionID)
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        var info = stat()
+        guard lstat(url.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
+              info.st_size <= Int64(ScarecrowNearbyResultsVersion.maximumContentBytes + 16 * 1024) else {
+            throw ScarecrowNearbyResultError.invalidResult("saved result is not a bounded regular file")
+        }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let stored = try decoder.decode(
+            ScarecrowOutboxStoredResult.self, from: Data(contentsOf: url))
+        guard stored.version == ScarecrowOutboxStoredResult.currentVersion,
+              stored.sessionID == sessionID,
+              ScarecrowHex.isLowercaseSHA256(stored.contentDigest),
+              Int64(stored.contentData.count) <= ScarecrowNearbyResultsVersion.maximumContentBytes else {
+            throw ScarecrowNearbyResultError.invalidResult("saved result identity is invalid")
+        }
+        let content = try ScarecrowNearbyResultContent.decodeCanonical(stored.contentData)
+        guard try content.contentDigest() == stored.contentDigest,
+              content.source.sessionID == sessionID,
+              content.source.pairID == stored.destinationPairID,
+              content.source.manifestDigest == stored.manifestDigest else {
+            throw ScarecrowNearbyResultError.invalidResult("saved result does not match its binding")
+        }
+        return ScarecrowNearbyResultSnapshot(
+            revision: stored.revision,
+            contentDigest: stored.contentDigest,
+            content: content)
+    }
+
+    func persistResult(
+        _ snapshot: ScarecrowNearbyResultSnapshot,
+        source: ScarecrowNearbyResultSource,
+        destinationPairID: String
+    ) throws {
+        let contentData = try snapshot.content.canonicalData()
+        guard try snapshot.content.contentDigest() == snapshot.contentDigest,
+              snapshot.content.source == source else {
+            throw ScarecrowNearbyResultError.invalidResult("result does not match its source")
+        }
+        try ScarecrowPrivateFiles.createDirectory(at: resultsDirectory)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        encoder.dateEncodingStrategy = .iso8601
+        let stored = ScarecrowOutboxStoredResult(
+            version: ScarecrowOutboxStoredResult.currentVersion,
+            sessionID: source.sessionID,
+            destinationPairID: destinationPairID,
+            manifestDigest: source.manifestDigest,
+            revision: snapshot.revision,
+            contentDigest: snapshot.contentDigest,
+            contentData: contentData,
+            updatedAt: Date())
+        try durableAtomicWrite(try encoder.encode(stored), to: resultsFileURL(for: source.sessionID))
     }
 }

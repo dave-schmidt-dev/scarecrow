@@ -141,6 +141,7 @@ extension ScarecrowiOSViewModel {
             rangeEndMilliseconds: end,
             captureOffsetMilliseconds: start,
             commitSequence: nextCaptureCommitSequence,
+            wavFrameTimelineVersion: 1,
             timestamp: dateProvider()))
     }
 
@@ -411,6 +412,7 @@ extension ScarecrowiOSViewModel {
         closingCaptureGeneration = nil
         isClosingCapture = false
         captureState = .idle
+        syncSavedLinePlaybackCaptureInterlock()
         do {
             let finalized = try enrollment.finalize(intent, outcome: finalOutcome, eventsAsset: events)
             updatePendingSaveCount()
@@ -654,5 +656,68 @@ extension ScarecrowiOSViewModel {
 
     public func shareableRecordingAssetURL(sessionID: String) async throws -> URL {
         try await uploader.shareableRecordingAssetURL(sessionID: sessionID)
+    }
+
+    /// Opens a saved library item and resolves proven timed lines off the main thread.
+    public func openSavedRecording(sessionID: String) {
+        savedRecordingDetailGeneration += 1
+        let generation = savedRecordingDetailGeneration
+        savedLinePlayback.relinquish(reason: nil)
+        savedRecordingDetailSessionID = sessionID
+        savedRecordingDetail = nil
+        savedRecordingDetailError = nil
+        isLoadingSavedRecordingDetail = true
+        Task { [uploader] in
+            do {
+                let detail = try await uploader.savedLineDetail(sessionID: sessionID)
+                await MainActor.run {
+                    guard generation == self.savedRecordingDetailGeneration,
+                          self.savedRecordingDetailSessionID == sessionID else { return }
+                    self.savedRecordingDetail = detail
+                    self.savedRecordingDetailError = nil
+                    self.isLoadingSavedRecordingDetail = false
+                }
+            } catch {
+                await MainActor.run {
+                    guard generation == self.savedRecordingDetailGeneration,
+                          self.savedRecordingDetailSessionID == sessionID else { return }
+                    self.savedRecordingDetail = nil
+                    self.savedRecordingDetailError = error.localizedDescription
+                    self.isLoadingSavedRecordingDetail = false
+                }
+            }
+        }
+    }
+
+    public func closeSavedRecording() {
+        savedRecordingDetailGeneration += 1
+        savedLinePlayback.relinquish(reason: nil)
+        savedRecordingDetailSessionID = nil
+        savedRecordingDetail = nil
+        savedRecordingDetailError = nil
+        isLoadingSavedRecordingDetail = false
+    }
+
+    public func playSavedLine(_ line: ScarecrowSavedTranscriptLine) {
+        guard let detail = savedRecordingDetail else { return }
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await savedLinePlayback.play(line: line, detail: detail)
+            } catch is CancellationError {
+                return
+            } catch {
+                savedLinePlayback.relinquish(reason: error.localizedDescription)
+            }
+        }
+    }
+
+    public func stopSavedLinePlayback() {
+        savedLinePlayback.stop()
+    }
+
+    func syncSavedLinePlaybackCaptureInterlock() {
+        let active = captureState == .recording || isRecordingPaused || closingCaptureGeneration != nil
+        savedLinePlayback.setCaptureActive(active)
     }
 }

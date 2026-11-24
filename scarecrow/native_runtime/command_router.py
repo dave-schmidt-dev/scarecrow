@@ -48,6 +48,14 @@ class CommandRouterMixin(LiveSpeakersMixin, LiveSummaryMixin):
             CommandName.IMPORT_AUDIO_RESUME,
         }:
             return self.dispatch_import_audio_command(command)
+        if command.name in {
+            CommandName.PHONE_IMPORT_ADMIT,
+            CommandName.PHONE_IMPORT_STATUS,
+            CommandName.PHONE_IMPORT_HOLD,
+            CommandName.PHONE_IMPORT_RESUME,
+            CommandName.PHONE_IMPORT_RECONCILE,
+        }:
+            return self.dispatch_phone_import_command(command)
         if command.name is CommandName.PRIOR_CONTEXT:
             from .prior_context import dispatch_prior_context_command
 

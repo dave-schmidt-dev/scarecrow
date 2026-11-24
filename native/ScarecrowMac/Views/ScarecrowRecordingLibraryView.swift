@@ -290,6 +290,9 @@ struct ScarecrowRecordingLibraryView: View {
                 if case .audioImportUnavailable(let reason) = row.recoveryDisposition {
                     Text(reason).scarecrowFont(.caption).foregroundStyle(Color.scarecrowError)
                 }
+                if case .phoneImportUnavailable(let reason) = row.recoveryDisposition {
+                    Text(reason).scarecrowFont(.caption).foregroundStyle(Color.scarecrowError)
+                }
                 if let phase = row.processingPhase { Text(phase).scarecrowFont(.caption.monospaced()) }
                 if let details = row.details { Text(details).scarecrowFont(.caption).foregroundStyle(Color.scarecrowTextSecondary) }
                 if let result = library.searchResults.first(where: { $0.address == row.canonicalDirectoryName }) {
@@ -339,6 +342,9 @@ struct ScarecrowRecordingLibraryView: View {
                     } else if case .audioImportResume = row.recoveryDisposition {
                         Button("Resume import") { recover(row) }
                             .disabled(audioImport.isBusy || recoveryIsBusy || exportPending)
+                    } else if case .phoneImportResume = row.recoveryDisposition {
+                        Button("Resume iPhone processing") { recover(row) }
+                            .disabled(recoveryIsBusy || exportPending)
                 }
             }
         }

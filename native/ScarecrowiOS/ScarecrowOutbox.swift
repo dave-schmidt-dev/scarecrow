@@ -25,6 +25,8 @@ public actor ScarecrowOutbox {
     private var statusObserver: (@Sendable (ScarecrowOutboxStatus) -> Void)?
     private var connectivityCancellable: AnyCancellable?
     private var activeDeliveryLeases: Set<String> = []
+    private var activeResultQueries: Set<String> = []
+    private var resultConnectivityObserver: AnyCancellable?
     var packageDirectories: [String: URL] = [:]
     // Test-only seam for simulating a process stop after the durable
     // acknowledgement journal commit and before package-file deletion.
@@ -47,6 +49,12 @@ public actor ScarecrowOutbox {
 
     public func setStatusObserver(_ observer: (@Sendable (ScarecrowOutboxStatus) -> Void)?) {
         self.statusObserver = observer
+    }
+
+    public func setResultConnectivityObserver(_ observer: (@Sendable (Bool) -> Void)?) {
+        resultConnectivityObserver?.cancel()
+        resultConnectivityObserver = observer.map(connectivity.addObserver)
+        if let observer { observer(connectivity.isConnected) }
     }
 
     internal func setBeforeAcknowledgedPackagePurge(
@@ -109,6 +117,18 @@ public actor ScarecrowOutbox {
         guard let nearbySender else {
             throw ScarecrowOutboxError.storage("Pair a nearby Mac before sending")
         }
+        // The authenticated destination is durable before the first upload
+        // byte. A lost receipt followed by a re-pair can never rebind it.
+        let deliveryRecord: ScarecrowOutboxRecord
+        if record.destinationPairID == nil, let pairID = try nearbySender.destinationPairID() {
+            var bound = record
+            bound.destinationPairID = pairID
+            records[sessionID] = bound
+            try saveJournal()
+            deliveryRecord = bound
+        } else {
+            deliveryRecord = record
+        }
         updateStatus(
             state: .publishing,
             message: "Trying the paired Mac directly",
@@ -116,7 +136,7 @@ public actor ScarecrowOutbox {
         let envelope: ScarecrowNearbyReceiptEnvelope
         do {
             envelope = try await nearbySender.send(
-                record: record,
+                record: deliveryRecord,
                 packageDirectory: packageDirectory,
                 onProgress: { progress in onProgress?(progress) })
         } catch let cancellation as CancellationError {
@@ -149,7 +169,7 @@ public actor ScarecrowOutbox {
         try await acceptExactReceipt(
             envelope.receipt,
             claimedDigest: envelope.receiptDigest,
-            for: record)
+            for: deliveryRecord)
         return uploadResult(for: record)
     }
 
@@ -214,6 +234,97 @@ public actor ScarecrowOutbox {
                 !$0.isMarkedIncomplete &&
                 $0.failureDisposition != .contentInvalid
         }.sorted { $0.createdAt < $1.createdAt }
+    }
+
+    // MARK: - Saved results
+
+    /// Ask the Mac that received this recording for its current versioned
+    /// result. The original pair binding is mandatory; a re-paired phone keeps
+    /// its last good result instead of claiming another Mac's answer.
+    public func queryResults(
+        sessionID: String,
+        onProgress: (@Sendable (ScarecrowProgress) -> Void)? = nil
+    ) async throws -> ScarecrowNearbyResultSnapshot {
+        guard let record = records[sessionID] else {
+            throw ScarecrowOutboxError.packageNotFound(sessionID)
+        }
+        guard !record.isMarkedIncomplete else {
+            throw ScarecrowOutboxError.incompletePackage(sessionID)
+        }
+        guard record.failureDisposition != .contentInvalid else {
+            throw ScarecrowNearbyResultError.notFound
+        }
+        guard let destinationPairID = record.destinationPairID else {
+            throw ScarecrowNearbyResultError.notFound
+        }
+        guard let manifestDigest = record.manifestDigest,
+              let querying = nearbySender as? any ScarecrowNearbyResultQuerying else {
+            throw ScarecrowNearbyResultError.unsupported
+        }
+        guard record.state == .acknowledged,
+              pendingPackages().isEmpty,
+              activeDeliveryLeases.isEmpty else {
+            throw ScarecrowNearbyResultError.busy
+        }
+        guard try querying.destinationPairID() == destinationPairID else {
+            throw ScarecrowNearbyResultError.notFound
+        }
+        let source = try ScarecrowNearbyResultSource(
+            pairID: destinationPairID,
+            sessionID: sessionID,
+            manifestDigest: manifestDigest)
+        guard activeResultQueries.isEmpty,
+              activeResultQueries.insert(sessionID).inserted else {
+            throw ScarecrowNearbyResultError.busy
+        }
+        defer { activeResultQueries.remove(sessionID) }
+
+        let incoming = try await querying.queryResult(
+            source: source,
+            onProgress: { progress in onProgress?(progress) })
+        guard incoming.content.source == source else {
+            throw ScarecrowNearbyResultError.invalidResult("result source changed")
+        }
+        guard record.destinationPairID == destinationPairID else {
+            throw ScarecrowNearbyResultError.notFound
+        }
+        let stored = try storedResult(for: sessionID)
+        if let stored {
+            guard stored.content.source == source else {
+                throw ScarecrowNearbyResultError.notFound
+            }
+            switch try ScarecrowNearbyResultRevisionPolicy.decide(
+                storedRevision: stored.revision,
+                storedContentDigest: stored.contentDigest,
+                incoming: incoming) {
+            case .stale, .duplicate:
+                return stored
+            case .accept:
+                break
+            }
+        }
+        // The live pairing generation is checked again at the atomic commit.
+        guard try querying.destinationPairID() == destinationPairID,
+              records[sessionID]?.destinationPairID == destinationPairID else {
+            throw ScarecrowNearbyResultError.notFound
+        }
+        try persistResult(incoming, source: source, destinationPairID: destinationPairID)
+        return incoming
+    }
+
+    public func storedResults(
+        sessionID: String
+    ) throws -> ScarecrowNearbyResultSnapshot? {
+        guard let snapshot = try storedResult(for: sessionID) else { return nil }
+        guard let record = records[sessionID],
+              let destinationPairID = record.destinationPairID,
+              let manifestDigest = record.manifestDigest,
+              snapshot.content.source.pairID == destinationPairID,
+              snapshot.content.source.sessionID == sessionID,
+              snapshot.content.source.manifestDigest == manifestDigest else {
+            return nil
+        }
+        return snapshot
     }
 
     // MARK: - Internal Helpers

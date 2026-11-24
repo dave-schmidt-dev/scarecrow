@@ -275,7 +275,9 @@ class RecordingDocumentStore(RecordingMutationsMixin):
             else None
         )
         source_sha256, entries = load_source_entries(
-            session_dir, audio_import_receipt=audio_import_receipt
+            session_dir,
+            audio_import_receipt=audio_import_receipt,
+            verification_cache=self._import_cache,
         )
 
         summary_text = None
@@ -486,7 +488,10 @@ class RecordingDocumentStore(RecordingMutationsMixin):
 
             doc.voice_base = load_base_evidence(session_dir)
             doc.voice_evidence = load_display_evidence(
-                session_dir, audio_import_receipt=audio_import_receipt
+                session_dir,
+                audio_import_receipt=audio_import_receipt,
+                entries=doc.entries,
+                verification_cache=self._import_cache,
             )
             voice = corrections.get(VOICE_KEY, {}).get("value", {})
             doc.voice_assignments = voice.get("assignments", {})

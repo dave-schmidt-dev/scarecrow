@@ -175,6 +175,7 @@ final class ScarecrowCaptureJournal {
         next.acceptedEvents.append(.transcriptSegment(
             text: text, rangeStartMilliseconds: rangeStartMs, rangeEndMilliseconds: rangeEndMs,
             captureOffsetMilliseconds: captureOffsetMs, commitSequence: next.nextCommitSequence,
+            wavFrameTimelineVersion: 1,
             timestamp: timestamp))
         try commit(next)
     }

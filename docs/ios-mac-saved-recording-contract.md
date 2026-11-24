@@ -30,6 +30,24 @@ qualification are separate boundaries.
   an exact durable receipt permits phone purge. Terminal content rejection keeps
   local bytes and never selects another transport.
 
+## Saved playback and returned results
+
+The saved detail resolves the local WAV and selected timed sidecar by their recorded
+identities. Playback requires a proven mapping from that line to valid PCM frames.
+An older line with only an elapsed timestamp stays readable. Receipt acknowledgement
+can clear the outbox package while the recording library retains its own original.
+
+A verified Mac import establishes the original pair, phone session and source manifest
+before admission. Replay and startup reconcile that same import through the Mac archive
+and processing owners. The import receipt remains independent of processing success.
+Old imports without evidence of the original pair cannot confer result ownership.
+
+The iPhone queries the paired Mac over the encrypted nearby channel. A later result
+revision replaces derived fields on the corresponding saved item. Stale or duplicate
+delivery preserves the current revision. A newer empty result withdraws earlier output.
+The Mac supplies recording-local speakers and human-confirmed names. A split line
+without one supported attribution has no whole-line speaker label. Automatic labels require a verified WAV range fully covered by one Mac speaker cluster. A gap or capture transition within that range makes the line ineligible.
+
 ## Usable documents and protected originals
 
 `verify_import_provenance` checks actual receipt/index/source assets before
@@ -106,12 +124,15 @@ unit/offscreen render checks and add no screen-seizing HID/XCUITest suite.
 Physical nearby, Apple identity/provisioning, publication/TestFlight, install
 and owner acceptance remain separately authorized.
 
-## Follow-on and rollback
+## Batch B physical acceptance
 
-Mac diarization, naming and summary are later explicitly selected, receipt-bound
-derived work through the existing lifecycle and qualified runtime pipeline.
-Imported recordings must not be sent naively through local-capture Recover.
-Automatic GPU processing, model choice, on-device speaker ID, result return,
-background/ActivityKit, v3 resumable packages and cloud consumer enrollment remain
-deferred. Rollback retains every pending intent/source byte and its compatible
-reader. Never downgrade away recovery support while pending intents remain.
+Pending owner qualification on a paired iPhone and Mac. With a synthetic recording,
+tap lines before and after a known interruption and compare the audible passage to
+its text. Disconnect after upload, let the Mac finish, then reopen the same phone
+recording. Confirm its summary and anonymous labels arrive. Confirm a name on the
+Mac, reconnect again, and verify the update on the original recording.
+
+## Rollback
+
+Keep the original archive, phone library and compatible readers for pending intents.
+Upload receipts remain independently usable when the peer lacks result support.

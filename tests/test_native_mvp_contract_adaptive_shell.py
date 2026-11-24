@@ -40,7 +40,6 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
     assert ".tag(destination)" in ios
     assert "Label(destination.title, systemImage: destination.symbolName)" in ios
     assert ".tag(ScarecrowiOSRoot.more)" not in ios
-    assert ios.count("NavigationLink {") == 0
     assert '"scarecrow.nav.more"' not in ios
     assert '"scarecrow.page.more"' not in ios
     assert '"scarecrow.page.connections"' not in ios
@@ -59,6 +58,11 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
             "private var recordingRail"
         )
     ]
+    assert "NavigationLink {" not in root_view
+    assert (
+        "NavigationLink {"
+        in ios[ios.index("var recordingsScreen:") : ios.index("var settingsScreen:")]
+    )
     capture_root = root_view[
         root_view.index("case .capture:") : root_view.index("case .recordings:")
     ]

@@ -56,7 +56,12 @@ def finalize_speaker_admission(store, session: str, admission: GenerationAdmissi
             current = effective_snapshot_for_document(doc, address).to_dict()
             old = expand_snapshot(value["snapshot"])
             if not speaker_review_inputs_preserved(
-                old, current, doc, value["expected_revision"], review_rows
+                old,
+                current,
+                doc,
+                value["expected_revision"],
+                review_rows,
+                session_dir=address,
             ):
                 raise ValueError("summary_input_changed_after_speaker_review")
             if current["input_digest"] == old["input_digest"]:

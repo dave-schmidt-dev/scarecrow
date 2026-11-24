@@ -44,6 +44,8 @@ public struct ScarecrowMacRecordingRow: Identifiable, Equatable, Sendable {
         case legacyUnavailable(reason: String)
         case audioImportResume(stageID: String, intentID: String, intentDigest: String)
         case audioImportUnavailable(reason: String)
+        case phoneImportResume(directory: String, pairID: String, intentID: String, intentDigest: String)
+        case phoneImportUnavailable(reason: String)
         case unavailable(reason: String)
         /// A dead capture that never wrote audio: nothing to process, only Move to Trash.
         case noRecoverableAudio(reason: String)
@@ -114,9 +116,9 @@ public struct ScarecrowMacRecordingRow: Identifiable, Equatable, Sendable {
     /// Legacy recordings awaiting review, and native captures cut off mid-recording.
     public var needsRecovery: Bool {
         switch recoveryDisposition {
-        case .legacyReprocess, .legacyUnavailable, .noRecoverableAudio, .audioImportResume: true
+        case .legacyReprocess, .legacyUnavailable, .noRecoverableAudio, .audioImportResume, .phoneImportResume: true
         case .nativeResume: [.interruptedRecording, .interruptedRecordingManual].contains(processingState)
-        case .none, .audioImportUnavailable, .unavailable: false
+        case .none, .audioImportUnavailable, .phoneImportUnavailable, .unavailable: false
         }
     }
 
@@ -171,6 +173,7 @@ extension ScarecrowLegacyRecoveryNotice {
         let empty = remaining.filter(\.recoveryDisposition.isNoRecoverableAudio)
         let imports = remaining.filter {
             if case .audioImportResume = $0.recoveryDisposition { return true }
+            if case .phoneImportResume = $0.recoveryDisposition { return true }
             return false
         }
         let legacy = remaining.filter {
@@ -212,6 +215,7 @@ extension ScarecrowLegacyRecoveryNotice {
         _ disposition: ScarecrowMacRecordingRow.RecoveryDisposition
     ) -> Bool {
         if case .audioImportResume = disposition { return true }
+        if case .phoneImportResume = disposition { return true }
         return false
     }
 }

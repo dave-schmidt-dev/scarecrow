@@ -487,6 +487,31 @@ final class ScarecrowImportTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent(address).path))
     }
 
+    func testTombstoneLookupRequiresCanonicalIndexedAddress() async throws {
+        let root = try temporaryImportDirectory(for: self)
+        let package = try canonicalPackage(
+            sessionID: "10000000-0000-4000-8000-000000000098",
+            audio: Data("indexed-address-audio".utf8), createdAt: 1_777_000_110)
+        let committer = ScarecrowMacCanonicalCommitter(recordingsDirectory: root)
+        let original = try await committer.commit(package, onProgress: { _ in })
+        let indexURL = root.appendingPathComponent(".native-import-index.json")
+        var index = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(contentsOf: indexURL)) as? [String: [String: Any]])
+        var entry = try XCTUnwrap(index[package.document.sessionID])
+        entry["directory"] = "../outside-recording"
+        index[package.document.sessionID] = entry
+        try JSONSerialization.data(withJSONObject: index, options: [.sortedKeys]).write(to: indexURL)
+
+        do {
+            _ = try await committer.commit(package, onProgress: { _ in })
+            XCTFail("a tombstone lookup must reject an address outside the validated import index")
+        } catch {
+            XCTAssertEqual((error as? ScarecrowCloudError), .invalidRecord(
+                "Import index does not bind this canonical session"))
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: try XCTUnwrap(original.receiptURL).path))
+    }
+
     private func canonicalPackage(
         sessionID: String,
         audio: Data,

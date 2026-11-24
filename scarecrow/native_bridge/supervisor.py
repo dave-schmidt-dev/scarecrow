@@ -276,6 +276,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         _emit_startup_phase("worker_permission_repair")
         _restrict_recording_permissions(config.DEFAULT_RECORDINGS_DIR)
         _emit_startup_phase("worker_runtime_recovery")
+        # Phone-import admission is Mac-driven through phone_import_* bridge
+        # commands into the shared imported processor. Do not start a second
+        # index watcher or diarization owner here.
         server = NativeBridgeServer(
             socket_path,
             owner_token=owner_token,

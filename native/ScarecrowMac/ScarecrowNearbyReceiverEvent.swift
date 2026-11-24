@@ -14,6 +14,9 @@ public enum ScarecrowNearbyReceiverEvent: Equatable, Sendable {
     /// Commit progress from the canonical committer.
     case committing(String)
     case committed
+    /// The paired phone is asking for saved summary/speaker results.
+    case servingResults
+    case resultsServed
     /// The Mac's canonical validation rejected the package. Terminal on iPhone.
     case rejected(reason: String)
     /// The attempt failed before a receipt or rejection was sent.
@@ -32,6 +35,8 @@ public enum ScarecrowNearbyReceiverEvent: Equatable, Sendable {
         case .receiving: return "Receiving direct recording"
         case .committing(let message): return message
         case .committed: return "Direct recording committed"
+        case .servingResults: return "Sending saved results to the paired iPhone"
+        case .resultsServed: return "Saved results sent to the paired iPhone"
         case .rejected: return "Direct recording rejected; source bytes retained on iPhone"
         case .failed: return Self.transferFailureStatus
         }
@@ -40,8 +45,9 @@ public enum ScarecrowNearbyReceiverEvent: Equatable, Sendable {
     /// The transfer-active state after this event; nil leaves it unchanged.
     public var transferActivity: Bool? {
         switch self {
-        case .verifying, .receiving, .committing: return true
-        case .listenerReady, .listenerStopped, .listenerPaused, .committed, .rejected, .failed: return false
+        case .verifying, .receiving, .committing, .servingResults: return true
+        case .listenerReady, .listenerStopped, .listenerPaused, .committed, .rejected, .failed,
+             .resultsServed: return false
         case .receiverBusy: return nil
         }
     }

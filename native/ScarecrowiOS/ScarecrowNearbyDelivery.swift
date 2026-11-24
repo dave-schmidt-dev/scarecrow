@@ -190,6 +190,37 @@ public final class LiveScarecrowiOSUploader: @unchecked Sendable, ScarecrowiOSUp
         return try await recordingLibrary.shareableAssetURL(for: sessionID)
     }
 
+    public func savedLineDetail(sessionID: String) async throws -> ScarecrowSavedRecordingDetail {
+        try await prepareRecordingLibrary()
+        return try await recordingLibrary.savedLineDetail(for: sessionID)
+    }
+
+    public func storedPhoneResult(sessionID: String) async throws -> ScarecrowNearbyResultSnapshot? {
+        try await prepare()
+        let outbox = try deliveryOutbox()
+        return try await outbox.storedResults(sessionID: sessionID)
+    }
+
+    public func queryPhoneResult(sessionID: String) async throws -> ScarecrowNearbyResultSnapshot {
+        try await prepare()
+        let outbox = try deliveryOutbox()
+        return try await outbox.queryResults(sessionID: sessionID)
+    }
+
+    public func observeNearbyConnectivity(
+        _ observer: @escaping @MainActor @Sendable (Bool) -> Void
+    ) async {
+        do {
+            try await prepare()
+            let outbox = try deliveryOutbox()
+            await outbox.setResultConnectivityObserver { connected in
+                Task { @MainActor in observer(connected) }
+            }
+        } catch {
+            // Result delivery remains available through open, activation, and manual retry.
+        }
+    }
+
     public func retryPersistedUpload(
         sessionID: String,
         onProgress: @Sendable @escaping (ScarecrowProgress) -> Void

@@ -289,7 +289,45 @@ public actor ScarecrowRecordingLibrary {
         try verifiedAudioURL(for: sessionID, allowsQuarantined: true)
     }
 
-    private func verifiedAudioURL(for sessionID: String, allowsQuarantined: Bool) throws -> URL {
+    /// Resolves the immutable local WAV and timed lines for saved detail playback.
+    /// Incomplete rows stay readable with seeking disabled. Verification reads the
+    /// library-owned bytes (including a recovered derived sidecar when active).
+    public func savedLineDetail(for sessionID: String) throws -> ScarecrowSavedRecordingDetail {
+        guard let record = records[sessionID] else {
+            throw ScarecrowRecordingLibraryError.recordingNotFound(sessionID)
+        }
+        guard record.hasVerifiedIPhoneAsset else {
+            throw ScarecrowRecordingLibraryError.assetUnavailable(sessionID)
+        }
+        let audioURL = try verifiedAudioURL(
+            for: sessionID, allowsQuarantined: true, allowsIncomplete: true)
+        let audioData = try Data(contentsOf: audioURL, options: .mappedIfSafe)
+        var eventsData: Data?
+        var eventsSHA256 = record.eventsSHA256
+        if record.hasExpectedEventSidecar {
+            guard let eventsURL = try validatedEventSidecarURL(for: sessionID) else {
+                throw ScarecrowRecordingLibraryError.assetUnavailable(sessionID)
+            }
+            eventsData = try Data(contentsOf: eventsURL, options: .mappedIfSafe)
+            eventsSHA256 = record.eventsSHA256
+        }
+        return try ScarecrowSavedLineTimeline.buildDetail(
+            sessionID: sessionID,
+            audioURL: audioURL,
+            audioData: audioData,
+            expectedAudioSHA256: record.audioSHA256,
+            expectedAudioByteCount: record.audioByteCount,
+            eventsData: eventsData,
+            eventsSHA256: eventsSHA256,
+            derivedEventsFileName: record.derivedEventsFileName,
+            isIncomplete: record.isIncomplete)
+    }
+
+    private func verifiedAudioURL(
+        for sessionID: String,
+        allowsQuarantined: Bool,
+        allowsIncomplete: Bool = false
+    ) throws -> URL {
         guard var record = records[sessionID] else {
             throw ScarecrowRecordingLibraryError.recordingNotFound(sessionID)
         }
@@ -300,7 +338,8 @@ public actor ScarecrowRecordingLibrary {
             try saveJournal()
             throw ScarecrowRecordingLibraryError.assetUnavailable(sessionID)
         }
-        guard !record.isIncomplete, allowsQuarantined || !record.isQuarantined else {
+        guard allowsIncomplete || !record.isIncomplete,
+              allowsQuarantined || !record.isQuarantined else {
             throw ScarecrowRecordingLibraryError.assetUnavailable(sessionID)
         }
         let url = assetsDirectory.appendingPathComponent(sessionID, isDirectory: true)

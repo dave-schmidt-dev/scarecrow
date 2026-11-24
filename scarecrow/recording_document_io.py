@@ -441,7 +441,12 @@ def parse_sidecar_envelope(raw: bytes) -> dict:
     return data
 
 
-def load_source_entries(session_dir: Path, *, audio_import_receipt: dict | None = None):
+def load_source_entries(
+    session_dir: Path,
+    *,
+    audio_import_receipt: dict | None = None,
+    verification_cache=None,
+):
     """Load immutable source anchors and explicit producer membership fields."""
     from .recording_document import (
         MAX_DOCUMENT_BYTES,
@@ -475,6 +480,16 @@ def load_source_entries(session_dir: Path, *, audio_import_receipt: dict | None 
     if receipt is not None:
         entries = bind_audio_import_memberships(
             session_dir, transcript_bytes, entries, receipt
+        )
+    elif (session_dir / "phone_import.json").exists() or (
+        session_dir / "phone_import.json"
+    ).is_symlink():
+        from .phone_import_speaker_evidence import (
+            project_phone_import_speaker_evidence,
+        )
+
+        entries, _evidence = project_phone_import_speaker_evidence(
+            session_dir, entries, verification_cache=verification_cache
         )
     elif any(
         path.exists() or path.is_symlink()
@@ -618,7 +633,12 @@ def display_segments_of(source: str) -> dict:
 
 
 def load_display_evidence(
-    session_dir: Path, *, audio_import_receipt: dict | None = None
+    session_dir: Path,
+    *,
+    audio_import_receipt: dict | None = None,
+    entries: list | None = None,
+    verification_cache=None,
+    phone_admission_evidence: dict | None = None,
 ) -> dict:
     """Load legacy display inputs without promoting them to membership evidence."""
     from .recording_audio_import_document import (
@@ -629,6 +649,25 @@ def load_display_evidence(
     receipt = resolve_audio_import_receipt(session_dir, audio_import_receipt)
     if receipt is not None:
         return audio_import_display_evidence(session_dir, receipt)
+    if (session_dir / "phone_import.json").exists() or (
+        session_dir / "phone_import.json"
+    ).is_symlink():
+        from .phone_import_speaker_evidence import (
+            project_phone_import_speaker_evidence,
+        )
+
+        if entries is None:
+            source_bytes = _read_file_safe(
+                session_dir / "transcript.jsonl", MAX_DOCUMENT_BYTES
+            )
+            _source_sha256, entries = parse_source_entries(source_bytes)
+        _bound_entries, evidence = project_phone_import_speaker_evidence(
+            session_dir,
+            entries,
+            verification_cache=verification_cache,
+            admission_evidence=phone_admission_evidence,
+        )
+        return evidence
     journal = ARCHIVE_TURN_SPANS.at(session_dir)
     if journal.exists() or journal.is_symlink():
         from .poststop_speaker_reconciliation import reconcile_recording

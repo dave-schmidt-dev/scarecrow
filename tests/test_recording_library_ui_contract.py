@@ -212,7 +212,7 @@ def test_legacy_recovery_notice_routes_to_filter_and_requires_new_run_confirmati
     assert "case .recovery: matchesFilter = row.needsRecovery" in recordings
     assert (
         "case .legacyReprocess, .legacyUnavailable, "
-        ".noRecoverableAudio, .audioImportResume: true" in row_types
+        ".noRecoverableAudio, .audioImportResume, .phoneImportResume: true" in row_types
     )
     assert 'Button("Reprocess as a new run")' in detail
     assert "does not resume that old decision" in detail

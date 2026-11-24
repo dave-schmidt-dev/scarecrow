@@ -258,6 +258,12 @@ public enum ScarecrowNearbyFrameKind: String, Codable, Sendable {
     case packageEnd = "package_end"
     case receipt
     case error
+    /// Optional saved-results operation. Peers that predate it reject the
+    /// unknown kind, and the phone falls back to the existing upload frames.
+    case resultQuery = "result_query"
+    case resultSnapshot = "result_snapshot"
+    case resultChunk = "result_chunk"
+    case resultUnavailable = "result_unavailable"
 }
 
 public struct ScarecrowNearbyFrame: Codable, Equatable, Sendable {

@@ -402,6 +402,12 @@
             "import_audio_cancel",
             "import_audio_resume",
             "import_audio_status",
+            "phone_import_admit",
+            "phone_import_hold",
+            "phone_import_reconcile",
+            "phone_import_resume",
+            "phone_import_status",
+            "phone_result_snapshot",
             "prior_context",
             "recording_document",
             "recording_edit",
@@ -662,6 +668,30 @@
             [
               "PAUSE",
               "pause"
+            ],
+            [
+              "PHONE_IMPORT_ADMIT",
+              "phone_import_admit"
+            ],
+            [
+              "PHONE_IMPORT_HOLD",
+              "phone_import_hold"
+            ],
+            [
+              "PHONE_IMPORT_RECONCILE",
+              "phone_import_reconcile"
+            ],
+            [
+              "PHONE_IMPORT_RESUME",
+              "phone_import_resume"
+            ],
+            [
+              "PHONE_IMPORT_STATUS",
+              "phone_import_status"
+            ],
+            [
+              "PHONE_RESULT_SNAPSHOT",
+              "phone_result_snapshot"
             ],
             [
               "PRIOR_CONTEXT",

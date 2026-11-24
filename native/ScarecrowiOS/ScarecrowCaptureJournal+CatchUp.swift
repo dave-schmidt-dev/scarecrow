@@ -138,6 +138,7 @@ extension ScarecrowCaptureJournal {
                 captureOffsetMilliseconds: startMS,
                 commitSequence: sequence,
                 sourceID: "file-catch-up",
+                wavFrameTimelineVersion: 1,
                 timestamp: state.createdAt.addingTimeInterval(transcript.startSeconds),
                 id: "catchup-\(Self.stableDigest("\(range.startFrame):\(range.endFrame):\(transcript.text)"))"))
         }

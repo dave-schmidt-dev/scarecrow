@@ -8,7 +8,7 @@ import ScarecrowShared
 
 /// Reads validated local lifecycle rows and durably indexed phone imports.
 public struct ScarecrowMacRecordingCatalog: Sendable {
-    private struct ActiveMarker {
+    struct ActiveMarker {
         let fields: [String: Any]
         let digest: String
     }
@@ -201,6 +201,20 @@ public struct ScarecrowMacRecordingCatalog: Sendable {
             isComplete: true,
             isQuarantined: false,
             transferBadge: .received)
+        let processing = phoneProcessingPresentation(
+            directory: directory,
+            sessionID: indexed.sessionID,
+            midMigration: midMigration)
+        let actions: Set<ScarecrowMacRecordingRow.Action>
+        if midMigration {
+            actions = []
+        } else if case .phoneImportResume = processing.disposition {
+            actions = [.recover]
+        } else if processing.state == .complete {
+            actions = resolved.enabledActions
+        } else {
+            actions = resolved.enabledActions.subtracting([.shareAudio])
+        }
         return .init(
             id: indexed.sessionID,
             canonicalDirectoryName: directory.lastPathComponent,
@@ -211,14 +225,13 @@ public struct ScarecrowMacRecordingCatalog: Sendable {
             byteCount: byteCount,
             location: resolved.location,
             transferBadge: resolved.transferBadge,
-            enabledActions: midMigration ? [] : resolved.enabledActions,
+            enabledActions: actions,
             audioURL: audioURL,
             audioInventory: ScarecrowMacRecordingAudioInventory.scan(session: directory, libraryRoot: recordingsDirectory),
             artifacts: canonicalArtifacts(in: directory),
-            processingState: midMigration ? .interruptedRecordingManual : .complete,
-            recoveryDisposition: .unavailable(reason: midMigration
-                ? "This recording's state folder is being reorganized. Keep its files unchanged."
-                : "Imported iPhone recordings cannot use Mac legacy recovery.")
+            processingState: processing.state,
+            processingPhase: processing.phase,
+            recoveryDisposition: processing.disposition
         )
     }
 
@@ -538,7 +551,8 @@ public struct ScarecrowMacRecordingCatalog: Sendable {
                 enabledActions = interruptedCaptureMayTrash ? [.recover, .reprocess, .trash] : [.recover, .reprocess]
             case .legacyReprocess: enabledActions = [.recover]
             case .noRecoverableAudio: enabledActions = [.trash]
-            case .none, .legacyUnavailable, .audioImportResume, .audioImportUnavailable, .unavailable:
+            case .none, .legacyUnavailable, .audioImportResume, .audioImportUnavailable,
+                 .phoneImportResume, .phoneImportUnavailable, .unavailable:
                 enabledActions = []
             }
         }
@@ -613,12 +627,12 @@ public struct ScarecrowMacRecordingCatalog: Sendable {
         return lstat(url.path, &info) == 0 && (info.st_mode & S_IFMT) == S_IFDIR
     }
 
-    private func isRegularFile(_ url: URL) -> Bool {
+    func isRegularFile(_ url: URL) -> Bool {
         var info = stat()
         return lstat(url.path, &info) == 0 && (info.st_mode & S_IFMT) == S_IFREG
     }
 
-    private func activeMarker(at url: URL) -> ActiveMarker? {
+    func activeMarker(at url: URL) -> ActiveMarker? {
         guard let data = try? Data(contentsOf: url, options: .mappedIfSafe),
               data.count <= 64 * 1_024,
               let marker = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
@@ -627,12 +641,12 @@ public struct ScarecrowMacRecordingCatalog: Sendable {
         return ActiveMarker(fields: marker, digest: digest)
     }
 
-    private func pathExists(_ url: URL) -> Bool {
+    func pathExists(_ url: URL) -> Bool {
         var info = stat()
         return lstat(url.path, &info) == 0
     }
 
-    private func markerOwnerIsLive(_ marker: [String: Any]?, markerURL: URL) -> Bool {
+    func markerOwnerIsLive(_ marker: [String: Any]?, markerURL: URL) -> Bool {
         guard let rawPID = (marker?["pid"] as? NSNumber)?.int32Value,
               rawPID > 0 else { return false }
         guard kill(rawPID, 0) == 0 else {

@@ -194,6 +194,19 @@ public struct ScarecrowMacCanonicalCommitResult: Sendable {
     public let disposition: ScarecrowMacImportDisposition
     public let receipt: PhoneImportReceipt?
     public let receiptURL: URL?
+    public let pairID: String?
+
+    public init(
+        disposition: ScarecrowMacImportDisposition,
+        receipt: PhoneImportReceipt?,
+        receiptURL: URL?,
+        pairID: String? = nil
+    ) {
+        self.disposition = disposition
+        self.receipt = receipt
+        self.receiptURL = receiptURL
+        self.pairID = pairID
+    }
 }
 
 /// Transport-neutral durable commit. It performs no network operation and
@@ -282,6 +295,7 @@ public actor ScarecrowMacCanonicalCommitter {
 
     public func commit(
         _ package: ScarecrowMacCanonicalPackage,
+        pairID: String? = nil,
         onProgress: @Sendable @escaping (ScarecrowProgress) -> Void
     ) throws -> ScarecrowMacCanonicalCommitResult {
         let transferStage = recordingsDirectory.appendingPathComponent(".native-import-staging", isDirectory: true)
@@ -298,6 +312,7 @@ public actor ScarecrowMacCanonicalCommitter {
                     manifestDigest: package.manifestDigest,
                     audioURL: audioURL,
                     eventsURL: package.eventsData == nil ? nil : eventsURL),
+                pairID: pairID,
                 onProgress: onProgress)
             try? FileManager.default.removeItem(at: transferStage)
             return result
@@ -309,6 +324,7 @@ public actor ScarecrowMacCanonicalCommitter {
 
     public func commitStaged(
         _ package: ScarecrowMacCanonicalStagedPackage,
+        pairID: String? = nil,
         onProgress: @Sendable @escaping (ScarecrowProgress) -> Void
     ) throws -> ScarecrowMacCanonicalCommitResult {
         let document = package.document
@@ -334,9 +350,25 @@ public actor ScarecrowMacCanonicalCommitter {
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyy-MM-dd_HH-mm-ss'_phone'"
         let initialIndex = try readIndex(indexURL)
-        let address = initialIndex[document.sessionID]?.directory ?? formatter.string(from: document.createdAt)
-        if let receipt = try tombstoneReceipt(address: address, package: package) {
-            return .init(disposition: .duplicate, receipt: receipt, receiptURL: nil)
+        let indexedEntry = initialIndex[document.sessionID]
+        let address = indexedEntry?.directory ?? formatter.string(from: document.createdAt)
+        if let indexedEntry {
+            guard indexedEntry.matches(document: document, manifestDigest: package.manifestDigest),
+                  address == indexedEntry.directory,
+                  address == URL(fileURLWithPath: address).lastPathComponent,
+                  !address.hasPrefix(".") else {
+                throw ScarecrowCloudError.invalidRecord("Import index does not bind this canonical session")
+            }
+        }
+        if indexedEntry != nil,
+           let receipt = try tombstoneReceipt(address: address, package: package) { // layout-ok: inside: address is bound by the verified canonical import index
+            return .init(
+                disposition: .duplicate,
+                receipt: receipt,
+                receiptURL: nil,
+                pairID: ScarecrowPhoneProcessingAdmissionDocument.load(
+                    from: recordingsDirectory.appendingPathComponent(address, isDirectory: true) // layout-ok: inside: address is bound by the verified canonical import index
+                )?.pairID)
         }
         let permit = try ScarecrowRecordingArchiveOperations.beginRead(
             root: recordingsDirectory, recordingID: address)
@@ -372,7 +404,8 @@ public actor ScarecrowMacCanonicalCommitter {
             return .init(
                 disposition: .duplicate,
                 receipt: receipt,
-                receiptURL: directory.appendingPathComponent("phone_import.json"))
+                receiptURL: directory.appendingPathComponent("phone_import.json"),
+                pairID: ScarecrowPhoneProcessingAdmissionDocument.load(from: directory)?.pairID)
         }
 
         let destination = recordingsDirectory.appendingPathComponent( // layout-ok: formatted phone-import directory under the library root
@@ -398,7 +431,8 @@ public actor ScarecrowMacCanonicalCommitter {
                 return .init(
                     disposition: .duplicate,
                     receipt: receipt,
-                    receiptURL: destination.appendingPathComponent("phone_import.json"))
+                    receiptURL: destination.appendingPathComponent("phone_import.json"),
+                    pairID: ScarecrowPhoneProcessingAdmissionDocument.load(from: destination)?.pairID)
             }
             try quarantineIncomingCollision(package)
             return .init(disposition: .quarantined, receipt: nil, receiptURL: nil)
@@ -442,6 +476,17 @@ public actor ScarecrowMacCanonicalCommitter {
                 importedAt: Date(),
                 eventCounts: eventCounts)
             try receipt.canonicalData().writeOwnerOnly(to: stage.appendingPathComponent("phone_import.json"))
+            var boundPairID = pairID
+            if let pairID {
+                let admission = try ScarecrowPhoneProcessingAdmissionSupport.makeAdmission(
+                    pairID: pairID, receipt: receipt, directory: destination.lastPathComponent)
+                try ScarecrowPhoneProcessingAdmissionSupport.writePrepublicationIntent(
+                    recordingsDirectory: recordingsDirectory,
+                    admission: admission,
+                    durability: durability)
+                try admission.canonicalData().writeOwnerOnly(
+                    to: stage.appendingPathComponent(ScarecrowPhoneProcessingAdmissionDocument.filename))
+            }
             let marker = try ScarecrowNativeImportMarker.make()
             try marker.data.writeOwnerOnly(to: stage.appendingPathComponent(".active"))
             try synchronizeCanonicalDirectory(stage)
@@ -460,10 +505,15 @@ public actor ScarecrowMacCanonicalCommitter {
             try writeIndexDurably(index, to: indexURL)
             ScarecrowImportMarkerRecovery(recordingsDirectory: recordingsDirectory, durability: durability)
                 .clearCompletedMarker(in: destination, ownedToken: marker.token)
+            if boundPairID != nil {
+                ScarecrowPhoneProcessingAdmissionSupport.clearPrepublicationIntent(
+                    recordingsDirectory: recordingsDirectory, sessionID: document.sessionID)
+            }
             return .init(
                 disposition: .imported,
                 receipt: receipt,
-                receiptURL: destination.appendingPathComponent("phone_import.json"))
+                receiptURL: destination.appendingPathComponent("phone_import.json"),
+                pairID: boundPairID)
         } catch {
             if FileManager.default.fileExists(atPath: stage.path) {
                 try? quarantine(stage: stage, sessionID: document.sessionID, digest: package.manifestDigest)
@@ -476,7 +526,7 @@ public actor ScarecrowMacCanonicalCommitter {
         address: String, package: ScarecrowMacCanonicalStagedPackage
     ) throws -> PhoneImportReceipt? {
         guard let record = try ScarecrowRecordingArchiveOperations.readLedger(
-            root: recordingsDirectory, recordingID: address),
+            root: recordingsDirectory, recordingID: address), // layout-ok: inside: address came from a verified canonical import index
             !["current", "cancelled", "failed", "restored"].contains(record["state"] as? String ?? "")
         else { return nil }
         guard let retained = record["phone_receipt"] as? [String: Any],
@@ -537,7 +587,10 @@ public actor ScarecrowMacCanonicalCommitter {
     }
 
     private func synchronizeCanonicalDirectory(_ directory: URL) throws {
-        for name in ["audio.wav", "iphone_events.jsonl", "transcript.jsonl", "phone_import.json", ".active"] {
+        for name in [
+            "audio.wav", "iphone_events.jsonl", "transcript.jsonl", "phone_import.json",
+            ScarecrowPhoneProcessingAdmissionDocument.filename, ".active",
+        ] {
             let url = directory.appendingPathComponent(name)
             if FileManager.default.fileExists(atPath: url.path) { try durability.synchronizeFile(at: url) }
         }

@@ -95,14 +95,17 @@ enum ScarecrowNearbyReceiverRuntime {
 public final class ScarecrowNearbyReceiver: @unchecked Sendable {
     public typealias Status = @Sendable (ScarecrowNearbyReceiverEvent) -> Void
     public typealias Committed = @Sendable () -> Void
+    public typealias Published = @Sendable (ScarecrowMacCanonicalCommitResult) -> Void
 
     private let pair: ScarecrowNearbyPairRecord
     private let identity: ScarecrowInstallIdentity
     private let committer: ScarecrowMacCanonicalCommitter
     private let quota: ScarecrowMacImportQuota
+    private let resultsProvider: ScarecrowNearbyResultsProvider?
     private let queue = DispatchQueue(label: "com.zerodelta.scarecrow.nearby.receiver")
     private let onStatus: Status
     private let onCommitted: Committed
+    private let onPublished: Published
     private let lock = NSLock()
     private let connectionLimiter = ScarecrowNearbyConnectionLimiter()
     private var listener: NWListener?
@@ -114,15 +117,19 @@ public final class ScarecrowNearbyReceiver: @unchecked Sendable {
         identity: ScarecrowInstallIdentity,
         committer: ScarecrowMacCanonicalCommitter,
         quota: ScarecrowMacImportQuota,
+        resultsProvider: ScarecrowNearbyResultsProvider? = nil,
         onStatus: @escaping Status,
-        onCommitted: @escaping Committed = {}
+        onCommitted: @escaping Committed = {},
+        onPublished: @escaping Published = { _ in }
     ) {
         self.pair = pair
         self.identity = identity
         self.committer = committer
         self.quota = quota
+        self.resultsProvider = resultsProvider
         self.onStatus = onStatus
         self.onCommitted = onCommitted
+        self.onPublished = onPublished
     }
 
     /// Advertises only while the caller considers the foreground Mac eligible.
@@ -235,6 +242,16 @@ public final class ScarecrowNearbyReceiver: @unchecked Sendable {
                 timeout: deadline.remaining(handshake: false),
                 timeoutPhase: "idle transfer")
             deadline.noteActivity()
+            if headerFrame.kind == .resultQuery {
+                guard headerFrame.sequence == 1 else {
+                    throw ScarecrowNearbyError.invalidFrame("missing result query")
+                }
+                try await serveResult(
+                    headerFrame,
+                    on: connection,
+                    deadline: &deadline)
+                return
+            }
             guard headerFrame.kind == .manifest, headerFrame.sequence == 1 else {
                 throw ScarecrowNearbyError.invalidFrame("missing package header")
             }
@@ -322,6 +339,7 @@ public final class ScarecrowNearbyReceiver: @unchecked Sendable {
                             manifestDigest: made.manifestDigest,
                             audioURL: audioURL,
                             eventsURL: events == nil ? nil : eventsURL),
+                        pairID: pair.pairID,
                         onProgress: { [onStatus] progress in onStatus(.committing(progress.message)) })
                     guard committed.disposition != .quarantined,
                           let receipt = committed.receipt else {
@@ -334,6 +352,9 @@ public final class ScarecrowNearbyReceiver: @unchecked Sendable {
                         onStatus(.rejected(reason: reason))
                         return
                     }
+                    // Processing admission follows durable publication and must
+                    // not wait on the nearby receipt acknowledgement.
+                    onPublished(committed)
                     let receiptData = try receipt.canonicalData()
                     let envelope = ScarecrowNearbyReceiptEnvelope(
                         sessionID: receipt.sessionID,
@@ -362,6 +383,98 @@ public final class ScarecrowNearbyReceiver: @unchecked Sendable {
                 "nearby transfer failed boundary=\(diagnosticStage.rawValue) error=\(error.localizedDescription)")
             onStatus(.failed(error: error.localizedDescription))
         }
+    }
+
+    /// Serves the optional versioned result operation without touching the
+    /// upload and receipt frames an older phone still uses.
+    private func serveResult(
+        _ frame: ScarecrowNearbyFrame,
+        on connection: NWConnection,
+        deadline: inout ScarecrowNearbyTransferDeadline
+    ) async throws {
+        let query: ScarecrowNearbyResultQuery
+        do {
+            query = try JSONDecoder().decode(ScarecrowNearbyResultQuery.self, from: frame.payload)
+        } catch {
+            throw ScarecrowNearbyError.invalidFrame("invalid result query")
+        }
+        guard query.source.pairID == pair.pairID else {
+            try await sendUnavailable(
+                .notFound, message: "No saved results for this recording",
+                sequence: 2, on: connection, deadline: &deadline)
+            onStatus(.resultsServed)
+            return
+        }
+        guard let resultsProvider else {
+            try await sendUnavailable(
+                .unsupported, message: "Saved results are not available",
+                sequence: 2, on: connection, deadline: &deadline)
+            onStatus(.resultsServed)
+            return
+        }
+        onStatus(.servingResults)
+        let delivery: ScarecrowNearbyResultDelivery
+        do {
+            delivery = try await resultsProvider.beginDelivery(for: query.source)
+        } catch let error as ScarecrowNearbyResultsProviderError {
+            let reason: ScarecrowNearbyResultUnavailableReason
+            let message: String
+            switch error {
+            case .unavailable, .fenced:
+                reason = .notFound
+                message = "No saved results for this recording"
+            case .notReady:
+                reason = .notReady
+                message = "Results are not ready on this Mac"
+            case .archiveChanged, .busy:
+                reason = .retry
+                message = "Results changed while being prepared"
+            }
+            try await sendUnavailable(
+                reason, message: message, sequence: 2,
+                on: connection, deadline: &deadline)
+            onStatus(.resultsServed)
+            return
+        } catch {
+            try await sendUnavailable(
+                .retry, message: "Results could not be prepared",
+                sequence: 2, on: connection, deadline: &deadline)
+            onStatus(.resultsServed)
+            return
+        }
+        defer { delivery.release() }
+        let frames: [ScarecrowNearbyFrame]
+        do {
+            frames = try ScarecrowNearbyResultExchange.frames(for: delivery.payload)
+        } catch {
+            throw ScarecrowNearbyError.invalidFrame("result snapshot exceeds frame bounds")
+        }
+        for frame in frames {
+            try await delivery.validateBeforeSend()
+            try await sendFrame(
+                frame,
+                on: connection,
+                timeout: ScarecrowNearbyReceiverRuntime.receiptSendTimeout(deadline: &deadline),
+                timeoutPhase: frame.kind == .resultSnapshot
+                    ? "result header send" : "result chunk send")
+            deadline.noteActivity()
+        }
+        try await delivery.validateBeforeSend()
+        onStatus(.resultsServed)
+    }
+
+    private func sendUnavailable(
+        _ reason: ScarecrowNearbyResultUnavailableReason,
+        message: String,
+        sequence: Int,
+        on connection: NWConnection,
+        deadline: inout ScarecrowNearbyTransferDeadline
+    ) async throws {
+        try await sendFrame(
+            try ScarecrowNearbyResultExchange.unavailable(reason, message: message, sequence: sequence),
+            on: connection,
+            timeout: ScarecrowNearbyReceiverRuntime.receiptSendTimeout(deadline: &deadline),
+            timeoutPhase: "result unavailable send")
     }
 
     /// Sends the terminal content rejection the phone treats as final.

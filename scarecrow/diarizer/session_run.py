@@ -69,6 +69,65 @@ def _verify_import_audio(path: Path, expected_digest: str) -> tuple[int, ...]:
         os.close(fd)
 
 
+def _phone_wav_timeline(
+    path: Path,
+    receipt: dict,
+    receipt_digest: str,
+    expected_identity: tuple[int, ...],
+) -> dict:
+    """Bind an exact, complete PCM WAV frame axis to its phone receipt."""
+    import soundfile as sf
+
+    from scarecrow.session.wav_extent import header_covers_file
+
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        before = os.fstat(fd)
+        if (
+            not stat.S_ISREG(before.st_mode)
+            or _file_identity(before) != expected_identity
+        ):
+            raise ValueError("phone_import_audio_timeline_identity_changed")
+        info = sf.info(path)
+        if (
+            info.format != "WAV"
+            or info.subtype != "PCM_16"
+            or info.samplerate != 16_000
+            or info.channels != 1
+            or type(info.frames) is not int
+            or info.frames <= 0
+            or not header_covers_file(path, info, before.st_size)
+        ):
+            raise ValueError("phone_import_audio_timeline_invalid")
+        after = os.fstat(fd)
+        if (
+            _file_identity(after) != expected_identity
+            or _file_identity(path.stat(follow_symlinks=False)) != expected_identity
+        ):
+            raise ValueError("phone_import_audio_timeline_identity_changed")
+        return {
+            "version": 1,
+            "session_id": receipt["session_id"],
+            "manifest_digest": receipt["manifest_digest"],
+            "receipt_sha256": receipt_digest,
+            "audio_sha256": receipt["audio_sha256"],
+            "sample_rate": 16_000,
+            "frame_count": info.frames,
+        }
+    finally:
+        os.close(fd)
+
+
+def _verified_phone_import(session_dir: Path) -> tuple[dict, str]:
+    """Return the receipt and digest of a pair-bound, provenance-verified import."""
+    from scarecrow.session.phone_import_processing import validate_phone_admission
+
+    evidence = validate_phone_admission(
+        session_dir.parent, directory_name=session_dir.name
+    )
+    return evidence["receipt"], evidence["receipt_sha256"]
+
+
 def _diarization_path(session_dir: Path, channel: str, segment: int) -> Path:
     """Build the sidecar JSON path for a given channel and segment."""
     return diarization_path(session_dir, channel, segment)
@@ -153,6 +212,7 @@ def diarize_session(
     protected_names = protected_sidecars or set()
 
     audio_import_receipt = None
+    phone_import_receipt = None
     from scarecrow.audio_import_receipt import (
         AUDIO_FILENAME,
         is_audio_import_address,
@@ -178,7 +238,38 @@ def diarize_session(
         # capture-era flag supplied by ordinary recording callers.
         sys_audio_enabled = True
 
+    phone_receipt_path = session_dir / "phone_import.json"
+    if phone_receipt_path.exists() or phone_receipt_path.is_symlink():
+        try:
+            # Phone recordings use the regular mic-channel `audio.wav` layout.
+            # Validate the receipt, import index, transcript and both source
+            # assets before trusting it as diarization input.
+            phone_import_receipt, phone_receipt_digest = _verified_phone_import(
+                session_dir
+            )
+            if n_segments != 1:
+                raise ValueError("phone_import_requires_one_segment")
+            # iPhone audio is a single local capture channel. It has no
+            # synthetic audio_import.json receipt and must not be treated as
+            # the generic importer's system-audio channel.
+            sys_audio_enabled = False
+        except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+            log.warning("Phone import is not eligible for diarization: %s", exc)
+            _progress("Diarization skipped (phone import verification failed).")
+            if strict:
+                raise DiarizationFailedError(
+                    "phone import verification failed"
+                ) from exc
+            return False
+
     speakers = find_speakers_note(events)
+    if phone_import_receipt is not None and speakers is None:
+        # A verified phone transfer has no capture-time speaker roster. Ask
+        # the Mac diarizer to find anonymous local clusters; human naming is a
+        # later Mac review decision.
+        from .speakers_note import SpeakersInfo
+
+        speakers = SpeakersInfo()
     if speakers is None:
         _progress("Diarization skipped (no /speakers set).")
         return False
@@ -236,13 +327,22 @@ def diarize_session(
                     log.warning("Audio file not found: %s", audio)
                     continue
 
+                verified_import_receipt = audio_import_receipt or phone_import_receipt
                 import_audio_identity = None
-                if audio_import_receipt is not None:
-                    expected_audio = session_dir / AUDIO_FILENAME
-                    if diarize_channel != "sys" or seg != 1 or audio != expected_audio:
+                if verified_import_receipt is not None:
+                    expected_channel = "sys" if audio_import_receipt else "mic"
+                    expected_filename = (
+                        AUDIO_FILENAME if audio_import_receipt else "audio.wav"
+                    )
+                    expected_audio = session_dir / expected_filename
+                    if (
+                        diarize_channel != expected_channel
+                        or seg != 1
+                        or audio != expected_audio
+                    ):
                         raise ValueError("unexpected_imported_audio_path")
                     import_audio_identity = _verify_import_audio(
-                        audio, audio_import_receipt["audio_sha256"]
+                        audio, verified_import_receipt["audio_sha256"]
                     )
 
                 from scarecrow.poststop_speaker_reconciliation import (
@@ -263,13 +363,17 @@ def diarize_session(
                 )
                 wall_time = time.monotonic() - t0
 
-                if audio_import_receipt is not None:
+                if verified_import_receipt is not None:
                     verified_identity = _verify_import_audio(
-                        audio, audio_import_receipt["audio_sha256"]
+                        audio, verified_import_receipt["audio_sha256"]
                     )
                     if verified_identity != import_audio_identity:
                         raise ValueError("imported_audio_replaced_during_diarization")
                     import_audio_identity = verified_identity
+                    if phone_import_receipt is not None:
+                        _, current_receipt_digest = _verified_phone_import(session_dir)
+                        if current_receipt_digest != phone_receipt_digest:
+                            raise ValueError("phone_import_changed_during_diarization")
 
                 all_detected_speakers.update(
                     s["speaker"] for s in segments if s.get("speaker")
@@ -296,8 +400,15 @@ def diarize_session(
                     "wall_time_seconds": round(wall_time, 2),
                     "segments": segments,
                 }
-                if audio_import_receipt is not None:
-                    sidecar["audio_sha256"] = audio_import_receipt["audio_sha256"]
+                if verified_import_receipt is not None:
+                    sidecar["audio_sha256"] = verified_import_receipt["audio_sha256"]
+                if phone_import_receipt is not None:
+                    sidecar["phone_wav_timeline"] = _phone_wav_timeline(
+                        audio,
+                        phone_import_receipt,
+                        phone_receipt_digest,
+                        import_audio_identity,
+                    )
 
                 if archive_binding is not None:
                     from scarecrow.poststop_speaker_reconciliation import (
@@ -325,7 +436,7 @@ def diarize_session(
                     )
                 else:
                     if (
-                        audio_import_receipt is not None
+                        verified_import_receipt is not None
                         and _file_identity(audio.stat(follow_symlinks=False))
                         != import_audio_identity
                     ):

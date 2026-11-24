@@ -20,6 +20,7 @@ public enum ScarecrowEventMetadataKey {
     public static let captureOffsetMilliseconds = "capture_offset_ms"
     public static let commitSequence = "commit_sequence"
     public static let annotationSourceID = "annotation_source_id"
+    public static let wavFrameTimelineVersion = "wav_frame_timeline_version"
 
     static let legacySourceID = "source_id"
     static let legacySource = "source"
@@ -87,6 +88,7 @@ public struct ScarecrowSessionEvent: Codable, Equatable, Sendable, Identifiable 
         captureOffsetMilliseconds: Int64,
         commitSequence: Int64,
         sourceID: String? = nil,
+        wavFrameTimelineVersion: Int? = nil,
         timestamp: Date = Date(),
         id: String = UUID().uuidString.lowercased()
     ) -> ScarecrowSessionEvent {
@@ -98,6 +100,9 @@ public struct ScarecrowSessionEvent: Codable, Equatable, Sendable, Identifiable 
         ]
         if let sourceID {
             metadata[ScarecrowEventMetadataKey.annotationSourceID] = sourceID
+        }
+        if let wavFrameTimelineVersion {
+            metadata[ScarecrowEventMetadataKey.wavFrameTimelineVersion] = String(wavFrameTimelineVersion)
         }
         return .init(
             id: id,
@@ -425,6 +430,7 @@ public struct ScarecrowEventsAsset: Codable, Equatable, Sendable {
             ScarecrowEventMetadataKey.captureOffsetMilliseconds,
             ScarecrowEventMetadataKey.commitSequence,
             ScarecrowEventMetadataKey.annotationSourceID,
+            ScarecrowEventMetadataKey.wavFrameTimelineVersion,
             ScarecrowEventMetadataKey.legacySourceID,
             ScarecrowEventMetadataKey.legacySource,
         ] {
@@ -641,6 +647,11 @@ public struct ScarecrowOutboxRecord: Codable, Equatable, Sendable, Identifiable 
     public var updatedAt: Date
     public var isMarkedIncomplete: Bool
     public var failureDisposition: ScarecrowTransferFailureDisposition?
+    /// The authenticated Mac pair that owned this package before its first
+    /// upload byte. It survives receipt acknowledgement and outbox cleanup, so
+    /// a later re-pair can never claim the earlier pair's results. Nil means no
+    /// provable owner (for example a legacy journal row).
+    public var destinationPairID: String?
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -660,6 +671,7 @@ public struct ScarecrowOutboxRecord: Codable, Equatable, Sendable, Identifiable 
         case updatedAt = "updated_at"
         case isMarkedIncomplete = "is_marked_incomplete"
         case failureDisposition = "failure_disposition"
+        case destinationPairID = "destination_pair_id"
     }
 
     public init(
@@ -679,7 +691,8 @@ public struct ScarecrowOutboxRecord: Codable, Equatable, Sendable, Identifiable 
         retryCount: Int = 0,
         updatedAt: Date = Date(),
         isMarkedIncomplete: Bool = false,
-        failureDisposition: ScarecrowTransferFailureDisposition? = nil
+        failureDisposition: ScarecrowTransferFailureDisposition? = nil,
+        destinationPairID: String? = nil
     ) {
         self.id = id ?? sessionID
         self.sessionID = sessionID
@@ -698,5 +711,6 @@ public struct ScarecrowOutboxRecord: Codable, Equatable, Sendable, Identifiable 
         self.updatedAt = updatedAt
         self.isMarkedIncomplete = isMarkedIncomplete
         self.failureDisposition = failureDisposition
+        self.destinationPairID = destinationPairID
     }
 }

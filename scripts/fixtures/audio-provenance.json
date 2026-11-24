@@ -104,6 +104,14 @@
         "description": "Eight fictional PCM samples and invented paper-crane events, canonical manifests, projections and receipts; no captured audio or personal content."
       },
       {
+        "path": "tests/fixtures/nearby_result_roundtrip_v1.json",
+        "kind": "synthetic",
+        "label": "FICTIONAL_PAIRED_RESULT",
+        "source": "fictional_saved_recording_contract_and_synthetic_speaker_decisions",
+        "generator": "tests/phone_result_roundtrip_probe.py and ScarecrowPhoneResultRoundTripTests",
+        "description": "Canonical result for the invented paper-crane recording, using fixed test identifiers and a recording-local speaker."
+      },
+      {
         "path": "tests/fixtures/live_speaker_deltas.json",
         "kind": "synthetic",
         "label": "LIVE_SPEAKER_DELTA_FRAMES",

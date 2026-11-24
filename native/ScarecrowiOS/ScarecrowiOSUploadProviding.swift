@@ -76,6 +76,24 @@ public protocol ScarecrowiOSUploadProviding: AnyObject, Sendable {
     @MainActor
     func shareableRecordingAssetURL(sessionID: String) async throws -> URL
 
+    /// Library-verified saved detail for transcript line playback.
+    @MainActor
+    func savedLineDetail(sessionID: String) async throws -> ScarecrowSavedRecordingDetail
+
+    /// Returns a previously verified result for this recording, if one is saved.
+    @MainActor
+    func storedPhoneResult(sessionID: String) async throws -> ScarecrowNearbyResultSnapshot?
+
+    /// Requests the latest result from the Mac that received this recording.
+    @MainActor
+    func queryPhoneResult(sessionID: String) async throws -> ScarecrowNearbyResultSnapshot
+
+    /// Reports nearby connectivity changes so saved results can refresh on reconnect.
+    @MainActor
+    func observeNearbyConnectivity(
+        _ observer: @escaping @MainActor @Sendable (Bool) -> Void
+    ) async
+
     @MainActor
     func retryPersistedUpload(
         sessionID: String,
@@ -163,6 +181,24 @@ public extension ScarecrowiOSUploadProviding {
     func shareableRecordingAssetURL(sessionID: String) async throws -> URL {
         try await recordingAssetURL(sessionID: sessionID)
     }
+
+    @MainActor
+    func savedLineDetail(sessionID: String) async throws -> ScarecrowSavedRecordingDetail {
+        throw ScarecrowRecordingLibraryError.assetUnavailable(sessionID)
+    }
+
+    @MainActor
+    func storedPhoneResult(sessionID: String) async throws -> ScarecrowNearbyResultSnapshot? { nil }
+
+    @MainActor
+    func queryPhoneResult(sessionID: String) async throws -> ScarecrowNearbyResultSnapshot {
+        throw ScarecrowNearbyResultError.unsupported
+    }
+
+    @MainActor
+    func observeNearbyConnectivity(
+        _ observer: @escaping @MainActor @Sendable (Bool) -> Void
+    ) async {}
 
     @MainActor
     func retryPersistedUpload(

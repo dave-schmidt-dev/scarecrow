@@ -19,8 +19,10 @@ public final class ScarecrowMacNearbyViewModel: ObservableObject {
     @Published public private(set) var isTransferActive = false
     private let keychain: ScarecrowNearbyKeychain
     private let pairingServer: ScarecrowNearbyPairingServer
+    private let resultPages: (any ScarecrowNearbyResultPageProviding)?
     @Published public private(set) var recordingsDirectory: URL
     private let onRecordingCommitted: @MainActor @Sendable () -> Void
+    private let onImportPublished: @MainActor @Sendable (ScarecrowMacCanonicalCommitResult) -> Void
     private var receiver: ScarecrowNearbyReceiver?
     /// One aggregate disk reservation ledger that outlives receiver restarts.
     var importQuota: ScarecrowMacImportQuota
@@ -31,14 +33,18 @@ public final class ScarecrowMacNearbyViewModel: ObservableObject {
         keychain: ScarecrowNearbyKeychain = ScarecrowMacNearbyViewModel.defaultKeychain(),
         recordingsDirectory: URL? = nil,
         importQuota: ScarecrowMacImportQuota? = nil,
-        onRecordingCommitted: @escaping @MainActor @Sendable () -> Void = {}
+        onRecordingCommitted: @escaping @MainActor @Sendable () -> Void = {},
+        onImportPublished: @escaping @MainActor @Sendable (ScarecrowMacCanonicalCommitResult) -> Void = { _ in },
+        resultPages: (any ScarecrowNearbyResultPageProviding)? = nil
     ) {
         self.keychain = keychain
         self.pairingServer = ScarecrowNearbyPairingServer(keychain: keychain)
+        self.resultPages = resultPages
         let directory = (recordingsDirectory ?? ScarecrowMacLibraryLocation.resolve()).standardizedFileURL
         self.recordingsDirectory = directory
         self.importQuota = importQuota ?? ScarecrowMacImportQuota(recordingsDirectory: directory)
         self.onRecordingCommitted = onRecordingCommitted
+        self.onImportPublished = onImportPublished
         refreshPairState()
     }
 
@@ -160,16 +166,31 @@ public final class ScarecrowMacNearbyViewModel: ObservableObject {
             return
         }
         do {
+            let resultsProvider = resultPages.map { pages in
+                ScarecrowNearbyResultsProvider(
+                    recordingsDirectory: recordingsDirectory,
+                    pairID: pair.pairID,
+                    pages: pages,
+                    fence: { [weak self] in
+                        guard let self else { return false }
+                        return self.foregroundEligible
+                            && (try? self.keychain.selectedPair())?.pairID == pair.pairID
+                    })
+            }
             let receiver = ScarecrowNearbyReceiver(
                 pair: pair,
                 identity: try keychain.loadOrCreateIdentity(),
                 committer: ScarecrowMacCanonicalCommitter(recordingsDirectory: recordingsDirectory),
                 quota: importQuota,
+                resultsProvider: resultsProvider,
                 onStatus: { [weak self] event in
                     Task { @MainActor in self?.receive(event) }
                 },
                 onCommitted: { [weak self] in
                     Task { @MainActor in self?.onRecordingCommitted() }
+                },
+                onPublished: { [weak self] result in
+                    Task { @MainActor in self?.onImportPublished(result) }
                 })
             try receiver.start()
             self.receiver = receiver

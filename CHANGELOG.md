@@ -7,6 +7,8 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 
 ### Added
 
+- Play a saved iPhone transcript line from the original WAV when its timestamp can be verified. The saved recording also shows the paired Mac’s summary and recording-local speaker labels as results become available.
+
 - Mac 0.7.0 adds audio import and transcript playback. Import a WAV, M4A or MP3 from the Mac recordings library for transcription, speaker identification and a summary.
 - Play audio from an open recording, skip 15 seconds, or click a transcript timestamp with a verified audio location.
 - Mac 0.7.1 adds one-click transcript copying in recording details. Export can also copy formatted text or open the system share picker directly.

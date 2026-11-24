@@ -43,7 +43,17 @@ extension ScarecrowMacContentView {
                             model.recoverProcessing(sessionID: row.canonicalDirectoryName)
                         case .audioImportResume(let stageID, let intentID, let intentDigest):
                             Task { await audioImport.resume(stageID: stageID, intentID: intentID, intentDigest: intentDigest) }
-                        case .none, .legacyUnavailable, .unavailable, .noRecoverableAudio, .audioImportUnavailable:
+                        case .phoneImportResume(let directory, let pairID, let intentID, let intentDigest):
+                            Task {
+                                _ = try? await phoneProcessingAdmission?.resume(
+                                    directory: directory,
+                                    pairID: pairID,
+                                    intentID: intentID,
+                                    intentDigest: intentDigest)
+                                recordings.refresh()
+                            }
+                        case .none, .legacyUnavailable, .unavailable, .noRecoverableAudio,
+                             .audioImportUnavailable, .phoneImportUnavailable:
                             break
                         }
                     })

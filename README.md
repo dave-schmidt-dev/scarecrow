@@ -859,11 +859,17 @@ cleanup evidence, `root.xcresult`, `scratch-evidence`, `preferences-ledger.json`
 
 ### iPhone → Mac saved recordings
 
+Open a recording in the iPhone’s Recordings tab. A play control beside a transcript line
+plays that passage from the saved WAV. Lines with unverified timing remain readable.
+After transfer, the Mac uses its configured processing pipeline. The phone can receive a
+summary and updated speaker labels when the paired Mac is available again. Speaker
+numbers belong to this recording. Confirmed names come from decisions on the Mac.
+
 Live phone delivery and the outbox are nearby-only: durable local capture,
 nearby retry and exact receipt acknowledgement do not require cloud publication.
 Incomplete speech stays local, and failed enrollment keeps pending bytes and a
 visible retry notice. Completed Mac imports reconcile safe stale import markers
-before Recordings refresh without admitting processing. Pending recordings send
+before Recordings refresh. Processing admission has its own durable record. Pending recordings send
 one at a time, oldest first, when the app becomes active, after preparation and on
 pairing; "Retry all (n)" sends them on demand. Only a Mac content rejection is
 terminal: phone-side receipt or integrity faults stay retryable, and a rejected row

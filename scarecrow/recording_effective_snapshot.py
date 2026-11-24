@@ -110,7 +110,9 @@ def effective_snapshot(
         return effective_snapshot_for_document(doc, session)
 
 
-def effective_snapshot_for_document(doc, session):
+def effective_snapshot_for_document(
+    doc, session, *, phone_result_speaker_evidence: dict | None = None
+):
     """Build the same immutable snapshot while the caller owns the session lock."""
     doc, draft = overlay_document(doc, session)
     result = project_recording_document(doc)
@@ -135,7 +137,12 @@ def effective_snapshot_for_document(doc, session):
         )
     before_resolved = result["effective_transcript"]
     before_projection_digest = result["projection_digest"]
-    _resolve_archive_transcript(doc, session, result)
+    _resolve_archive_transcript(
+        doc,
+        session,
+        result,
+        phone_result_speaker_evidence=phone_result_speaker_evidence,
+    )
     if (
         doc.summary_selection
         and (
@@ -164,11 +171,14 @@ def effective_snapshot_for_document(doc, session):
     )
 
 
-def _resolve_archive_transcript(doc, session, result):
+def _resolve_archive_transcript(
+    doc, session, result, *, phone_result_speaker_evidence: dict | None = None
+):
     """Resolve the canonical speaker view without applying currency checks."""
+    from .live_speaker_changes import active_ops, canonicalizer
+    from .live_speaker_fold import fold_active
     from .live_speaker_journal_reads import JournalUnavailable, read_journal_strict
     from .live_speaker_labels import (
-        fold,
         speaker_entries,
         validate_op,
     )
@@ -244,13 +254,17 @@ def _resolve_archive_transcript(doc, session, result):
         entries=[replace(e, words=None) if e.is_modified else e for e in doc.entries],
     )
     transcript = project_document(working, ops, source_default_names=source_defaults)
-    state = fold(
-        ops,
+    active = active_ops(ops)
+    state, fold_run = fold_active(
+        active,
+        canonicalizer(active),
         speaker_entries(working.entries),
+        resumable=True,
         source_default_names=source_defaults,
     )
     values = {entry["entry_id"]: entry for entry in result["entries"]}
     resolved = []
+    result_speaker_evidence = {}
     for line in transcript.lines:
         parent_id = transcript.parents[line.entry_id]
         parent = values[parent_id]
@@ -263,6 +277,26 @@ def _resolve_archive_transcript(doc, session, result):
         if line.entry_id != parent_id:
             entry["parent_entry_id"] = parent_id
         info = state.speakers.get(transcript.speakers[line.entry_id], {})
+        source_attributed = (
+            line.entry_id in fold_run.detected_entries
+            or line.entry_id in fold_run.human_assigned
+            or line.entry_id in fold_run.following_protected
+            or line.entry_id in state.human_entries
+            or parent_id in state.human_entries
+        )
+        result_speaker_evidence[line.entry_id] = {
+            "speaker_identity": (
+                transcript.speakers[line.entry_id]
+                if source_attributed and transcript.speakers[line.entry_id] != "unknown"
+                else None
+            ),
+            "human_confirmed": source_attributed and info.get("human") is True,
+            "confirmed_name": (
+                info.get("name")
+                if source_attributed and info.get("human") is True
+                else None
+            ),
+        }
         known = info.get("configured") is True or not (
             info.get("default") or info.get("placeholder") or info.get("provisional")
         )
@@ -325,6 +359,19 @@ def _resolve_archive_transcript(doc, session, result):
 
     if resolved != original_transcript:
         result["effective_transcript"] = resolved
+
+    if phone_result_speaker_evidence is not None:
+        for entry in result["effective_transcript"]:
+            entry_id = entry.get("entry_id")
+            if isinstance(entry_id, str):
+                phone_result_speaker_evidence[entry_id] = result_speaker_evidence.get(
+                    entry_id,
+                    {
+                        "speaker_identity": None,
+                        "human_confirmed": False,
+                        "confirmed_name": None,
+                    },
+                )
 
 
 # Identity and guard fields of a job snapshot that may cross the bridge.

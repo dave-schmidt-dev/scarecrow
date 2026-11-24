@@ -113,6 +113,10 @@ class RecordingDocumentsMixin(RecordingSpeakerCorrectionsMixin):
                 from .recording_trash import archive_file_response
 
                 return archive_file_response(self.document_store, command, self.state)
+            if name is CommandName.PHONE_RESULT_SNAPSHOT:
+                from .phone_results import result_response
+
+                return result_response(self.document_store, command, self.state)
             if name is CommandName.RECORDING_SEARCH:
                 validate_fields(
                     payload, {"query": str}, {"cursor": str, "batch_size": int}
@@ -147,6 +151,8 @@ class RecordingDocumentsMixin(RecordingSpeakerCorrectionsMixin):
                         "confirm_whole_entry": bool,
                         "library_person_id": str,
                         "version_id": str,
+                        "pair_id": str,
+                        "manifest_digest": str,
                     },
                 )
             speaker_response = self._dispatch_recording_speaker_correction(command)

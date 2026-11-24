@@ -21,6 +21,7 @@ public struct ScarecrowiOSContentView: View {
 
     @ObservedObject var model: ScarecrowiOSViewModel
     @StateObject var nearby: ScarecrowiOSNearbyViewModel
+    @StateObject var phoneResults: ScarecrowPhoneResultsController
     @State private var selection: ScarecrowiOSRootDestination = .capture
     @State var activeAnnotationEditor: ScarecrowAnnotationAction?
     @StateObject var metadataEditor = ScarecrowRecordingMetadataEditor()
@@ -31,6 +32,7 @@ public struct ScarecrowiOSContentView: View {
     @State var isStartControlExpanded: Bool
     @State var startControlPolicy = ScarecrowCaptureActionPolicy()
     @Environment(\.accessibilityReduceMotion) var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
     @ScaledMetric(relativeTo: .largeTitle) private var idleGuidanceBaseSize: CGFloat = 56
     let shareExporter = ScarecrowShareExporter()
     /// Upper bound on how long the collapse animation may run before the
@@ -44,6 +46,7 @@ public struct ScarecrowiOSContentView: View {
     public init(model: ScarecrowiOSViewModel) {
         self.model = model
         _nearby = StateObject(wrappedValue: ScarecrowiOSNearbyViewModel())
+        _phoneResults = StateObject(wrappedValue: ScarecrowPhoneResultsController(uploader: model.uploader))
         _isStartControlExpanded = State(initialValue: Self.showsIdleCaptureGuide(for: model.captureState))
     }
 
@@ -75,6 +78,23 @@ public struct ScarecrowiOSContentView: View {
         .onChange(of: nearby.state) { _, state in
             // A new pairing makes waiting recordings deliverable right away.
             if state == .paired { model.schedulePendingDelivery() }
+        }
+        .task {
+            await phoneResults.start(onReconnect: { model.schedulePendingDelivery() })
+            await phoneResults.activate(deliveryPending: hasPriorityDeliveryWork)
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active {
+                Task { await phoneResults.activate(deliveryPending: hasPriorityDeliveryWork) }
+            } else if phase == .background {
+                phoneResults.deactivate()
+            }
+        }
+        .onChange(of: model.isDeliveringPending) { _, _ in
+            phoneResults.setDeliveryPending(hasPriorityDeliveryWork)
+        }
+        .onChange(of: model.pendingDeliveryCount) { _, _ in
+            phoneResults.setDeliveryPending(hasPriorityDeliveryWork)
         }
         .sheet(item: $activeAnnotationEditor, onDismiss: {
             model.discardAnnotationEditor()
@@ -114,6 +134,10 @@ public struct ScarecrowiOSContentView: View {
         } message: {
             Text(shareError ?? "The local recording is unavailable.")
         }
+    }
+
+    private var hasPriorityDeliveryWork: Bool {
+        model.isDeliveringPending || model.pendingDeliveryCount > 0
     }
 
     @ViewBuilder
