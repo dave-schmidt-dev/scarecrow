@@ -21,6 +21,55 @@ final class ScarecrowDetailSideBySideTests: XCTestCase {
         try retainRender(host, filename: "wide.png")
     }
 
+    func testHostedGeometryTracksWidthChanges() async throws {
+        let (detail, host, window) = try await mount(width: 640)
+        defer { window.close() }
+        XCTAssertFalse(detail.isSideBySide)
+
+        host.frame.size.width = 1280
+        await settle(host)
+        XCTAssertTrue(detail.isSideBySide)
+        assertControls(host, wide: true)
+
+        host.frame.size.width = 640
+        await settle(host)
+        XCTAssertFalse(detail.isSideBySide)
+        assertControls(host, wide: false)
+    }
+
+    func testWidePaneScrollingIsIndependent() async throws {
+        let detail = try await makeScrollableDetail()
+        let (_, host, window) = try await mount(width: 1280, detail: detail)
+        defer { window.close() }
+        XCTAssertTrue(detail.isSideBySide)
+
+        let transcript = try XCTUnwrap(ScarecrowHostingAccessibility.mountedScrollView(
+            in: host, identifier: "scarecrow.recording.pane.transcript"))
+        let summary = try XCTUnwrap(ScarecrowHostingAccessibility.mountedScrollView(
+            in: host, identifier: "scarecrow.recording.pane.summary"))
+        XCTAssertFalse(transcript === summary)
+        let transcriptDocument = try XCTUnwrap(transcript.documentView)
+        let summaryDocument = try XCTUnwrap(summary.documentView)
+        XCTAssertGreaterThan(transcriptDocument.bounds.height, transcript.contentView.bounds.height + 100)
+        XCTAssertGreaterThan(summaryDocument.bounds.height, summary.contentView.bounds.height + 100)
+
+        let summaryStart = summary.contentView.bounds.origin
+        let transcriptStart = transcript.contentView.bounds.origin
+        await scrollToBottom(transcript, host: host)
+        let transcriptAfterScroll = transcript.contentView.bounds.origin
+        XCTAssertGreaterThan(abs(transcriptAfterScroll.y - transcriptStart.y), 100,
+                             "The transcript viewport must move through its long fixture")
+        XCTAssertEqual(summary.contentView.bounds.origin.y, summaryStart.y, accuracy: 1,
+                       "Scrolling the transcript must leave the summary viewport in place")
+
+        await scrollToBottom(summary, host: host)
+        let summaryAfterScroll = summary.contentView.bounds.origin
+        XCTAssertGreaterThan(abs(summaryAfterScroll.y - summaryStart.y), 100,
+                             "The summary viewport must move through its long fixture")
+        XCTAssertEqual(transcript.contentView.bounds.origin.y, transcriptAfterScroll.y, accuracy: 1,
+                       "Scrolling the summary must leave the transcript viewport in place")
+    }
+
     func testNarrowRenderShowsOnlyTheSelectedTab() async throws {
         let (detail, host, window) = try await mount(width: 640)
         defer { window.close() }
@@ -117,9 +166,14 @@ final class ScarecrowDetailSideBySideTests: XCTestCase {
         XCTAssertEqual(strings.contains { $0.contains("Fact.") && !$0.hasPrefix("Sources for ") }, summary, "Summary text")
     }
 
-    private func mount(width: CGFloat) async throws -> (ScarecrowRecordingDetailViewModel, NSView, NSWindow) {
+    private func mount(width: CGFloat, detail suppliedDetail: ScarecrowRecordingDetailViewModel? = nil) async throws -> (ScarecrowRecordingDetailViewModel, NSView, NSWindow) {
         enableAccessibility()
-        let detail = try await makeDetail()
+        let detail: ScarecrowRecordingDetailViewModel
+        if let suppliedDetail {
+            detail = suppliedDetail
+        } else {
+            detail = try await makeDetail()
+        }
         let host = NSHostingView(rootView: ScarecrowRecordingDetailView(detail: detail, back: {}, recover: { _ in })
             .environment(\.colorScheme, .dark))
         host.appearance = NSAppearance(named: .darkAqua)
@@ -145,6 +199,79 @@ final class ScarecrowDetailSideBySideTests: XCTestCase {
         for _ in 0..<200 where detail.richTranscript.snapshot == nil { await Task.yield() }
         XCTAssertNotNil(detail.verifiedRichArtifact)
         return detail
+    }
+    private func makeScrollableDetail() async throws -> ScarecrowRecordingDetailViewModel {
+        let extraRows: [[String: Any]] = (0..<60).map { index in
+            ["item_id": "scroll_point_\(index)", "kind": "claim", "section": "key_points",
+             "text": "Synthetic point \(index) keeps the summary pane tall enough to scroll independently.",
+             "owner": NSNull(), "done": false, "source_refs": []]
+        }
+        let rows = RichTestFixture.rows + extraRows
+        let provisional = try ScarecrowRichArtifact(longArtifactData(rows: rows, summaryDigest: RichTestFixture.hash))
+        let summary = provisional.rendered.text
+        let summaryDigest = ScarecrowRichWire.sha(Data(summary.utf8))
+        let artifactData = try longArtifactData(rows: rows, summaryDigest: summaryDigest)
+        let artifact = try ScarecrowRichArtifact(artifactData)
+        XCTAssertEqual(artifact.rendered.text, summary)
+
+        let entries = (0..<80).map { index -> ScarecrowRecordingEntry in
+            let number = index + 1
+            let text = index == 0
+                ? RichTestFixture.text
+                : "Synthetic transcript line \(number) with enough words to wrap in the recording pane."
+            return .init(id: "line_\(number)", lineIndex: number, sourceDigest: RichTestFixture.source,
+                         entryType: "transcript", source: "mic", elapsed: Double(number), timestamp: "",
+                         text: text, originalText: text)
+        }
+        let document = ScarecrowRecordingDocument(
+            sessionID: "synthetic", sourceSHA256: RichTestFixture.hash, revision: 0, entries: entries,
+            summaryText: summary, projectionDigest: RichTestFixture.hash, mappingDigest: RichTestFixture.hash,
+            inputDigest: RichTestFixture.hash, selectedSummaryVersionID: "v1",
+            selectedSummaryInputDigest: RichTestFixture.hash)
+        let version = ScarecrowSummaryVersion(
+            versionID: "v1", manifestDigest: RichTestFixture.hash, summaryDigest: summaryDigest,
+            inputDigest: RichTestFixture.hash, origin: "model", parent: nil, selected: true, stale: false,
+            derivatives: [], qualification: .init(synthetic: nil, loaded: true))
+        let list = ScarecrowSummaryVersionList(
+            recordingID: document.sessionID, revision: 0, inputDigest: RichTestFixture.hash,
+            selectedVersionID: "v1", listDigest: RichTestFixture.hash, versions: [version],
+            legacyProvenanceUnknown: false)
+        let detail = ScarecrowRecordingDetailViewModel(
+            load: { _ in document }, edit: { _, _, _, _, _ in throw ScarecrowRichWire.invalid() },
+            undo: { _, _, _ in throw ScarecrowRichWire.invalid() }, summaryList: { _, _, _ in list },
+            inlineOperation: { _ in throw ScarecrowRichWire.invalid() })
+        detail.richRelay = detail.richTranscript.objectWillChange.sink { [weak detail] _ in detail?.objectWillChange.send() }
+        await detail.select(ScarecrowRecordingDetailTests.row("synthetic"))
+        detail.richTranscript.configureForTesting(read: { context, _ in
+            var rawEnvelope = try RichTestFixture.envelope()
+            rawEnvelope["summary_digest"] = summaryDigest
+            rawEnvelope["citation_digest"] = ScarecrowRichWire.sha(artifactData)
+            rawEnvelope["item_count"] = rows.count
+            rawEnvelope["ref_count"] = 3
+            let envelope = try ScarecrowRichEnvelope(rawEnvelope, context: context, view: "citation_status")
+            let locations = try RichTestFixture.locations().map { try ScarecrowRichLocation($0, artifact: artifact) }
+            return .init(context: context, envelope: envelope, artifact: artifact, locations: locations)
+        })
+        detail.refreshRichTranscript()
+        for _ in 0..<200 where detail.richTranscript.snapshot == nil { await Task.yield() }
+        XCTAssertNotNil(detail.verifiedRichArtifact)
+        return detail
+    }
+    private func longArtifactData(rows: [[String: Any]], summaryDigest: String) throws -> Data {
+        try JSONSerialization.data(withJSONObject: [
+            "schema_version": 1,
+            "version": ["input": RichTestFixture.input, "version_id": "v1", "summary_digest": summaryDigest],
+            "items": rows,
+        ], options: [.sortedKeys, .withoutEscapingSlashes])
+    }
+    private func scrollToBottom(_ scrollView: NSScrollView, host: NSView) async {
+        guard let document = scrollView.documentView else { XCTFail("Scroll document is missing"); return }
+        let clip = scrollView.contentView
+        let maximumY = max(document.bounds.minY, document.bounds.maxY - clip.bounds.height)
+        let bottomY = document.isFlipped ? maximumY : document.bounds.minY
+        clip.scroll(to: NSPoint(x: clip.bounds.origin.x, y: bottomY))
+        scrollView.reflectScrolledClipView(clip)
+        await settle(host)
     }
     private func layout(_ host: NSView) {
         host.layoutSubtreeIfNeeded()
