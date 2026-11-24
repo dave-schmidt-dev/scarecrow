@@ -8,14 +8,18 @@ from __future__ import annotations
 
 import json
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 
 from scarecrow.batch_jobs.dropped_intervals import (
     MAX_INTERVALS,
+    MAX_RANGES,
+    MAX_UNLOCATED,
     SIDECAR_NAME,
     SIDECAR_SCHEMA,
     DroppedIntervalLog,
+    write_sidecar,
 )
 from scarecrow.capture_executor.teardown import TeardownMixin
 from tests.test_batch_jobs import _core
@@ -42,12 +46,78 @@ def test_contiguous_drops_coalesce_and_other_sources_do_not() -> None:
     assert intervals[0]["bounds"] == "none" and intervals[0]["ranges"] == []
 
 
-def test_log_is_bounded() -> None:
+def test_log_is_bounded(tmp_path) -> None:
     log = DroppedIntervalLog()
     for index in range(MAX_INTERVALS + 3):
         log.record("mic", index * 10, RATE, RATE, "breaker_skips")
     intervals, truncated = log.snapshot()
     assert len(intervals) == MAX_INTERVALS and truncated == 3
+
+    write_sidecar(tmp_path, intervals, truncated)
+    manifest = json.loads((tmp_path / SIDECAR_NAME).read_text())
+    assert manifest["truncated"] == 3
+
+
+def test_unlocated_capacity_overflow_is_durable(tmp_path) -> None:
+    log = DroppedIntervalLog()
+    unlocated = [{"frames": 1, "sample_rate": RATE, "reason": "write_failed"}]
+    with patch(
+        "scarecrow.batch_jobs.dropped_intervals.split_envelopes",
+        return_value=([], unlocated * (MAX_UNLOCATED + 3)),
+    ):
+        log.record(
+            "mic",
+            10,
+            (MAX_UNLOCATED + 3) * RATE,
+            RATE,
+            "write_failures",
+            span_map=SimpleNamespace(spans=()),
+        )
+
+    intervals, truncated = log.snapshot()
+    assert truncated == 0
+    assert len(intervals) == 1
+    assert len(intervals[0]["unlocated"]) == MAX_UNLOCATED
+    assert intervals[0]["unlocated_truncated"] == 3
+
+    write_sidecar(tmp_path, intervals, truncated)
+    manifest = json.loads((tmp_path / SIDECAR_NAME).read_text())
+    assert manifest["truncated"] == 0
+    assert manifest["intervals"][0]["unlocated_truncated"] == 3
+
+
+def test_range_capacity_overflow_is_durable(tmp_path) -> None:
+    log = DroppedIntervalLog()
+    ranges = [
+        {
+            "audio_asset_id": "asset-1",
+            "start_frame": index * 2,
+            "end_frame": index * 2 + 1,
+            "sample_rate": RATE,
+        }
+        for index in range(MAX_RANGES + 3)
+    ]
+    with patch(
+        "scarecrow.batch_jobs.dropped_intervals.split_envelopes",
+        return_value=(ranges, []),
+    ):
+        log.record(
+            "mic",
+            10,
+            len(ranges) * RATE,
+            RATE,
+            "pending_stt",
+            span_map=SimpleNamespace(spans=()),
+        )
+
+    intervals, truncated = log.snapshot()
+    assert truncated == 0
+    assert len(intervals[0]["ranges"]) == MAX_RANGES
+    assert intervals[0]["ranges_truncated"] == 3
+
+    write_sidecar(tmp_path, intervals, truncated)
+    manifest = json.loads((tmp_path / SIDECAR_NAME).read_text())
+    assert manifest["intervals"][0]["ranges_truncated"] == 3
 
 
 def test_coordinator_locates_refused_and_worker_reported_drops() -> None:

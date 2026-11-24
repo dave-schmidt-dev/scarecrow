@@ -38,6 +38,9 @@ from .generation_inputs import (
     admit_generation as admit_generation,
 )
 from .generation_inputs import (
+    assert_recovery_ready as assert_recovery_ready,
+)
+from .generation_inputs import (
     overlay_live_speakers as overlay_live_speakers,
 )
 from .generation_inputs import (
@@ -147,6 +150,9 @@ def generate_summary_version(
         progress("Generation unavailable: qualified existing owner required")
         raise ValueError("qualified_existing_owner_required")
     session = store.validate_address(value["recording_id"])
+    recovered = assert_recovery_ready(session)
+    if value.get("speech_recovery") != recovered.recovery_identity:
+        raise ValueError("speech_recovery_changed")
     journal = _journal(session, value["admission_id"])
     version_id = value["admission_id"]
     target = SUMMARY_VERSIONS.at(session) / version_id

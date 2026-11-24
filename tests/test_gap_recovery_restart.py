@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import numpy as np
 
 import scarecrow.gap_fill_job as gap_fill_job
-from scarecrow import gap_fills
+from scarecrow import gap_fills, turn_audio_map
 from scarecrow.gap_fill_job import CHUNK_SECONDS, STT_RATE, run_gap_fill
 from scarecrow.native_runtime import RuntimeCoordinator
 from scarecrow.runtime_protocol import CommandName, RuntimeCommand
@@ -64,6 +64,9 @@ def test_three_minute_repair_resumes_after_restart_and_projects_once(
         gap_fill_job, "build_turn_audio_map", lambda _session: audio_map
     )
     monkeypatch.setattr(
+        turn_audio_map, "build_turn_audio_map", lambda _session: audio_map
+    )
+    monkeypatch.setattr(
         gap_fill_job,
         "_pcm_pieces",
         lambda _audio_map, _gap: [np.zeros(int(180 * STT_RATE), dtype=np.float32)],
@@ -93,13 +96,13 @@ def test_three_minute_repair_resumes_after_restart_and_projects_once(
 
     def resumed_transcriber(_audio, _source, _elapsed):
         calls[0] += 1
-        return phrase if calls[0] == 6 else f"recovered slice {calls[0]}"
+        return phrase if calls[0] == 5 else f"recovered slice {calls[0]}"
 
     completed = run_gap_fill(session, resumed_transcriber)
     assert completed.counts == {"filled": 1}
     row = gap_fills.load_rows(session)[0]
     assert row["text"].count(phrase) == 1
-    assert calls[0] == 6
+    assert calls[0] == 5
 
     runtime = RuntimeCoordinator(recordings_root=tmp_path)
     try:

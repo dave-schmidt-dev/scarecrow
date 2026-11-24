@@ -34,7 +34,6 @@ from scarecrow.session_layout import NATIVE_PIPELINE, NATIVE_PROCESSING_CONTROL
 from .gap_recovery import (
     is_saved_gap_capture,
     recover_gaps_before_summary,
-    saved_stt_gap_recovery_candidate,
     summary_source_pin_status,
 )
 from .primitives import log
@@ -135,19 +134,23 @@ class PostprocessingMixin:
                 admission_error = None
                 job_for_run = job
                 capture_selection = None
-                from scarecrow.pipeline import (
-                    NativePipelineControlRequestedError,
-                    NativePipelineIncompleteError,
-                    run_native_post_session_pipeline,
-                )
-
-                # Inert until the native path is known; the legacy branch
-                # reports no steps.
                 self.processing_steps = None
-                steps = ProcessingSteps()
+                steps: ProcessingSteps | None = None
+                control_error_types: tuple[type[Exception], ...] = ()
                 step_error: BaseException | None = None
                 step_stopped = False
                 try:
+                    from scarecrow.pipeline import (
+                        NativePipelineControlRequestedError,
+                        NativePipelineIncompleteError,
+                        run_native_post_session_pipeline,
+                    )
+
+                    control_error_types = (NativePipelineControlRequestedError,)
+
+                    # Inert until the native path is known; the legacy branch
+                    # reports no steps.
+                    steps = ProcessingSteps()
                     recover_gaps_before_summary(
                         session,
                         runtime.emit_status,
@@ -318,7 +321,7 @@ class PostprocessingMixin:
                         # The quick stop has been honored; any later run of
                         # this owner is a deliberate full pipeline.
                         self.skip_summary = False
-                except NativePipelineControlRequestedError as control:
+                except control_error_types as control:
                     step_error = control
                     try:
                         self.finish_processing_control(control.action)
@@ -354,11 +357,12 @@ class PostprocessingMixin:
                         )
                 finally:
                     # Every step ends terminal before pipeline_finished.
-                    hold = success and not (
-                        discarded or processing_skipped or review_timed_out
-                    )
-                    held_steps = (Step.COMPRESS,) if hold else ()
-                    steps.close(step_error, stopped=step_stopped, hold=held_steps)
+                    if steps is not None:
+                        hold = success and not (
+                            discarded or processing_skipped or review_timed_out
+                        )
+                        held_steps = (Step.COMPRESS,) if hold else ()
+                        steps.close(step_error, stopped=step_stopped, hold=held_steps)
                     with self._lock:
                         self._pipeline_thread = None
                         retry = self._pipeline_retry_requested and not success
@@ -377,7 +381,8 @@ class PostprocessingMixin:
                             ),
                         )
                     finally:
-                        steps.close()
+                        if steps is not None:
+                            steps.close()
                         self.processing_steps = None
                     if retry:
                         self.begin_postprocessing(on_complete)
@@ -425,11 +430,6 @@ class PostprocessingMixin:
         from .legacy_reprocessing import rollback_legacy_start
 
         return rollback_legacy_start(self)
-
-    def saved_stt_gap_recovery_candidate(self) -> str | None:
-        """Return one dead interrupted capture eligible for automatic STT repair."""
-        root = Path(self._default_cfg().DEFAULT_RECORDINGS_DIR)
-        return saved_stt_gap_recovery_candidate(root)
 
     def recover_postprocessing(self, session_name: str | None = None) -> str | None:
         """Discover one exact protected local pipeline or decision journal.

@@ -17,7 +17,7 @@
 
 ### INV-1 — A recording's audio file is never read (compressed, summarized, diarized) until its writer thread has flushed and durably closed it; an unclean close marks the segment incomplete, never silently truncated.
 area: ["scarecrow/recorder.py", "scarecrow/sys_audio.py", "scarecrow/__main__.py", "scarecrow/segments.py", "scarecrow/capture.py", "scarecrow/capture_executor.py", "scarecrow/capture_executor/**", "scarecrow/capture_lifecycle.py", "scarecrow/native_runtime.py", "scarecrow/native_runtime/**", "scarecrow/native_bridge.py", "scarecrow/native_bridge/**", "scarecrow/pipeline.py"]
-gate_test: tests/test_recorder_durable_close.py::test_durable_close_before_downstream_read
+gate_test: tests/test_recorder_durable_close.py::test_durable_close_before_downstream_read; tests/test_shutdown_steps.py::test_stop_waits_for_pause_drain_before_closing_sources
 threshold: 3
 rationale: Prevents the critical writer-close race: the tail of a recording being cut or a partial WAV compressed because a consumer read the file before the writer finished (2026-07-01 CR-1, recorder.py:389). Raw-archive consumers also require the durable asset registry and immutable turn/source-digest map: only exact writer-acknowledged frame intervals in the recorded rate/layout/context are usable. Missing metadata, stale epochs, failed close/conversion and incomplete assets remain unavailable. Legacy filenames or elapsed time cannot supply producer provenance. Policy changes append a fresh context to the existing paired system asset, not a sys-only segment or a cleaned-mic substitute.
 

@@ -342,6 +342,7 @@ def _load_gaps(session: Path, registry: dict) -> list[dict]:
                 "located": bool(located) and not rejected,
                 "ranges": located,
                 "unlocated": interval.get("unlocated", []),
+                "unlocated_truncated": interval.get("unlocated_truncated", 0),
                 "ranges_rejected": rejected,
                 "ranges_truncated": interval.get("ranges_truncated", 0),
             }

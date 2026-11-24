@@ -431,6 +431,205 @@ async def test_failed_retry_budget_survives_relaunch_and_stops_at_three(recordin
     assert row["provenance"]["retry_exhausted"] is True
 
 
+async def test_completed_slices_survive_relaunch_without_retranscription(
+    recording,
+):
+    _add_cross_boundary_interval(recording)
+    manifest_path = recording / SIDECAR_NAME
+    manifest = json.loads(manifest_path.read_text())
+    manifest["intervals"] = [manifest["intervals"][-1]]
+    manifest_path.write_text(json.dumps(manifest))
+    audio = np.zeros(65 * 16000, dtype=np.float32)
+    interrupted_calls = []
+
+    def fail_second(audio_slice, source, elapsed):
+        interrupted_calls.append(audio_slice.copy())
+        if len(interrupted_calls) == 2:
+            raise GapSttError("timeout_drops")
+        return "first-slice"
+
+    with patch("scarecrow.gap_fill_job._pcm_pieces", return_value=[audio]):
+        first = run_gap_fill(recording, fail_second)
+        (row,) = store.load_rows(recording)
+        assert first.counts == {"failed": 1}
+        assert [item["status"] for item in row["provenance"]["slices"]] == [
+            "filled",
+            "failed",
+        ]
+        assert [item["attempts"] for item in row["provenance"]["slices"]] == [1, 1]
+
+        resumed = _Fake()
+        second = run_gap_fill(recording, resumed)
+
+    assert second.counts == {"filled": 1}
+    assert len(resumed.calls) == 2
+    assert [len(call[0]) for call in resumed.calls] == [30 * 16000, 5 * 16000]
+    (row,) = store.load_rows(recording)
+    assert row["status"] == "filled"
+    assert row["text"] == "first-slice recovered 1 recovered 2"
+    assert [item["status"] for item in row["provenance"]["slices"]] == [
+        "filled",
+        "filled",
+        "filled",
+    ]
+
+
+async def test_active_capture_yields_between_saved_slices(recording):
+    _add_cross_boundary_interval(recording)
+    manifest_path = recording / SIDECAR_NAME
+    manifest = json.loads(manifest_path.read_text())
+    manifest["intervals"] = [manifest["intervals"][-1]]
+    manifest_path.write_text(json.dumps(manifest))
+    audio = np.zeros(65 * 16000, dtype=np.float32)
+    first = _Fake()
+
+    with patch("scarecrow.gap_fill_job._pcm_pieces", return_value=[audio]):
+        yielded = run_gap_fill(
+            recording,
+            first,
+            should_yield=lambda: len(first.calls) >= 1,
+        )
+        (partial,) = store.load_rows(recording)
+        assert yielded.yielded is True
+        assert yielded.counts == {"not_attempted": 1}
+        assert len(first.calls) == 1
+        assert partial["reason"] == "capture_active"
+        assert len(partial["provenance"]["slices"]) == 1
+
+        resumed = _Fake()
+        complete = run_gap_fill(recording, resumed)
+
+    assert complete.counts == {"filled": 1}
+    assert len(resumed.calls) == 2
+    (row,) = store.load_rows(recording)
+    assert row["text"] == "recovered 1 recovered 1 recovered 2"
+
+
+async def test_interval_longer_than_run_cap_resumes_until_complete(recording):
+    _add_cross_boundary_interval(recording)
+    manifest_path = recording / SIDECAR_NAME
+    manifest = json.loads(manifest_path.read_text())
+    manifest["intervals"] = [manifest["intervals"][-1]]
+    manifest_path.write_text(json.dumps(manifest))
+    audio = np.zeros(200 * 16000, dtype=np.float32)
+
+    with patch("scarecrow.gap_fill_job._pcm_pieces", return_value=[audio]):
+        first = _Fake()
+        partial = run_gap_fill(recording, first)
+        (pending,) = store.load_rows(recording)
+        assert partial.counts == {"not_attempted": 1}
+        assert len(first.calls) == 6
+        assert pending["status"] == "not_attempted"
+        assert pending["reason"] == "interval_cap"
+        assert pending["audio_seconds"] == pytest.approx(180.0)
+        assert pending["truncated_seconds"] == pytest.approx(20.0)
+        assert store.recovery_status(recording)["pending"] is True
+
+        second = _Fake()
+        complete = run_gap_fill(recording, second)
+
+    assert complete.counts == {"filled": 1}
+    assert len(second.calls) == 1
+    assert len(second.calls[0][0]) == 20 * 16000
+    (row,) = store.load_rows(recording)
+    assert row["audio_seconds"] == pytest.approx(200.0)
+    assert row["truncated_seconds"] == 0
+    assert len(row["provenance"]["slices"]) == 7
+    assert store.recovery_status(recording)["pending"] is False
+
+
+async def test_oversized_slice_text_is_held_without_clipping(recording):
+    _add_cross_boundary_interval(recording)
+    manifest_path = recording / SIDECAR_NAME
+    manifest = json.loads(manifest_path.read_text())
+    manifest["intervals"] = [manifest["intervals"][-1]]
+    manifest_path.write_text(json.dumps(manifest))
+    audio = np.zeros(16000, dtype=np.float32)
+
+    with patch("scarecrow.gap_fill_job._pcm_pieces", return_value=[audio]):
+        outcome = run_gap_fill(recording, lambda *_args: "x" * 8001)
+        (row,) = store.load_rows(recording)
+        assert outcome.counts == {"failed": 1}
+        assert row["status"] == "failed"
+        assert row["reason"] == "text_capacity"
+        assert row["text"] == ""
+        assert row["provenance"]["retry_exhausted"] is True
+        (slice_row,) = row["provenance"]["slices"]
+        assert slice_row["text"] == ""
+        assert slice_row["reason"] == "text_capacity"
+        assert store.recovery_status(recording)["pending"] is True
+
+
+async def test_combined_slice_text_overflow_keeps_keyed_text_and_blocks(
+    recording,
+):
+    _add_cross_boundary_interval(recording)
+    manifest_path = recording / SIDECAR_NAME
+    manifest = json.loads(manifest_path.read_text())
+    manifest["intervals"] = [manifest["intervals"][-1]]
+    manifest_path.write_text(json.dumps(manifest))
+    audio = np.zeros(65 * 16000, dtype=np.float32)
+
+    with patch("scarecrow.gap_fill_job._pcm_pieces", return_value=[audio]):
+        outcome = run_gap_fill(recording, lambda *_args: "x" * 5000)
+
+    (row,) = store.load_rows(recording)
+    assert outcome.counts == {"failed": 1}
+    assert row["status"] == "failed"
+    assert row["reason"] == "text_capacity"
+    assert row["text"] == ""
+    assert len(row["provenance"]["slices"]) == 3
+    assert all(len(item["text"]) == 5000 for item in row["provenance"]["slices"])
+    assert store.recovery_status(recording)["pending"] is True
+
+
+async def test_unarchived_audio_is_terminal_but_manifest_capacity_blocks(
+    recording,
+):
+    _add_cross_boundary_interval(recording)
+    manifest_path = recording / SIDECAR_NAME
+    manifest = json.loads(manifest_path.read_text())
+    interval = manifest["intervals"][-1]
+    interval["unlocated"] = [
+        {"frames": 3200, "sample_rate": 16000, "reason": "archive_write_gap"}
+    ]
+    manifest["intervals"] = [interval]
+    manifest_path.write_text(json.dumps(manifest))
+    assert run_gap_fill(recording, _Fake()).counts == {"filled": 1}
+
+    from scarecrow.recording_recovered_intervals import (
+        assert_recovery_ready,
+        read_recording_recovered_intervals,
+    )
+
+    recovered = assert_recovery_ready(recording)
+    assert recovered.incomplete_audio_notice == store.INCOMPLETE_AUDIO_NOTICE
+    assert "audio_unarchived" in recovered.incomplete_audio_reasons
+    assert recovered.recovery_pending is False
+    assert recovered.recovery_identity is not None
+    empty = read_recording_recovered_intervals(recording / "no-manifest")
+    assert empty.recovery_identity is None
+
+    manifest["truncated"] = 1
+    manifest_path.write_text(json.dumps(manifest))
+    pending = read_recording_recovered_intervals(recording)
+    assert pending.recovery_pending is True
+    assert pending.capacity_blocked is True
+    with pytest.raises(RuntimeError, match="speech_recovery_pending"):
+        assert_recovery_ready(recording)
+
+    manifest["truncated"] = 0
+    for field in ("ranges_truncated", "unlocated_truncated"):
+        manifest["intervals"][0][field] = 1
+        manifest_path.write_text(json.dumps(manifest))
+        pending = read_recording_recovered_intervals(recording)
+        assert pending.recovery_pending is True
+        assert pending.capacity_blocked is True
+        with pytest.raises(RuntimeError, match="speech_recovery_pending"):
+            assert_recovery_ready(recording)
+        manifest["intervals"][0][field] = 0
+
+
 def _daemon_error(name):
     from speech_stack import client
 

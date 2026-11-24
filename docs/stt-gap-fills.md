@@ -25,11 +25,19 @@ sidecar. The transcript is never rewritten.
 `scarecrow/gap_fill_job.py::run_after_stop_hook` runs before summary admission
 and again from startup recovery for an eligible interrupted session. A live
 capture owner is not recovered by a second process. Repair runs in 30-second
-slices, saves its row after each interval, and resumes from that sidecar after
-relaunch. Failed intervals receive at most three attempts in total; the count
-is saved with the row. Exhausted, truncated or unlocatable audio holds summary
-generation with a specific reason. Skip or discard requests stop repair between
-daemon calls.
+slices. Each slice has a stable key and its attempt count and result are saved
+in the parent interval row before the next daemon call. A restart skips
+completed slices and resumes at the first unfinished one. If a new capture
+becomes active, repair yields between slices and reports that deferral to the
+scheduler.
+
+Each slice receives at most three daemon attempts across relaunches. An attempt
+is recorded before the call, so a process exit during transcription consumes
+one attempt. Exhausted retries for audio still present in the archive keep
+summary generation blocked. Source that was never archived gets a fixed,
+content-free incomplete-audio notice after every located range is terminal.
+Missing interval/range capacity is recorded as unresolved and keeps summaries
+blocked. Skip or discard requests stop repair between daemon calls.
 
 ## What is transcribed
 
@@ -52,16 +60,17 @@ AEC support and system audio are never boosted. Legacy recordings without
 
 Frames the archive never received (`unlocated`) are not guessed. If a window has
 any, each located range is transcribed separately and the row records
-`unlocated_seconds`.
+`unlocated_seconds` plus a fixed incomplete-audio notice. Summary input may
+include that notice after all located ranges are terminal.
 
 ## Bounds
 
 | Bound | Default |
 | --- | --- |
 | Intervals per run | 32 (the rest are `not_attempted: interval_cap`) |
-| Audio per interval | 180 s (extra is counted in `truncated_seconds`) |
+| New audio per interval per run | 180 s (remaining slices stay pending) |
 | One daemon call | at most 30 s of audio, the daemon's own 30 s deadline (60 s for the first, warm-up call) |
-| Failed interval attempts | 3 total across relaunches |
+| Failed attempts per 30-second slice | 3 total across relaunches |
 | Whole job | 240 s wall clock, checked before every call |
 
 The deadline is checked before each call, and a call cannot be cancelled once
@@ -69,16 +78,24 @@ sent, so the worst case is the job deadline plus one call deadline (about
 300 s).
 
 A daemon that is unavailable ends the run at once. The remaining intervals are
-`not_attempted`. A failed interval keeps a safe error reason, never its message.
-Its attempt count survives relaunch; after three failures the row remains
+`not_attempted`. A failed slice keeps a safe error reason, never its message.
+Its attempt count survives relaunch; after three failures the parent row remains
 `failed` with `provenance.retry_exhausted: true`, preserving the cause for the
 visible summary-block message. An interval without a valid source, start or
-duration gets no row. One whose fields fail later is `failed: malformed`.
+duration gets no row. One whose fields fail later is `failed: malformed`. A
+manifest interval/range overflow blocks recovery because omitted coordinates
+cannot be inferred.
+
+An interval longer than 180 seconds continues from its first unfinished slice
+on the next recovery pass. During that pass its parent row remains
+`not_attempted: interval_cap`; `truncated_seconds` records archived audio not
+yet transcribed. Only a row with zero remaining seconds is terminal.
 
 ## Sidecar `stt_gap_fills.jsonl`
 
-One JSON object per line, one line per `stt_gaps.json` interval, written whole
-and atomically after every interval. Schema `scarecrow.stt_gap_fills.v1`:
+One JSON object per line, one line per `stt_gaps.json` interval. The file is
+written whole and atomically after every slice-state change. Schema
+`scarecrow.stt_gap_fills.v1`:
 
 ```
 schema, interval_id, gaps_sha256, source, start_s, duration_s, bucket, bounds,
@@ -87,18 +104,29 @@ unlocated_seconds, provenance
 ```
 
 - `interval_id` hashes source, bucket, bounds, window and archive ranges.
+
+New rows may add an `incomplete_audio` object with a fixed reason and static
+notice when the manifest proves that source audio is unavailable. The
+`provenance.slices` list stores stable slice keys, sample bounds, attempts,
+status, text and fixed failure reason under the parent interval. Older v1 rows
+without this list remain readable. A legacy failed row's saved retry count is
+applied to its first resumed slice.
+If a single slice or combined parent text exceeds the 8000-character limit,
+the row remains failed with `text_capacity`. Completed slice text stays in the
+sidecar and summary generation stays blocked until the content can be handled.
 - `gaps_sha256` binds the row to the exact `stt_gaps.json` it answered.
 - `ranges` are the WAV extents used: `audio_asset_id`, `segment_id`,
   `start_frame`, `end_frame`, `sample_rate`.
 - `provenance`: `kind: "after_stop_stt"`, `engine`, `model`, `attempted_at`,
   the durable `retry_attempts` count after a failure, and
-  `retry_exhausted: true` after the third failed attempt.
+  `retry_exhausted: true` after a slice reaches its third failed attempt.
 - `status`: `filled` (text), `empty` (no speech found), `skipped` (permanent
   reason), `failed` and `not_attempted` (resumed on the next run, subject to
   the three-attempt limit).
 
-A rerun skips `filled`, `empty` and `skipped` rows without a daemon call and
-leaves the file byte-identical when nothing is left to do.
+A rerun skips `filled`, `empty` and `skipped` rows without a daemon call. For a
+pending parent row, it skips each `filled` or `empty` slice and retries only
+unfinished slices. It leaves the file byte-identical when no work remains.
 
 ## Readers
 

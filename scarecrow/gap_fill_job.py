@@ -33,7 +33,7 @@ MAX_INTERVALS = 32
 MAX_INTERVAL_SECONDS = 180.0
 CHUNK_SECONDS = 30.0  # one daemon call; the daemon's steady-state deadline
 DEADLINE_SECONDS = 240.0
-MAX_RETRY_ATTEMPTS = 3
+MAX_RETRY_ATTEMPTS = store.MAX_SLICE_ATTEMPTS
 # A whole-job loss records the job's samples, and the span map covers the same
 # audio, so the two agree to within resampling rounding.
 _JOB_TOLERANCE_SECONDS = 0.25
@@ -57,6 +57,7 @@ class GapFillOutcome:
     available: bool = True
     counts: dict[str, int] = field(default_factory=dict)
     calls: int = 0
+    yielded: bool = False
 
     def add(self, status: str) -> None:
         self.counts[status] = self.counts.get(status, 0) + 1
@@ -109,11 +110,49 @@ def _range_seconds(ranges: list[dict]) -> float:
     return sum((r["end_frame"] - r["start_frame"]) / r["sample_rate"] for r in ranges)
 
 
+def _slice_key(piece: int, start: int, end: int) -> str:
+    """Stable identity for a bounded chunk of one parent gap interval."""
+    return f"{piece}:{start}:{end}"
+
+
+def _incomplete_audio(gap: dict) -> dict | None:
+    """Fixed reason and notice when part of a dropped window is unavailable."""
+    if gap.get("ranges_truncated") or gap.get("unlocated_truncated"):
+        reason = "range_capacity"
+    elif gap.get("unlocated"):
+        reason = "audio_unarchived"
+    elif gap.get("ranges_rejected"):
+        reason = "archive_range_unavailable"
+    elif gap.get("bounds") == "none" or not gap.get("ranges"):
+        reason = "audio_unlocated"
+    elif (
+        gap.get("bounds") == "job"
+        and abs(_range_seconds(gap["ranges"]) - gap["duration_s"])
+        > _JOB_TOLERANCE_SECONDS
+    ):
+        reason = "loss_not_located"
+    else:
+        return None
+    return {"reason": reason, "notice": store.INCOMPLETE_AUDIO_NOTICE}
+
+
+def _needs_retry(row: dict | None) -> bool:
+    """Resume pending rows and upgrade legacy rows without completeness data."""
+    if row is None or row.get("status") not in store.TERMINAL:
+        return True
+    if row["status"] in (store.FILLED, store.EMPTY):
+        truncated = row.get("truncated_seconds")
+        return not store.valid_seconds(truncated) or truncated > 0
+    if row["status"] == store.SKIPPED:
+        return not isinstance(row.get("incomplete_audio"), dict)
+    return False
+
+
 def _skip_reason(gap: dict) -> str | None:
     """Why a window cannot be re-transcribed safely, else None."""
     ranges = gap["ranges"]
     if not ranges:
-        return "no_audio_position"
+        return "range_capacity" if gap.get("ranges_truncated") else "no_audio_position"
     if gap["ranges_rejected"]:
         return "range_rejected"
     if gap["bounds"] == "audio":
@@ -207,6 +246,7 @@ class _Run:
         clock: Callable[[], float],
         progress: Callable[[str], None] | None,
         cancelled: Callable[[], bool] | None,
+        should_yield: Callable[[], bool] | None,
     ) -> None:
         self.session = session
         self.transcribe = transcribe
@@ -216,6 +256,7 @@ class _Run:
         self.clock = clock
         self.progress = progress
         self.cancelled = cancelled
+        self.should_yield = should_yield
         self.outcome = GapFillOutcome()
         self.stop_reason: str | None = None
 
@@ -237,8 +278,25 @@ class _Run:
             log.warning("Gap fill control unreadable; stopping", exc_info=True)
             return True
 
-    def _transcribe_gap(self, audio_map, gap: dict, gaps_sha: str) -> dict:
-        """Transcribe one eligible window into a row; failures stay in the row."""
+    def _yield_requested(self) -> bool:
+        """Pause at a slice boundary when a new capture owns the runtime."""
+        if self.should_yield is None:
+            return False
+        try:
+            return bool(self.should_yield())
+        except Exception:
+            log.warning("Gap fill yield control unreadable; pausing", exc_info=True)
+            return True
+
+    def _transcribe_gap(
+        self,
+        audio_map,
+        gap: dict,
+        gaps_sha: str,
+        prior: dict,
+        save_progress: Callable[[dict], None],
+    ) -> dict:
+        """Transcribe stable PCM slices and persist each result immediately."""
         try:
             pieces = _pcm_pieces(audio_map, gap)
         except Exception as exc:
@@ -248,44 +306,197 @@ class _Run:
             return _row(gap, gaps_sha, store.FAILED, reason="audio_unreadable")
         total = sum(len(p) for p in pieces) / STT_RATE
         if not pieces:
-            return _row(gap, gaps_sha, store.SKIPPED, reason="audio_unreadable")
-        budget = int(self.max_interval_seconds * STT_RATE)
-        chunk = int(CHUNK_SECONDS * STT_RATE)
-        texts: list[str] = []
-        used = 0
-        try:
-            for piece in pieces:
-                for start in range(0, len(piece), chunk):
-                    take = min(chunk, budget - used, len(piece) - start)
-                    if take <= 0:
-                        break
-                    if self._halted():
-                        return _row(
-                            gap, gaps_sha, store.NOT_ATTEMPTED, reason=self.stop_reason
-                        )
-                    self.outcome.calls += 1
-                    text = self.transcribe(
-                        piece[start : start + take], gap["source"], int(gap["start_s"])
-                    )
-                    used += take
-                    if text and text.strip():
-                        texts.append(text.strip())
-        except GapSttError as exc:
-            if exc.bucket == "unavailable_drops":
-                self.stop_reason = "daemon_unavailable"
-            return _row(gap, gaps_sha, store.FAILED, reason=exc.bucket)
-        except Exception as exc:
-            log.warning("Gap fill transcription failed: %s", type(exc).__name__)
-            return _row(gap, gaps_sha, store.FAILED, reason=type(exc).__name__)
-        text = " ".join(texts)[: store.MAX_TEXT_CHARS]
-        return _row(
-            gap,
-            gaps_sha,
-            store.FILLED if text else store.EMPTY,
-            text=text,
-            audio_seconds=round(used / STT_RATE, 3),
-            truncated_seconds=round(max(0.0, total - used / STT_RATE), 3),
+            return _row(
+                gap,
+                gaps_sha,
+                store.SKIPPED,
+                reason="audio_unreadable",
+                incomplete_audio={
+                    "reason": "audio_unavailable",
+                    "notice": store.INCOMPLETE_AUDIO_NOTICE,
+                },
+            )
+        budget = max(0, int(self.max_interval_seconds * STT_RATE))
+        slice_seconds = max(1.0, min(CHUNK_SECONDS, self.max_interval_seconds))
+        chunk = int(slice_seconds * STT_RATE)
+        progress = {
+            item["key"]: dict(item)
+            for item in prior.get("provenance", {}).get("slices", [])
+            if isinstance(item, dict) and isinstance(item.get("key"), str)
+        }
+        row = _row(gap, gaps_sha, store.NOT_ATTEMPTED, reason="slice_pending")
+        row["provenance"]["slices"] = list(progress.values())
+        row["provenance"]["retry_attempts"] = (
+            max(0, prior.get("provenance", {}).get("retry_attempts", 0))
+            if type(prior.get("provenance", {}).get("retry_attempts", 0)) is int
+            else 0
         )
+        prior_attempts = row["provenance"]["retry_attempts"]
+        for item in progress.values():
+            if item.get("status") == "running":
+                item.update(status=store.FAILED, reason="interrupted", text="")
+        if progress:
+            row["provenance"]["slices"] = list(progress.values())
+
+        plans: list[tuple[str, int, int, np.ndarray]] = []
+        for piece_index, piece in enumerate(pieces):
+            for start in range(0, len(piece), chunk):
+                end = min(start + chunk, len(piece))
+                key = _slice_key(piece_index, start, end)
+                plans.append((key, piece_index, start, piece[start:end]))
+
+        planned_keys = {entry[0] for entry in plans}
+        progress = {key: item for key, item in progress.items() if key in planned_keys}
+        row["provenance"]["slices"] = list(progress.values())
+
+        def save_pending(reason: str, status: str = store.NOT_ATTEMPTED) -> dict:
+            completed_samples = sum(
+                len(audio)
+                for key, _, _, audio in plans
+                if progress.get(key, {}).get("status") in (store.FILLED, store.EMPTY)
+            )
+            row.update(
+                status=status,
+                reason=reason,
+                text="",
+                audio_seconds=round(completed_samples / STT_RATE, 3),
+                truncated_seconds=round(
+                    max(0.0, total - completed_samples / STT_RATE), 3
+                ),
+            )
+            row["provenance"]["slices"] = list(progress.values())
+            save_progress(row)
+            return row
+
+        run_samples = 0
+        for key, piece_index, start, audio in plans:
+            end = start + len(audio)
+            item = progress.get(key)
+            if item is not None and item.get("status") in (store.FILLED, store.EMPTY):
+                continue
+            attempts = item.get("attempts", 0) if item is not None else 0
+            if type(attempts) is not int or attempts < 0:
+                attempts = 0
+            if item is None and not progress:
+                attempts = prior_attempts
+            if attempts >= MAX_RETRY_ATTEMPTS or (
+                item is not None and item.get("reason") == "text_capacity"
+            ):
+                if item is not None:
+                    row["provenance"]["retry_exhausted"] = True
+                    return save_pending(
+                        item.get("reason") or "failed_drops", store.FAILED
+                    )
+                attempts = 0
+            if run_samples + len(audio) > budget:
+                return save_pending("interval_cap")
+            if self._halted() or self._yield_requested():
+                reason = self.stop_reason or "capture_active"
+                if reason == "capture_active":
+                    self.outcome.yielded = True
+                return save_pending(reason)
+
+            item = {
+                "key": key,
+                "piece": piece_index,
+                "start_sample": start,
+                "end_sample": end,
+                "status": "running",
+                "text": "",
+                "attempts": attempts + 1,
+                "reason": None,
+            }
+            progress[key] = item
+            row.update(status=store.NOT_ATTEMPTED, reason="slice_in_progress")
+            row["provenance"]["slices"] = list(progress.values())
+            save_progress(row)
+            self.outcome.calls += 1
+            try:
+                text = self.transcribe(audio, gap["source"], int(gap["start_s"]))
+                if not isinstance(text, str):
+                    raise TypeError("transcriber returned non-text")
+            except GapSttError as exc:
+                item.update(status=store.FAILED, reason=exc.bucket)
+                self._count_failed_attempt(row)
+                if exc.bucket == "unavailable_drops":
+                    self.stop_reason = "daemon_unavailable"
+                row.update(status=store.FAILED, reason=exc.bucket)
+                row["provenance"]["slices"] = list(progress.values())
+                if item["attempts"] >= MAX_RETRY_ATTEMPTS:
+                    row["provenance"]["retry_exhausted"] = True
+                return save_pending(exc.bucket, store.FAILED)
+            except Exception as exc:
+                log.warning("Gap fill transcription failed: %s", type(exc).__name__)
+                item.update(status=store.FAILED, reason=type(exc).__name__)
+                self._count_failed_attempt(row)
+                row.update(status=store.FAILED, reason=type(exc).__name__)
+                row["provenance"]["slices"] = list(progress.values())
+                if item["attempts"] >= MAX_RETRY_ATTEMPTS:
+                    row["provenance"]["retry_exhausted"] = True
+                return save_pending(type(exc).__name__, store.FAILED)
+
+            text = text.strip()
+            if len(text) > store.MAX_TEXT_CHARS:
+                item.update(status=store.FAILED, reason="text_capacity", text="")
+                row["provenance"]["retry_exhausted"] = True
+                return save_pending("text_capacity", store.FAILED)
+            item.update(
+                status=store.FILLED if text else store.EMPTY,
+                text=text,
+                reason=None,
+            )
+            run_samples += len(audio)
+            row["provenance"]["slices"] = list(progress.values())
+            save_pending("slice_pending")
+            if self.progress is not None:
+                self.progress("Recovered one saved speech slice")
+
+        all_slices_complete = all(
+            progress.get(key, {}).get("status") in (store.FILLED, store.EMPTY)
+            for key, _, _, _ in plans
+        )
+        if not all_slices_complete:
+            return save_pending("interval_cap")
+        completed_samples = sum(
+            len(audio)
+            for key, _, _, audio in plans
+            if progress[key].get("status") in (store.FILLED, store.EMPTY)
+        )
+        texts = [
+            progress[key]["text"]
+            for key, _, _, _ in plans
+            if progress[key].get("status") == store.FILLED and progress[key].get("text")
+        ]
+        combined_text = " ".join(texts)
+        if len(combined_text) > store.MAX_TEXT_CHARS:
+            row.update(
+                status=store.FAILED,
+                reason="text_capacity",
+                text="",
+                audio_seconds=round(completed_samples / STT_RATE, 3),
+                truncated_seconds=0.0,
+            )
+            row["provenance"]["retry_exhausted"] = True
+            row["provenance"]["slices"] = list(progress.values())
+            return row
+        row.update(
+            status=store.FILLED if combined_text else store.EMPTY,
+            reason=None,
+            text=combined_text,
+            audio_seconds=round(completed_samples / STT_RATE, 3),
+            truncated_seconds=round(max(0.0, total - completed_samples / STT_RATE), 3),
+        )
+        row["provenance"]["slices"] = list(progress.values())
+        incomplete = _incomplete_audio(gap)
+        if incomplete is not None:
+            row["incomplete_audio"] = incomplete
+        return row
+
+    def _count_failed_attempt(self, row: dict) -> None:
+        attempts = row["provenance"].get("retry_attempts", 0)
+        if type(attempts) is not int or attempts < 0:
+            attempts = 0
+        row["provenance"]["retry_attempts"] = attempts + 1
 
     def run(self) -> GapFillOutcome:
         audio_map = build_turn_audio_map(self.session)
@@ -307,11 +518,7 @@ class _Run:
             for r in store.load_rows(self.session) or []
             if r["gaps_sha256"] == gaps_sha
         }
-        todo = [
-            (key, gap)
-            for key, gap in gaps
-            if rows.get(key, {}).get("status") not in store.TERMINAL
-        ]
+        todo = [(key, gap) for key, gap in gaps if _needs_retry(rows.get(key))]
         attempts = 0
         for key, gap in todo:
             prior = rows.get(key, {})
@@ -321,12 +528,16 @@ class _Run:
             if (
                 prior.get("status") == store.FAILED
                 and prior_attempts >= MAX_RETRY_ATTEMPTS
+                and not prior.get("provenance", {}).get("slices")
             ):
                 continue
             try:
                 reason = _skip_reason(gap)
                 if reason is not None:
                     row = _row(gap, gaps_sha, store.SKIPPED, reason=reason)
+                    incomplete = _incomplete_audio(gap)
+                    if incomplete is not None:
+                        row["incomplete_audio"] = incomplete
                 elif self._halted():
                     row = _row(
                         gap, gaps_sha, store.NOT_ATTEMPTED, reason=self.stop_reason
@@ -342,7 +553,14 @@ class _Run:
                             "Re-transcribing skipped audio "
                             f"({attempts} of {min(len(todo), self.max_intervals)})"
                         )
-                    row = self._transcribe_gap(audio_map, gap, gaps_sha)
+
+                    def save_progress(saved_row: dict, interval_key=key) -> None:
+                        rows[interval_key] = saved_row
+                        self._persist([rows[k] for k, _ in gaps if k in rows])
+
+                    row = self._transcribe_gap(
+                        audio_map, gap, gaps_sha, prior, save_progress
+                    )
             except Exception as exc:
                 # Content-free: the class name, never the message.
                 log.warning("Gap fill window failed: %s", type(exc).__name__)
@@ -361,9 +579,21 @@ class _Run:
                     interval_id=key,
                 )
             if row["status"] == store.FAILED:
-                attempts_used = prior_attempts + 1
-                row["provenance"]["retry_attempts"] = attempts_used
-                if attempts_used >= MAX_RETRY_ATTEMPTS:
+                row_attempts = row["provenance"].get("retry_attempts", prior_attempts)
+                if (
+                    type(row_attempts) is not int or row_attempts <= prior_attempts
+                ) and not row["provenance"].get("retry_exhausted"):
+                    row["provenance"]["retry_attempts"] = prior_attempts + 1
+                slices = row["provenance"].get("slices", [])
+                if (
+                    slices
+                    and any(
+                        item.get("attempts", 0) >= MAX_RETRY_ATTEMPTS for item in slices
+                    )
+                ) or (
+                    not slices
+                    and row["provenance"]["retry_attempts"] >= MAX_RETRY_ATTEMPTS
+                ):
                     row["provenance"]["retry_exhausted"] = True
             elif row["status"] == store.NOT_ATTEMPTED and prior_attempts:
                 row["provenance"]["retry_attempts"] = prior_attempts
@@ -391,6 +621,7 @@ def run_gap_fill(
     clock: Callable[[], float] = time.monotonic,
     progress: Callable[[str], None] | None = None,
     cancelled: Callable[[], bool] | None = None,
+    should_yield: Callable[[], bool] | None = None,
 ) -> GapFillOutcome:
     """Re-transcribe a stopped recording's dropped windows; record each outcome.
 
@@ -418,6 +649,7 @@ def run_gap_fill(
         clock=clock,
         progress=progress,
         cancelled=cancelled,
+        should_yield=should_yield,
     ).run()
 
 
@@ -426,6 +658,7 @@ def run_after_stop_hook(
     *,
     progress: Callable[[str], None] | None = None,
     cancelled: Callable[[], bool] | None = None,
+    should_yield: Callable[[], bool] | None = None,
 ) -> GapFillOutcome | None:
     """Post-session entry point: never raises, returns None on any failure."""
     try:
@@ -436,6 +669,7 @@ def run_after_stop_hook(
             _default_transcriber(),
             progress=progress,
             cancelled=cancelled,
+            should_yield=should_yield,
         )
         filled = outcome.counts.get(store.FILLED, 0)
         if progress is not None and (outcome.calls or filled):

@@ -341,6 +341,52 @@ async def test_flush_audio_worker_timeout_without_include_ui_stays_silent() -> N
     await _batch_failure()
 
 
+async def test_stop_waits_for_pause_drain_before_closing_sources() -> None:
+    """Pause's final buffer drain must finish before Stop closes its sources."""
+    async with native_pipeline() as owner:
+        batch = owner._batch
+        recorder = owner.audio_recorder
+        original_drain = batch.pause_drain
+        drain_entered, release_drain = threading.Event(), threading.Event()
+        source_closed_during_drain = []
+
+        def held_pause_drain(mic, system, elapsed):
+            drain_entered.set()
+            assert release_drain.wait(_WAIT)
+            source_closed_during_drain.append(recorder._stream.closed)
+            original_drain(mic, system, elapsed)
+
+        with patch.object(batch, "pause_drain", side_effect=held_pause_drain):
+            owner.pause()
+            assert drain_entered.wait(_WAIT)
+            result, errors = [], []
+            stop_finished = threading.Event()
+
+            def stop_capture():
+                try:
+                    result.append(owner.stop())
+                except BaseException as error:
+                    errors.append(error)
+                finally:
+                    stop_finished.set()
+
+            stop_thread = threading.Thread(target=stop_capture, daemon=True)
+            stop_thread.start()
+            try:
+                _bounded_wait(owner._stop_event.is_set, "Stop admission")
+                assert not recorder._stream.closed
+                assert not recorder.is_durably_closed
+                assert not stop_finished.is_set()
+            finally:
+                release_drain.set()
+            stop_thread.join(_WAIT)
+
+        assert not stop_thread.is_alive()
+        assert errors == [] and result
+        assert source_closed_during_drain == [False]
+        assert recorder.is_durably_closed
+
+
 async def test_flush_audio_keyboard_interrupt_does_not_propagate_or_surface_error() -> (
     None
 ):

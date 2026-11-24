@@ -189,6 +189,7 @@ def summary_events(
     session: Path,
     *,
     source_events: list[dict] | None = None,
+    recovered_intervals=None,
 ) -> list[dict]:
     """Effective events every summary version is built from and exported with.
 
@@ -203,34 +204,53 @@ def summary_events(
         else [json.loads(line) for line in raw.splitlines() if line]
     )
     result = project_events(events, projection)
-    from scarecrow.recording_recovered_intervals import (
-        read_recording_recovered_intervals,
+    recovered = (
+        recovered_intervals
+        if recovered_intervals is not None
+        else assert_recovery_ready(session)
     )
-
-    recovered = read_recording_recovered_intervals(session)
-    if recovered.sidecar_state == "unavailable":
-        raise ValueError("recovered_audio_unavailable")
-    for interval in recovered.intervals:
+    for interval in sorted(
+        recovered.intervals, key=lambda item: (item.start_s, item.interval_id)
+    ):
         event = {
             "type": "transcript",
             "elapsed": interval.start_s,
             "text": interval.text,
             "recovered_interval_id": interval.interval_id,
         }
-        # Keep the recovered speech beside the source lines at the same time.
-        # The sidecar stays separate from transcript.jsonl and its digest.
+        # Match the Mac timeline. Equal-time source events stay before recovered
+        # speech, and recovered intervals use interval-id order.
         index = next(
             (
                 i
                 for i, existing in enumerate(result)
-                if existing.get("type") in ("transcript", "segment_boundary")
-                and isinstance(existing.get("elapsed"), (int, float))
-                and existing["elapsed"] >= interval.start_s
+                if isinstance(existing.get("elapsed"), (int, float))
+                and existing["elapsed"] > interval.start_s
             ),
             len(result),
         )
         result.insert(index, event)
+    if recovered.incomplete_audio_notice:
+        result.append(
+            {
+                "type": "note",
+                "tag": "NOTE",
+                "text": recovered.incomplete_audio_notice,
+            }
+        )
     return overlay_live_speakers(result, projection, session)
+
+
+def assert_recovery_ready(session_dir: Path | str):
+    """Return the verified speech recovery snapshot or reject partial input."""
+    from scarecrow.recording_recovered_intervals import (
+        assert_recovery_ready as read_recovery_ready,
+    )
+
+    try:
+        return read_recovery_ready(session_dir)
+    except RuntimeError as error:
+        raise ValueError(str(error)) from error
 
 
 def _admit_generation(
@@ -281,9 +301,16 @@ def _admit_generation(
     raw = _read_file_safe(transcript)
     if digest(raw) != projection["source_digest"]:
         raise ValueError("source_drift")
+    recovered = assert_recovery_ready(session)
     source_events = [json.loads(line) for line in raw.splitlines() if line]
     meeting_type = meeting_type_from_events(source_events)
-    events = summary_events(raw, projection, session, source_events=source_events)
+    events = summary_events(
+        raw,
+        projection,
+        session,
+        source_events=source_events,
+        recovered_intervals=recovered,
+    )
     n_segments = 1 + sum(e.get("type") == "segment_boundary" for e in events)
     parts = _extract_segment_events(events, n_segments)
 
@@ -346,6 +373,7 @@ def _admit_generation(
         "expected_revision": expected_revision,
         "snapshot": compact_snapshot(projection),
         **compact_events(events, projection),
+        "speech_recovery": recovered.recovery_identity,
         "job": frozen_job.to_payload(),
         "context_budget": context_budget,
         "context": context,

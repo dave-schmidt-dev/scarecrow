@@ -243,30 +243,20 @@ def test_stop_without_summary_starts_postprocessing_over_the_socket() -> None:
         path.unlink(missing_ok=True)
 
 
-def test_bridge_hello_starts_saved_gap_recovery_without_manual_command(
+def test_bridge_hello_schedules_saved_gap_recovery_without_manual_command(
     monkeypatch,
 ) -> None:
-    from types import SimpleNamespace
-
     path = bridge_socket_path(f"scarecrow-auto-gap-{time.time_ns()}.sock")
     runtime = RuntimeCoordinator()
-    candidate = threading.Event()
-    recovered: list[str | None] = []
-    monkeypatch.setattr(
-        runtime,
-        "capture",
-        SimpleNamespace(
-            session=None,
-            saved_stt_gap_recovery_candidate=lambda: "synthetic-gap-session",
-        ),
-    )
+    scheduled = threading.Event()
+    schedule_calls: list[int] = []
 
-    def recover(session_name: str | None = None) -> str:
-        recovered.append(session_name)
-        candidate.set()
-        return "resumable"
+    def schedule() -> bool:
+        schedule_calls.append(1)
+        scheduled.set()
+        return True
 
-    monkeypatch.setattr(runtime, "recover_postprocessing", recover)
+    monkeypatch.setattr(runtime, "schedule_saved_gap_recovery", schedule)
     server = NativeBridgeServer(path, runtime=runtime, idle_timeout=1.0)
     server.start()
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -285,8 +275,8 @@ def test_bridge_hello_starts_saved_gap_recovery_without_manual_command(
             )
         )
         assert recv_frame(client)["type"] == "hello_ack"
-        assert candidate.wait(1.0)
-        assert recovered == ["synthetic-gap-session"]
+        assert scheduled.wait(1.0)
+        assert schedule_calls == [1]
     finally:
         client.close()
         server.close()

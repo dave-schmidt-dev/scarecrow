@@ -283,7 +283,69 @@ def _prepare_pipeline_admission(
                 "legacy pipeline checkpoint requires explicit admission"
             )
         if prior.get("admission"):
-            return load_admission(store, recording_id, prior["admission"])
+            existing = load_admission(store, recording_id, prior["admission"])
+            from scarecrow.summarizer.generation_inputs import (
+                assert_recovery_ready,
+            )
+
+            recovered = assert_recovery_ready(session.session_dir)
+            existing_value = existing.to_dict()
+            if existing_value.get("speech_recovery") == recovered.recovery_identity:
+                return existing
+            current_doc = store.load_document(recording_id)
+            current_snapshot = store.snapshot_for_job(
+                recording_id, current_doc.revision
+            )
+            current_revision = current_snapshot.to_dict()["revision"]
+            admission_id = (
+                "summary-"
+                + digest(
+                    canonical(
+                        {
+                            "prior_admission": existing_value["admission_id"],
+                            "speech_recovery": recovered.recovery_identity,
+                            "revision": current_revision,
+                            "input_digest": current_snapshot.input_digest,
+                        }
+                    )
+                )[:32]
+            )
+            from scarecrow.summarizer.generation import admit_generation
+
+            rich = existing_value.get("rich_transcript", {})
+            pinned_job = SummaryJob.from_payload(existing_value["job"])
+            refreshed = admit_generation(
+                store,
+                recording_id,
+                current_revision,
+                pinned_job,
+                admission_id=admission_id,
+                context_budget=existing_value["context_budget"],
+                context=existing_value.get("context", ""),
+                task_guidance=existing_value.get("task_guidance", ""),
+                live_draft=existing_value.get("live_draft", ""),
+                template=existing_value.get("template"),
+                prior_context=existing_value.get("prior_context"),
+                citations=rich.get("mode") != "uncited",
+                connected_sources=rich.get("connected_sources", ()),
+                rich_context=existing_value.get("rich_context"),
+            )
+            reference = persist_admission(store, refreshed)
+            _permit.check_current()
+            completed = set(prior.get("completed", []))
+            completed.difference_update({"summarize", "review"})
+            updated = {
+                **prior,
+                "completed": sorted(completed),
+                "admission": reference,
+            }
+            updated.pop("summary_version", None)
+            updated.pop("review_version", None)
+            atomic_json(
+                checkpoint,
+                updated,
+            )
+            return refreshed
     if job is None or not job.selection.load_verified:
         raise ValueError(
             "Pinned selection is unavailable: qualified_selection_required"

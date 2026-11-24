@@ -15,6 +15,8 @@ acknowledged archive position, each with its reason) and ``bounds``:
   the whole job, the lost part being a subset the daemon did not locate.
 - ``none``: no span map reached the drop; only ``start_s``/``duration_s`` (the
   elapsed-clock estimate) exist, and no archive position is implied by them.
+- ``ranges_truncated`` and ``unlocated_truncated``: counts of extents omitted
+  by per-interval or whole-log caps; recovery must hold summaries when nonzero.
 
 ``start_s`` stays the session-clock window start. It is never an audio offset:
 capture write gaps and pauses make the elapsed clock longer than the archive.
@@ -96,6 +98,7 @@ class DroppedIntervalLog:
                     "ranges": [],
                     "ranges_truncated": 0,
                     "unlocated": [],
+                    "unlocated_truncated": 0,
                 }
                 self._add_locations(item, ranges, unlocated)
                 self._intervals.append(item)
@@ -107,16 +110,18 @@ class DroppedIntervalLog:
     ) -> None:
         """Append located/unlocated extents to ``item`` within the bounds.
 
-        Caller holds the lock. The per-interval and whole-log caps keep the
-        sidecar under the atomic writer's size limit; ranges past a cap are
-        counted in ``ranges_truncated`` rather than silently dropped.
+        Caller holds the lock. Per-interval and whole-log caps keep the
+        sidecar under the atomic writer's size limit. Every omitted extent is
+        counted so recovery can fail closed rather than silently lose it.
         """
         held = sum(len(i["ranges"]) for i in self._intervals if i is not item)
         joined = join_ranges(item["ranges"], ranges)
         keep = max(0, min(MAX_RANGES, MAX_TOTAL_RANGES - held))
         item["ranges_truncated"] += max(0, len(joined) - keep)
         item["ranges"] = joined[:keep]
-        item["unlocated"] = (item["unlocated"] + unlocated)[:MAX_UNLOCATED]
+        unlocated_extents = item["unlocated"] + unlocated
+        item["unlocated_truncated"] += max(0, len(unlocated_extents) - MAX_UNLOCATED)
+        item["unlocated"] = unlocated_extents[:MAX_UNLOCATED]
 
     def snapshot(self) -> tuple[tuple[dict, ...], int]:
         """Return copies of the intervals and the count that did not fit."""
