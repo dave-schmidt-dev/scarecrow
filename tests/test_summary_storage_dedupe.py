@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
+
+import pytest
 
 from scarecrow.summarizer.generation import admit_generation, generate_summary_version
 from scarecrow.summarizer.requests import RequestJournal, canonical
@@ -32,6 +35,298 @@ def test_journal_binds_the_admission_by_digest_only(tmp_path):
     # input.json is the single full copy, and the bundle still verifies.
     assert (bundle / "input.json").read_bytes() == canonical(admission.to_dict())
     assert read_summary_version(session, "v1").version_id == "v1"
+
+
+def test_summary_admission_rejects_pending_archived_gaps(tmp_path, monkeypatch):
+    store, _session, job = synthetic(tmp_path)
+
+    def pending(_session_dir):
+        raise ValueError("speech_recovery_pending")
+
+    monkeypatch.setattr(
+        "scarecrow.summarizer.generation_inputs.assert_recovery_ready", pending
+    )
+    with pytest.raises(ValueError, match="speech_recovery_pending"):
+        admit_generation(
+            store, "synthetic", 0, job, admission_id="pending", context_budget=4096
+        )
+
+
+def test_summary_admission_freezes_recovered_text_and_incomplete_notice(
+    tmp_path, monkeypatch
+):
+    from scarecrow.summarizer.stored_snapshot import (
+        admission_events,
+        admission_prompts,
+    )
+
+    store, _session, job = synthetic(tmp_path)
+    recovery = SimpleNamespace(
+        sidecar_state="present",
+        recovery_pending=False,
+        recovery_identity={
+            "manifest_sha256": "a" * 64,
+            "state": "present",
+            "sha256": "b" * 64,
+        },
+        incomplete_audio_notice=(
+            "Some speech could not be recovered because source audio is unavailable."
+        ),
+        intervals=(
+            SimpleNamespace(
+                interval_id="gap-1",
+                start_s=1.0,
+                text="synthetic recovered speech",
+            ),
+        ),
+    )
+    monkeypatch.setattr(
+        "scarecrow.summarizer.generation_inputs.assert_recovery_ready",
+        lambda _session_dir: recovery,
+    )
+
+    admission = admit_generation(
+        store, "synthetic", 0, job, admission_id="recovered", context_budget=4096
+    )
+    value = admission.to_dict()
+    events = admission_events(value)
+    assert value["speech_recovery"] == recovery.recovery_identity
+    assert (
+        sum(event.get("text") == "synthetic recovered speech" for event in events) == 1
+    )
+    assert any(
+        event.get("tag") == "NOTE"
+        and event.get("text") == recovery.incomplete_audio_notice
+        for event in events
+    )
+    assert recovery.incomplete_audio_notice in admission_prompts(value)[0]["user"]
+
+
+def test_equal_time_recovered_speech_matches_native_timeline_order(
+    tmp_path, monkeypatch
+):
+    from scarecrow.summarizer.generation import summary_events
+
+    store, session, _job = synthetic(tmp_path)
+    source_events = [
+        {
+            "type": "transcript",
+            "text": "source at five",
+            "source": "sys",
+            "elapsed": 5.0,
+        },
+        {
+            "type": "note",
+            "tag": "TASK",
+            "text": "task at five",
+            "elapsed": 5.0,
+        },
+        {
+            "type": "transcript",
+            "text": "source at six",
+            "source": "sys",
+            "elapsed": 6.0,
+        },
+    ]
+    raw = b"".join(canonical(event) + b"\n" for event in source_events)
+    (session / "transcript.jsonl").write_bytes(raw)
+    projection = store.snapshot_for_job("synthetic", 0).to_dict()
+    recovery = SimpleNamespace(
+        incomplete_audio_notice=None,
+        intervals=(
+            SimpleNamespace(
+                interval_id="gap-z",
+                start_s=5.0,
+                text="recovered z",
+            ),
+            SimpleNamespace(
+                interval_id="gap-a",
+                start_s=5.0,
+                text="recovered a",
+            ),
+            SimpleNamespace(
+                interval_id="gap-mid",
+                start_s=5.5,
+                text="recovered mid",
+            ),
+        ),
+    )
+    monkeypatch.setattr(
+        "scarecrow.summarizer.generation_inputs.assert_recovery_ready",
+        lambda _session_dir: recovery,
+    )
+
+    merged = summary_events(raw, projection, session, source_events=source_events)
+
+    timeline = [
+        event.get("recovered_interval_id", event.get("text")) for event in merged
+    ]
+    assert timeline == [
+        "source at five",
+        "task at five",
+        "gap-a",
+        "gap-z",
+        "gap-mid",
+        "source at six",
+    ]
+
+
+@pytest.mark.parametrize(
+    "completed",
+    [
+        ["diarize", "speaker_review"],
+        ["diarize", "speaker_review", "summarize", "review"],
+    ],
+)
+def test_pipeline_refreshes_admission_after_recovery(tmp_path, monkeypatch, completed):
+    from scarecrow.native_runtime.summary_admission import prepare_pipeline_admission
+    from scarecrow.session_layout import NATIVE_PIPELINE, SUMMARY_VERSIONS
+    from scarecrow.summarizer.stored_snapshot import admission_events
+
+    store, session, job = synthetic(tmp_path)
+    old_recovery = SimpleNamespace(
+        sidecar_state="present",
+        recovery_pending=False,
+        recovery_identity={
+            "manifest_sha256": "a" * 64,
+            "state": "present",
+            "sha256": "b" * 64,
+        },
+        incomplete_audio_notice=None,
+        intervals=(),
+    )
+    current_recovery = SimpleNamespace(
+        sidecar_state="present",
+        recovery_pending=False,
+        recovery_identity={
+            "manifest_sha256": "a" * 64,
+            "state": "present",
+            "sha256": "c" * 64,
+        },
+        incomplete_audio_notice=None,
+        intervals=(
+            SimpleNamespace(
+                interval_id="gap-2",
+                start_s=2.0,
+                text="newly recovered speech",
+            ),
+        ),
+    )
+    current = [old_recovery]
+    monkeypatch.setattr(
+        "scarecrow.summarizer.generation_inputs.assert_recovery_ready",
+        lambda _session_dir: current[0],
+    )
+    session_ref = SimpleNamespace(session_dir=session)
+
+    first = prepare_pipeline_admission(store, session_ref, job, context_budget=4096)
+    checkpoint_path = NATIVE_PIPELINE.at(session)
+    checkpoint = json.loads(checkpoint_path.read_text())
+    checkpoint["completed"] = completed
+    old_bundle = SUMMARY_VERSIONS.at(session) / "old-summary"
+    old_bundle.mkdir(parents=True)
+    old_summary = old_bundle / "summary.md"
+    old_summary.write_text("previously published summary")
+    if "summarize" in completed:
+        old_reference = {
+            "version_id": "old-summary",
+            "manifest_digest": "a" * 64,
+            "summary_digest": "b" * 64,
+        }
+        checkpoint["summary_version"] = old_reference
+        checkpoint["review_version"] = old_reference
+    checkpoint_path.write_text(json.dumps(checkpoint))
+    stale_checkpoint = checkpoint_path.read_bytes()
+    doc = store.load_document("synthetic")
+    entry = doc.entries[0]
+    store.apply_edits(
+        "synthetic",
+        edits=[
+            {
+                "entry_id": entry.entry_id,
+                "expected_digest": entry.source_digest,
+                "text": "owner correction after speaker review",
+            }
+        ],
+        mutation_id="post-review-correction",
+        expected_revision=doc.revision,
+        expected_source_sha256=doc.source_sha256,
+    )
+    current[0] = current_recovery
+
+    refreshed = prepare_pipeline_admission(store, session_ref, job, context_budget=4096)
+    refreshed_checkpoint = json.loads(checkpoint_path.read_text())
+    assert refreshed.to_dict()["admission_id"] != first.to_dict()["admission_id"]
+    assert refreshed.to_dict()["expected_revision"] == doc.revision + 1
+    assert "newly recovered speech" in {
+        event.get("text") for event in admission_events(refreshed.to_dict())
+    }
+    assert "owner correction after speaker review" in {
+        event.get("text") for event in admission_events(refreshed.to_dict())
+    }
+    assert (
+        refreshed_checkpoint["admission"]["admission_id"]
+        == refreshed.to_dict()["admission_id"]
+    )
+    assert refreshed_checkpoint["completed"] == ["diarize", "speaker_review"]
+    assert old_summary.read_text() == "previously published summary"
+    assert "summary_version" not in refreshed_checkpoint
+    assert "review_version" not in refreshed_checkpoint
+
+    checkpoint_path.write_bytes(stale_checkpoint)
+    retried = prepare_pipeline_admission(store, session_ref, job, context_budget=4096)
+    assert retried.to_dict()["admission_id"] == refreshed.to_dict()["admission_id"]
+
+
+def test_generation_rejects_an_admission_with_stale_recovery_input(
+    tmp_path, monkeypatch
+):
+    store, session, job = synthetic(tmp_path)
+    admitted_recovery = SimpleNamespace(
+        recovery_identity={
+            "manifest_sha256": "a" * 64,
+            "state": "present",
+            "sha256": "b" * 64,
+        },
+        incomplete_audio_notice=None,
+        intervals=(),
+    )
+    monkeypatch.setattr(
+        "scarecrow.summarizer.generation_inputs.assert_recovery_ready",
+        lambda _session_dir: admitted_recovery,
+    )
+    admission = admit_generation(
+        store, "synthetic", 0, job, admission_id="stale", context_budget=4096
+    )
+    current_recovery = SimpleNamespace(
+        recovery_identity={
+            "manifest_sha256": "a" * 64,
+            "state": "present",
+            "sha256": "c" * 64,
+        },
+        incomplete_audio_notice=None,
+        intervals=(),
+    )
+    monkeypatch.setattr(
+        "scarecrow.summarizer.generation.assert_recovery_ready",
+        lambda _session_dir: current_recovery,
+    )
+    owner = ExistingOwner(FakeCompletion())
+
+    with pytest.raises(ValueError, match="speech_recovery_changed"):
+        generate_summary_version(store, admission, owner=owner)
+
+    def pending(_session_dir):
+        raise ValueError("speech_recovery_pending")
+
+    monkeypatch.setattr(
+        "scarecrow.summarizer.generation.assert_recovery_ready", pending
+    )
+    with pytest.raises(ValueError, match="speech_recovery_pending"):
+        generate_summary_version(store, admission, owner=owner)
+
+    assert owner.jobs == [] and owner.llm.calls == []
+    assert not (session / "summary_requests").exists()
 
 
 _WORDS = [

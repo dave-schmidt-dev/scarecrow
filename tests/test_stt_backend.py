@@ -22,6 +22,7 @@ Taxonomy under test:
 from __future__ import annotations
 
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import MagicMock, patch
 
@@ -31,6 +32,7 @@ import pytest
 from scarecrow import transcriber as transcriber_module
 from scarecrow.config import Config
 from scarecrow.transcriber import Transcriber, TranscriberBindings
+from tests.native_pipeline_harness import native_pipeline
 
 # The re-exported typed errors live on the real client module (imported
 # unconditionally by transcriber.py). Reference them from there so patches
@@ -482,3 +484,62 @@ def test_busy_skip_is_counted_as_lost_audio() -> None:
         )
     assert result == ""
     assert losses == [("sys", "busy_skips", 16000)]
+
+
+async def test_archive_writer_keeps_recording_during_retry_backoff() -> None:
+    """A stalled STT retry must not pause the independent audio writer."""
+    retry_waiting = threading.Event()
+    release_retry = threading.Event()
+    attempts = 0
+
+    def stt_rpc(_audio, **_kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise client.Timeout("synthetic worker timeout")
+        return {"text": "retry completed"}
+
+    def hold_backoff(_seconds):
+        retry_waiting.set()
+        assert release_retry.wait(10)
+
+    async with native_pipeline(raw_only=True) as owner:
+        recorder = owner.audio_recorder
+        stream = recorder._stream
+        batch = owner._batch
+        with (
+            patch.object(client, "stt_pcm", side_effect=stt_rpc),
+            patch("scarecrow.transcriber.time.sleep", side_effect=hold_backoff),
+        ):
+            for _ in range(5):
+                stream.feed(np.full((4800, 1), 5000, dtype=np.int16))
+
+            def written_frames():
+                with recorder._progress_lock:
+                    return recorder._write_count
+
+            deadline = time.monotonic() + 5
+            while written_frames() < 5 and time.monotonic() < deadline:
+                threading.Event().wait(0.01)
+            assert written_frames() >= 5
+            drained = recorder.drain_buffer_with_spans()
+            assert drained is not None and len(drained.audio) > 0
+            assert batch.submit("mic", drained.audio, 1, drained.span_map)
+            assert retry_waiting.wait(5)
+
+            writes_before_retry_audio = written_frames()
+            for _ in range(3):
+                stream.feed(np.full((4800, 1), 5000, dtype=np.int16))
+
+            deadline = time.monotonic() + 5
+            while (
+                written_frames() < writes_before_retry_audio + 3
+                and time.monotonic() < deadline
+            ):
+                threading.Event().wait(0.01)
+            assert written_frames() >= writes_before_retry_audio + 3
+
+            release_retry.set()
+            future = batch.snapshot.pending_futures[0]
+            assert "retry completed" in str(future.result(timeout=5))
+            owner.stop()

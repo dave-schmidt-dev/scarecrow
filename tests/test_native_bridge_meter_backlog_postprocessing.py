@@ -243,6 +243,47 @@ def test_stop_without_summary_starts_postprocessing_over_the_socket() -> None:
         path.unlink(missing_ok=True)
 
 
+def test_bridge_hello_schedules_saved_gap_recovery_without_manual_command(
+    monkeypatch,
+) -> None:
+    path = bridge_socket_path(f"scarecrow-auto-gap-{time.time_ns()}.sock")
+    runtime = RuntimeCoordinator()
+    scheduled = threading.Event()
+    schedule_calls: list[int] = []
+
+    def schedule() -> bool:
+        schedule_calls.append(1)
+        scheduled.set()
+        return True
+
+    monkeypatch.setattr(runtime, "schedule_saved_gap_recovery", schedule)
+    server = NativeBridgeServer(path, runtime=runtime, idle_timeout=1.0)
+    server.start()
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    client.settimeout(2.0)
+    client.connect(str(path))
+    try:
+        client.sendall(
+            encode_frame(
+                {
+                    "protocol": BRIDGE_PROTOCOL,
+                    "versions": [BRIDGE_VERSION],
+                    "type": "hello",
+                }
+            )
+        )
+        assert recv_frame(client)["type"] == "hello_ack"
+        assert scheduled.wait(1.0)
+        assert schedule_calls == [1]
+    finally:
+        client.close()
+        server.close()
+        thread.join(timeout=1.0)
+        path.unlink(missing_ok=True)
+
+
 def test_reconnect_replays_one_unresolved_request_without_buffer_duplicate(
     tmp_path: Path,
 ) -> None:

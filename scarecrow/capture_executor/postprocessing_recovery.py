@@ -11,20 +11,12 @@ from scarecrow.session import Session, durable_wav_capture_layout, read_active_m
 from scarecrow.session.wav_salvage import salvage_interrupted_wavs
 from scarecrow.session_layout import NATIVE_PIPELINE, NATIVE_PROCESSING_CONTROL
 
-
-def _summary_source_pin_status(marker) -> tuple[bool, bool]:
-    """Return pin presence and parse validity without inspecting asset bytes."""
-    if not isinstance(marker, dict) or marker.get("owner") != "local-capture":
-        return False, False
-    if "summary_job" not in marker:
-        return False, False
-    try:
-        from scarecrow.summarizer.backends import SummaryJob
-
-        SummaryJob.from_payload(marker["summary_job"])
-    except (KeyError, TypeError, ValueError):
-        return True, False
-    return True, True
+from .gap_recovery import (
+    is_saved_gap_capture,
+)
+from .gap_recovery import (
+    summary_source_pin_status as _summary_source_pin_status,
+)
 
 
 class PostprocessingRecoveryMixin:
@@ -68,6 +60,7 @@ class PostprocessingRecoveryMixin:
                 or control_exists
                 or decisions_exist
                 or summary_pin_present
+                or is_saved_gap_capture(child, marker)
             )
             if marker is None:
                 if not protected_evidence:
@@ -170,7 +163,12 @@ class PostprocessingRecoveryMixin:
                     )
                     return "protected"
                 candidate_markers[child] = marker
-                if checkpoint_exists or control_exists or pending_summary_pin:
+                if (
+                    checkpoint_exists
+                    or control_exists
+                    or pending_summary_pin
+                    or is_saved_gap_capture(child, marker)
+                ):
                     pipeline_candidates.append(child)
                 elif decisions_exist:
                     decision_only_candidates.append(child)

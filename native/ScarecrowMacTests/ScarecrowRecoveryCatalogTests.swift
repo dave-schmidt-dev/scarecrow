@@ -93,6 +93,22 @@ final class ScarecrowRecoveryCatalogTests: XCTestCase {
         XCTAssertTrue(nativeRow.enabledActions.contains(.recover))
     }
 
+    func testLiveSpeakerOrSummaryDecisionShowsAwaitingDecision() throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let session = root.appendingPathComponent("2026-11-23_11-47-00")
+        try FileManager.default.createDirectory(at: session, withIntermediateDirectories: true)
+        try writeLegacyEvidence(to: session)
+        try write(
+            #"{"owner":"local-capture","phase":"awaiting-decision","pid":\#(ProcessInfo.processInfo.processIdentifier)}"#,
+            to: session.appendingPathComponent(".active"))
+
+        let row = try XCTUnwrap(ScarecrowMacRecordingCatalog(recordingsDirectory: root).load().first)
+        XCTAssertEqual(row.processingState, .awaitingDecision)
+        XCTAssertEqual(row.recoveryDisposition, .unavailable(
+            reason: "This recording is still active. Stop it from Capture before recovery."))
+    }
+
     func testPinnedRecordedNativeSessionWithBoundDecisionJournalCanResume() throws {
         let root = try makeRoot()
         defer { try? FileManager.default.removeItem(at: root) }

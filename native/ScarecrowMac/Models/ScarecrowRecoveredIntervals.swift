@@ -59,6 +59,42 @@ public struct ScarecrowRecoveredInterval: Identifiable, Equatable, Sendable {
     }
 }
 
+enum ScarecrowTranscriptTimelineItem: Identifiable {
+    case entry(ScarecrowRecordingEntry)
+    case recovered(ScarecrowRecoveredInterval)
+
+    var id: String {
+        switch self {
+        case .entry(let entry): "entry:\(entry.id)"
+        case .recovered(let interval): "recovered:\(interval.intervalID)"
+        }
+    }
+
+    private var elapsed: Double {
+        switch self {
+        case .entry(let entry): entry.elapsed
+        case .recovered(let interval): interval.startSeconds
+        }
+    }
+
+    static func merge(
+        entries: [ScarecrowRecordingEntry],
+        recovered: [ScarecrowRecoveredInterval]
+    ) -> [Self] {
+        var timeline = entries.map(Self.entry)
+        for interval in recovered.sorted(by: {
+            if $0.startSeconds != $1.startSeconds { return $0.startSeconds < $1.startSeconds }
+            return $0.intervalID < $1.intervalID
+        }) {
+            let insertionIndex = timeline.firstIndex { item in
+                item.elapsed > interval.startSeconds
+            } ?? timeline.endIndex
+            timeline.insert(.recovered(interval), at: insertionIndex)
+        }
+        return timeline
+    }
+}
+
 struct ScarecrowRecoveredIntervalsPage: Equatable {
     let identity: ScarecrowRecoveredIntervalsIdentity
     let intervals: [ScarecrowRecoveredInterval]

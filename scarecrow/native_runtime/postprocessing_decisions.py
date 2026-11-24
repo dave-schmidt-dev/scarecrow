@@ -38,6 +38,14 @@ from .audio_compaction_trigger import (
 class PostprocessingDecisionsMixin:
     """Post-processing resumption and speaker/summary/task decision requests."""
 
+    def schedule_saved_gap_recovery(self) -> bool:
+        """Queue stale saved-gap sessions outside the capture command path."""
+        from scarecrow.native_runtime.recording_repair_scheduler import (
+            schedule_saved_gap_recovery,
+        )
+
+        return schedule_saved_gap_recovery(self)
+
     def start_pending_postprocessing(self) -> bool:
         """Start the prepared worker after the durable Stop response is queued."""
         with self._lock:
@@ -63,53 +71,61 @@ class PostprocessingDecisionsMixin:
             recording_address: str | None = None,
             review_timed_out: bool = False,
         ) -> None:
-            steps = getattr(self.capture, "processing_steps", None)
-            reason = NOT_NEEDED
-            if (
-                fresh
-                and success
-                and not discarded
-                and not processing_skipped
-                and not review_timed_out
-                and isinstance(recording_address, str)
-                and recording_address
-            ):
-                reason = compact_finished_recording(self, recording_address, steps)
-            if steps is not None:
-                if reason is None:
-                    steps.done(ProcessingStepName.COMPRESS)
-                else:
-                    steps.skip(ProcessingStepName.COMPRESS, detail=reason)
-                steps.close()
-            with self._lock:
-                if success:
-                    self._transition(
-                        RuntimeState.DISCARDED if discarded else RuntimeState.STOPPED
-                    )
-                elif (
-                    session is not None
-                    and session
-                    is getattr(self.capture, "_import_processing_session", None)
-                    and not self.capture.post_processing_pending
+            try:
+                steps = getattr(self.capture, "processing_steps", None)
+                reason = NOT_NEEDED
+                if (
+                    fresh
+                    and success
+                    and not discarded
+                    and not processing_skipped
+                    and not review_timed_out
+                    and isinstance(recording_address, str)
+                    and recording_address
                 ):
-                    self._transition(RuntimeState.STOPPED)
-            self._emit(
-                EventName.PIPELINE_FINISHED,
-                success=success,
-                error=error,
-                summary_skipped=summary_skipped,
-                processing_skipped=processing_skipped,
-                discarded=discarded,
-                recording_address=recording_address,
-                review_timed_out=review_timed_out,
-            )
-            if success:
+                    reason = compact_finished_recording(self, recording_address, steps)
+                if steps is not None:
+                    if reason is None:
+                        steps.done(ProcessingStepName.COMPRESS)
+                    else:
+                        steps.skip(ProcessingStepName.COMPRESS, detail=reason)
+                    steps.close()
+                with self._lock:
+                    if success:
+                        self._transition(
+                            RuntimeState.DISCARDED
+                            if discarded
+                            else RuntimeState.STOPPED
+                        )
+                    elif (
+                        session is not None
+                        and session
+                        is getattr(self.capture, "_import_processing_session", None)
+                        and not self.capture.post_processing_pending
+                    ):
+                        self._transition(RuntimeState.STOPPED)
                 self._emit(
-                    EventName.LIFECYCLE,
-                    action="discarded" if discarded else "stopped",
+                    EventName.PIPELINE_FINISHED,
+                    success=success,
+                    error=error,
+                    summary_skipped=summary_skipped,
+                    processing_skipped=processing_skipped,
+                    discarded=discarded,
+                    recording_address=recording_address,
+                    review_timed_out=review_timed_out,
                 )
-                if not discarded:
-                    schedule_compaction_resume(self)
+                if success:
+                    self._emit(
+                        EventName.LIFECYCLE,
+                        action="discarded" if discarded else "stopped",
+                    )
+                    if not discarded:
+                        schedule_compaction_resume(self)
+            finally:
+                observer = getattr(self, "_saved_gap_repair_completion_observer", None)
+                notify = getattr(observer, "notify", None)
+                if callable(notify):
+                    notify(success)
 
         return bool(begin(complete))
 

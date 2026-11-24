@@ -5,12 +5,13 @@ from __future__ import annotations
 import math
 import threading
 import time
+from concurrent.futures import TimeoutError as FuturesTimeoutError
 from pathlib import Path
 
 from scarecrow.aec_capture import EchoCancelledCapture
 from scarecrow.aec_capture.components import AECTerminalError
 from scarecrow.batch_jobs.dropped_intervals import write_sidecar
-from scarecrow.batching import BatchCoordinator
+from scarecrow.batching import BatchCoordinator, BatchTerminalError
 from scarecrow.recorder import AudioRecorder
 from scarecrow.recording_document import DocumentValidationError
 from scarecrow.sys_audio import SystemAudioCapture
@@ -317,27 +318,58 @@ class TeardownMixin:
             batch.shutdown(wait=True)
         self._check_terminal_commit()
 
-    def _write_stt_gaps(self, session, batch) -> None:
+    def _write_stt_gaps(self, session, batch) -> bool:
         """Leave ``stt_gaps.json`` where live STT dropped audio; never fail Stop.
 
         Runs before finalize so the sidecar moves with a renamed session.
         """
         if batch is None:
-            return
+            return False
         try:
             intervals, truncated = getattr(batch.snapshot, "dropped", ((), 0))
             if not intervals and not truncated:
-                return
+                return False
             seconds = write_sidecar(session.session_dir, intervals, truncated)
         except Exception:
             log.exception("Could not record dropped transcription intervals")
-            return
+            return False
         count = len(intervals) + truncated
         self._runtime_status(
             f"Live transcription skipped {count} "
             f"stretch{'es' if count != 1 else ''} of audio ({seconds:.0f} s)",
             warning=True,
         )
+        return any(
+            isinstance(item, dict)
+            and item.get("bucket") == "pending_stt"
+            and item.get("ranges")
+            for item in intervals
+        )
+
+    def _durable_pending_stt_handoff(self, error, session, batch) -> bool:
+        """Accept a timed-out worker only after its exact audio range is saved."""
+        if not isinstance(error, BatchTerminalError):
+            return False
+        outcome = error.outcome
+        if not outcome.deadline_exceeded or not any(
+            isinstance(item, FuturesTimeoutError) for item in outcome.errors
+        ):
+            return False
+        resources = outcome.resources
+        if resources is None:
+            return False
+        pending = list(resources.futures) + [
+            item[0] for item in outcome.final_jobs if item
+        ]
+        if not any(not future.done() for future in pending):
+            return False
+        if not self._write_stt_gaps(session, batch):
+            return False
+        self._runtime_status(
+            "Speech worker timed out; saved audio is queued for automatic repair",
+            warning=True,
+        )
+        return True
 
     def _stop_locked(
         self, session, batch, mic, system, elapsed: int, deadline=None
@@ -347,7 +379,28 @@ class TeardownMixin:
         # post-processing begins; end() never writes summary.md.
         self._end_live_summary()
         self._teardown_sources(deadline, retire=False)
-        self._terminate_batch(batch, mic, system, deadline, flush=True)
+        # Archive already-known STT losses before waiting for a worker that may
+        # exceed the Stop deadline. On timeout the batch adds its unresolved
+        # in-flight ranges and this second write durably hands those off too.
+        self._write_stt_gaps(session, batch)
+        try:
+            # Reserve part of the terminal budget for journaling and closing the
+            # session if a worker misses its flush deadline.
+            remaining = max(0.0, deadline - time.monotonic())
+            handoff_reserve = min(1.0, remaining * 0.25)
+            self._terminate_batch(
+                batch,
+                mic,
+                system,
+                max(time.monotonic() + 0.01, deadline - handoff_reserve),
+                flush=True,
+            )
+        except Exception as error:
+            if self._durable_pending_stt_handoff(error, session, batch):
+                pass
+            else:
+                self._write_stt_gaps(session, batch)
+                raise
         if self._transcriber is not None:
             # Actual Transcriber owns no worker; preserve the legacy injected seam.
             self._transcriber.shutdown()

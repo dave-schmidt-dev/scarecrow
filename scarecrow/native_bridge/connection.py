@@ -166,9 +166,17 @@ class ConnectionMixin:
             )
             if callable(resync):
                 resync("reconnect")
+            schedule_gap_recovery = getattr(
+                self.runtime, "schedule_saved_gap_recovery", None
+            )
             buffered_decisions = self._send_pending_events()
             self.runtime.replay_pending_decisions(skip_ids=buffered_decisions)
             self.runtime.start_pending_postprocessing()
+            if callable(schedule_gap_recovery):
+                try:
+                    schedule_gap_recovery()
+                except Exception:
+                    log.exception("Could not schedule saved speech-gap recovery")
             conn.settimeout(self.idle_timeout)
             while not self._stop.is_set():
                 try:

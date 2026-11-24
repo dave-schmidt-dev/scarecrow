@@ -420,6 +420,9 @@ class RuntimeCoordinator(
         )
 
     def shutdown(self) -> None:
+        gap_repair_scheduler = getattr(self, "_saved_gap_repair_scheduler", None)
+        if gap_repair_scheduler is not None:
+            gap_repair_scheduler.stop()
         if (
             self._archive_jobs
             or self._archive_model_child is not None

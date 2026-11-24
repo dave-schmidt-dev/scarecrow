@@ -10,6 +10,10 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 - Import a WAV, M4A or MP3 from the Mac recordings library for transcription, speaker identification and a summary.
 - Play audio from an open recording, skip 15 seconds, or click a transcript timestamp with a verified audio location.
 
+### Fixed
+
+- Stop hands timed-out speech work to saved audio when its exact range is durable. Gap replay saves each 30-second slice and its retry state, resumes after relaunch, and yields when a new capture starts. Summary generation waits until archived slices finish. Truly unarchived speech gets an explicit incomplete-audio notice; missing range capacity and oversized recovered text keep the summary blocked. Recovered speech appears once in time order in Recordings and summary input, while the original transcript journal stays unchanged.
+
 ## [4.1.0] - 2026-11-20
 
 ### Added

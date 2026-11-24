@@ -26,6 +26,7 @@ from scarecrow.session import (
 )
 from scarecrow.session_layout import NATIVE_PROCESSING_CONTROL
 
+from .gap_recovery import recover_gaps_before_summary
 from .postprocessing_recovery import PostprocessingRecoveryMixin
 from .primitives import log
 
@@ -132,20 +133,28 @@ class PostprocessingMixin(PostprocessingRecoveryMixin):
                 admission_error = None
                 job_for_run = job
                 capture_selection = None
-                from scarecrow.pipeline import (
-                    NativePipelineControlRequestedError,
-                    NativePipelineIncompleteError,
-                    run_native_post_session_pipeline,
-                )
-
-                # Inert until the native path is known; the legacy branch
-                # reports no steps.
                 self.processing_steps = None
-                steps = ProcessingSteps()
+                steps: ProcessingSteps | None = None
+                control_error_types: tuple[type[Exception], ...] = ()
                 step_error: BaseException | None = None
                 step_stopped = False
                 try:
+                    from scarecrow.pipeline import (
+                        NativePipelineControlRequestedError,
+                        NativePipelineIncompleteError,
+                        run_native_post_session_pipeline,
+                    )
+
+                    control_error_types = (NativePipelineControlRequestedError,)
+                    # Inert until the native path is known; the legacy branch
+                    # reports no steps.
+                    steps = ProcessingSteps()
                     if not imported:
+                        recover_gaps_before_summary(
+                            session,
+                            runtime.emit_status,
+                            lambda: self.processing_control() is not None,
+                        )
                         try:
                             from scarecrow.session.archive_asset_sealing import (
                                 seal_closed_audio_assets,
@@ -292,6 +301,8 @@ class PostprocessingMixin(PostprocessingRecoveryMixin):
                     )
                     summary_skipped = bool(getattr(result, "skipped", False))
                     review_timed_out = bool(getattr(result, "review_timed_out", False))
+                    # Keep the idempotent control hook for sessions without
+                    # saved gap manifests and after pre-admission repair.
                     from scarecrow.gap_fill_job import run_after_stop_hook
 
                     # File imports have already transcribed the immutable audio.
@@ -330,7 +341,7 @@ class PostprocessingMixin(PostprocessingRecoveryMixin):
                         # The quick stop has been honored; any later run of
                         # this owner is a deliberate full pipeline.
                         self.skip_summary = False
-                except NativePipelineControlRequestedError as control:
+                except control_error_types as control:
                     step_error = control
                     try:
                         self.finish_processing_control(control.action)
@@ -372,11 +383,12 @@ class PostprocessingMixin(PostprocessingRecoveryMixin):
                         )
                 finally:
                     # Every step ends terminal before pipeline_finished.
-                    hold = success and not (
-                        discarded or processing_skipped or review_timed_out
-                    )
-                    held_steps = (Step.COMPRESS,) if hold else ()
-                    steps.close(step_error, stopped=step_stopped, hold=held_steps)
+                    if steps is not None:
+                        hold = success and not (
+                            discarded or processing_skipped or review_timed_out
+                        )
+                        held_steps = (Step.COMPRESS,) if hold else ()
+                        steps.close(step_error, stopped=step_stopped, hold=held_steps)
                     with self._lock:
                         self._pipeline_thread = None
                         retry = self._pipeline_retry_requested and not success
@@ -395,7 +407,8 @@ class PostprocessingMixin(PostprocessingRecoveryMixin):
                             ),
                         )
                     finally:
-                        steps.close()
+                        if steps is not None:
+                            steps.close()
                         self.processing_steps = None
                     if retry:
                         self.begin_postprocessing(on_complete)

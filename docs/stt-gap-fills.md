@@ -11,7 +11,10 @@ sidecar. The transcript is never rewritten.
 - `transcript.jsonl` bytes are bound by digest (summary admissions, archive
   turn spans, the recording document). The job never opens it for writing, so
   none of those bindings can change.
-- Stop must not wait on the speech daemon and must not fail because of it.
+- Stop reserves time to close the recording. If a speech worker misses its
+  flush deadline, Stop succeeds only after its exact archived range is saved
+  for automatic repair. If the range cannot be proven and saved, Stop remains
+  quarantined instead of claiming success.
 - The after-Stop job can only use calls the runtime already makes. It reuses the
   batch transcription path (`Transcriber`, which calls the speech-stack daemon
   client) and adds no runtime command, event or processing step, so the wire
@@ -19,13 +22,22 @@ sidecar. The transcript is never rewritten.
 
 ## Where it runs
 
-`scarecrow/gap_fill_job.py::run_after_stop_hook` is called once from the
-native post-session worker (`capture_executor/postprocessing.py`), after the
-pipeline succeeds and before the publish step. By then the archive journal is
-drained and the recording folder has its final name. It never raises: any error
-is logged and the pipeline continues. Skip or discard requests stop it between
-daemon calls. One requested (or escalated) during the gap fill is then applied
-instead of publishing. One already pending before it keeps its earlier handling.
+`scarecrow/gap_fill_job.py::run_after_stop_hook` runs before summary admission
+and again from startup recovery for an eligible interrupted session. A live
+capture owner is not recovered by a second process. Repair runs in 30-second
+slices. Each slice has a stable key and its attempt count and result are saved
+in the parent interval row before the next daemon call. A restart skips
+completed slices and resumes at the first unfinished one. If a new capture
+becomes active, repair yields between slices and reports that deferral to the
+scheduler.
+
+Each slice receives at most three daemon attempts across relaunches. An attempt
+is recorded before the call, so a process exit during transcription consumes
+one attempt. Exhausted retries for audio still present in the archive keep
+summary generation blocked. Source that was never archived gets a fixed,
+content-free incomplete-audio notice after every located range is terminal.
+Missing interval/range capacity is recorded as unresolved and keeps summaries
+blocked. Skip or discard requests stop repair between daemon calls.
 
 ## What is transcribed
 
@@ -48,15 +60,17 @@ AEC support and system audio are never boosted. Legacy recordings without
 
 Frames the archive never received (`unlocated`) are not guessed. If a window has
 any, each located range is transcribed separately and the row records
-`unlocated_seconds`.
+`unlocated_seconds` plus a fixed incomplete-audio notice. Summary input may
+include that notice after all located ranges are terminal.
 
 ## Bounds
 
 | Bound | Default |
 | --- | --- |
 | Intervals per run | 32 (the rest are `not_attempted: interval_cap`) |
-| Audio per interval | 120 s (extra is counted in `truncated_seconds`) |
-| One daemon call | at most 30 s of audio, the daemon's own 30 s deadline (60 s for the first, warm-up call), no retry |
+| New audio per interval per run | 180 s (remaining slices stay pending) |
+| One daemon call | at most 30 s of audio, the daemon's own 30 s deadline (60 s for the first, warm-up call) |
+| Failed attempts per 30-second slice | 3 total across relaunches |
 | Whole job | 240 s wall clock, checked before every call |
 
 The deadline is checked before each call, and a call cannot be cancelled once
@@ -64,15 +78,24 @@ sent, so the worst case is the job deadline plus one call deadline (about
 300 s).
 
 A daemon that is unavailable ends the run at once. The remaining intervals are
-`not_attempted`. A failed interval keeps its error bucket (for example
-`timeout_drops`), never its message. An interval without a valid source, start
-or duration gets no row. One whose fields fail later is `failed: malformed`.
-Neither stops the other intervals or makes the sidecar unreadable.
+`not_attempted`. A failed slice keeps a safe error reason, never its message.
+Its attempt count survives relaunch; after three failures the parent row remains
+`failed` with `provenance.retry_exhausted: true`, preserving the cause for the
+visible summary-block message. An interval without a valid source, start or
+duration gets no row. One whose fields fail later is `failed: malformed`. A
+manifest interval/range overflow blocks recovery because omitted coordinates
+cannot be inferred.
+
+An interval longer than 180 seconds continues from its first unfinished slice
+on the next recovery pass. During that pass its parent row remains
+`not_attempted: interval_cap`; `truncated_seconds` records archived audio not
+yet transcribed. Only a row with zero remaining seconds is terminal.
 
 ## Sidecar `stt_gap_fills.jsonl`
 
-One JSON object per line, one line per `stt_gaps.json` interval, written whole
-and atomically after every interval. Schema `scarecrow.stt_gap_fills.v1`:
+One JSON object per line, one line per `stt_gaps.json` interval. The file is
+written whole and atomically after every slice-state change. Schema
+`scarecrow.stt_gap_fills.v1`:
 
 ```
 schema, interval_id, gaps_sha256, source, start_s, duration_s, bucket, bounds,
@@ -81,15 +104,29 @@ unlocated_seconds, provenance
 ```
 
 - `interval_id` hashes source, bucket, bounds, window and archive ranges.
+
+New rows may add an `incomplete_audio` object with a fixed reason and static
+notice when the manifest proves that source audio is unavailable. The
+`provenance.slices` list stores stable slice keys, sample bounds, attempts,
+status, text and fixed failure reason under the parent interval. Older v1 rows
+without this list remain readable. A legacy failed row's saved retry count is
+applied to its first resumed slice.
+If a single slice or combined parent text exceeds the 8000-character limit,
+the row remains failed with `text_capacity`. Completed slice text stays in the
+sidecar and summary generation stays blocked until the content can be handled.
 - `gaps_sha256` binds the row to the exact `stt_gaps.json` it answered.
 - `ranges` are the WAV extents used: `audio_asset_id`, `segment_id`,
   `start_frame`, `end_frame`, `sample_rate`.
-- `provenance`: `kind: "after_stop_stt"`, `engine`, `model`, `attempted_at`.
+- `provenance`: `kind: "after_stop_stt"`, `engine`, `model`, `attempted_at`,
+  the durable `retry_attempts` count after a failure, and
+  `retry_exhausted: true` after a slice reaches its third failed attempt.
 - `status`: `filled` (text), `empty` (no speech found), `skipped` (permanent
-  reason), `failed` and `not_attempted` (retried on the next run).
+  reason), `failed` and `not_attempted` (resumed on the next run, subject to
+  the three-attempt limit).
 
-A rerun skips `filled`, `empty` and `skipped` rows without a daemon call and
-leaves the file byte-identical when nothing is left to do.
+A rerun skips `filled`, `empty` and `skipped` rows without a daemon call. For a
+pending parent row, it skips each `filled` or `empty` slice and retries only
+unfinished slices. It leaves the file byte-identical when no work remains.
 
 ## Readers
 
@@ -98,8 +135,9 @@ It returns an empty list, and so reproduces today's behaviour, when the sidecar
 is absent, a symlink, over 4 MiB, has any malformed line or unknown schema, or
 when `stt_gaps.json` no longer hashes to the rows' `gaps_sha256`.
 
-Export (`recording_export`, Markdown, text and JSON) merges the fills into the
-transcript at their window start, marked `[recovered]` (JSON: `"recovered":
-true`). Fills have no speaker. Subtitles, the summary, the recording document
-and its projection digest are unchanged: the document view is also the native
-wire payload, so overlaying it there would change digests and the wire surface.
+Export (`recording_export`, Markdown, text and JSON), summary input, and the
+Recordings document reader project fills at their window start. The Mac
+transcript view interleaves recovered rows with original transcript turns in
+time order and marks them as recovered. They have no speaker. The document
+reader carries a separate sidecar identity and recovered-interval list; it does
+not modify canonical entries, the transcript journal, or its projection digest.

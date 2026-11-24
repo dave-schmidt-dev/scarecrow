@@ -11,6 +11,13 @@ final class ScarecrowSavedRecordingIntegrationTests: XCTestCase {
     private static var sourceRoot: URL {
         URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
     }
+    private static var probePython: URL {
+        if let configured = ProcessInfo.processInfo.environment["SCARECROW_TEST_PYTHON"],
+           configured.hasPrefix("/") {
+            return URL(fileURLWithPath: configured)
+        }
+        return sourceRoot.appendingPathComponent(".venv/bin/python")
+    }
 
     private func scratch() throws -> URL {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("saved-recording-\(UUID().uuidString)")
@@ -165,8 +172,9 @@ final class ScarecrowSavedRecordingIntegrationTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: directory.appendingPathComponent(".active").path))
         XCTAssertEqual(try ScarecrowMacRecordingCatalog(recordingsDirectory: root).load().count, 1)
         let sourceRoot = Self.sourceRoot
+        let probePython = Self.probePython
         let result = try await Task.detached {
-            try ProbeProcess.run(executable: sourceRoot.appendingPathComponent(".venv/bin/python"), arguments: [
+            try ProbeProcess.run(executable: probePython, arguments: [
                 "-I", "-S", sourceRoot.appendingPathComponent("tests/ios_mac_document_probe.py").path,
                 "--recordings-root", root.path, "--session", directory.lastPathComponent,
                 "--expected-session-id", package.document.sessionID, "--expected-manifest-digest", package.manifestDigest,
@@ -261,7 +269,7 @@ final class ScarecrowSavedRecordingIntegrationTests: XCTestCase {
     func testProbeHarnessBoundsFailureOutputDeadlineAndReapsEveryChild() async throws {
         let root = try scratch()
         let sourceRoot = Self.sourceRoot
-        let python = sourceRoot.appendingPathComponent(".venv/bin/python")
+        let python = Self.probePython
         for code in ["raise SystemExit(7)", "pass", "print('x' * 100000)", "import time; time.sleep(30)"] {
             let result = try await Task.detached {
                 try ProbeProcess.run(executable: python, arguments: ["-I", "-S", "-c", code], sourceRoot: sourceRoot,
