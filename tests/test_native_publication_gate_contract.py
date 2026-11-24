@@ -179,7 +179,7 @@ def test_gate_has_finite_timeout_and_project_argument() -> None:
     assert '"ScarecrowiOSTests"' in source
     assert "first_available_simulator()" in source
     assert "IOS_RUNTIME_PATTERN" in source
-    assert "version[0] == 26" in source
+    assert "version[0] == 27" in source
     assert 'device.get("state") == "Shutdown"' in source
     assert "refusing fallback to an older runtime" in source
     assert "simulator_destination_from_payload(payload)" in source
