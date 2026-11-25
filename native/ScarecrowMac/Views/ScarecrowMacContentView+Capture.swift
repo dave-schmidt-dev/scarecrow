@@ -32,6 +32,7 @@ extension ScarecrowMacContentView {
                     .accessibilityIdentifier("scarecrow.header.destination")
             }
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .allowsHitTesting(false)
 
             Label(recorderAccess.label, systemImage: recorderAccess.symbolName)
                 .scarecrowFont(.system(.caption, design: .monospaced, weight: .bold))
@@ -41,9 +42,11 @@ extension ScarecrowMacContentView {
                 .lineLimit(1)
                 .frame(maxWidth: .infinity, alignment: .trailing)
                 .accessibilityIdentifier("scarecrow.header.recorderStatus")
+                .allowsHitTesting(false)
         }
         .padding(.trailing, 16)
         .padding(.vertical, 10)
+        .background(ScarecrowWindowHeaderSurface())
         .background(Color.scarecrowSurface)
         .overlay(alignment: .leading) {
             Rectangle()
@@ -51,9 +54,10 @@ extension ScarecrowMacContentView {
                 .frame(width: 1)
                 .offset(x: sidebarHeaderColumnWidth)
                 .opacity(showsSidebarLabels ? 1 : 0)
+                .allowsHitTesting(false)
         }
         .overlay(alignment: .bottom) {
-            Rectangle().fill(Color.scarecrowBorder).frame(height: 1)
+            Rectangle().fill(Color.scarecrowBorder).frame(height: 1).allowsHitTesting(false)
         }
         .animation(ScarecrowDesign.Motion.sidebar(reduceMotion: reduceMotion), value: resolvedSidebarWidth)
     }

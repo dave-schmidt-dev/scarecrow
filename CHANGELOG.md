@@ -16,6 +16,8 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 
 ### Fixed
 
+- Double-click the Mac header to expand or restore the window using the system title-bar preference.
+
 - Saved calls with echo cancellation can play their verified microphone and system audio.
 - Recording detail and Copy Transcript use resolved speaker names, including corrections to individual turns.
 - After a full quit, Recordings opens at the list. Opening a recording still restores its reading position.
