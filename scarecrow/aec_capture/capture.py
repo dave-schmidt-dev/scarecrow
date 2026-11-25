@@ -132,6 +132,15 @@ class EchoCancelledCapture(
         self._mic_paused = False
         self._far_paused = False
         self._last_callback_time = 0.0
+        self._first_callback_monotonic_ns: int | None = None
+        self._callback_silence_diagnostic = {
+            "active": False,
+            "callbacks": 0,
+            "mic_samples": 0,
+            "mic_exact_zero_samples": 0,
+            "system_samples": 0,
+            "system_exact_zero_samples": 0,
+        }
         self._is_suspended = False
         self._resume_failed = False
         self._was_alive_at_suspend = False
@@ -238,6 +247,7 @@ class EchoCancelledCapture(
                 self._processed_policy_epoch = None
                 self._first_callback_received = False
                 self._last_callback_time = 0.0
+                self._first_callback_monotonic_ns = None
                 self._is_suspended = False
                 self._resume_failed = False
                 self._was_alive_at_suspend = False
@@ -581,6 +591,8 @@ class EchoCancelledCapture(
             # local variable.
             self._stream = stream
             self._first_callback_received = False
+            self._first_callback_monotonic_ns = None
+            self._arm_callback_silence_diagnostic()
             with self._callback_condition:
                 if self._terminal_requested or time.monotonic() > deadline:
                     raise RuntimeError("AEC reopen superseded or past deadline")

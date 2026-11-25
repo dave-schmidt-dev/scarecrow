@@ -162,7 +162,7 @@ uv run --with textual python scripts/live_caption_prototype.py
 
 ### 2.0 output compatibility
 
-CLI/package **4.1.0** (tag `v4.1.0`, released 2026-11-20) identifies the repository release. The current Mac app version is **0.8.0**. iOS is
+CLI/package **4.1.0** (tag `v4.1.0`, released 2026-11-20) identifies the repository release. The current Mac app version is **0.8.1**. iOS is
 **0.3.0** and its native build number is **3**. Canonical Mac install builds
 reserve monotonically increasing integer build numbers (`CURRENT_PROJECT_VERSION`,
 consuming the number on each build attempt) with persistent state in `.build/mac_build_number`. Install from the canonical

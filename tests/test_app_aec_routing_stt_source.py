@@ -10,6 +10,9 @@ from unittest.mock import patch
 
 import numpy as np
 
+from scarecrow.audio_util import ChunkBuffer
+from scarecrow.source_sample_clock import ClockContext, ClockEnvelope
+from scarecrow.source_span_buffer import SourceSpan
 from tests._app_aec_routing_support import _native_aec_observation
 from tests.helpers import (
     _read_jsonl,
@@ -63,7 +66,11 @@ async def test_discard_raw_calls_drain_buffer_once_when_aec_alive() -> None:
         _native_aec_observation(owner, stale=False)
         assert owner._stt_source() is owner._aec_capture  # the poll routes first
         raw = owner._audio_recorder
-        with patch.object(raw, "drain_buffer", wraps=raw.drain_buffer) as drain:
+        with patch.object(
+            raw,
+            "discard_buffer_after_callback",
+            wraps=raw.discard_buffer_after_callback,
+        ) as drain:
             owner._discard_raw_if_aec_alive()
         assert drain.call_count == 1
 
@@ -122,19 +129,19 @@ async def test_discard_raw_flushes_pending_buffer_on_handoff() -> None:
         pcm = np.full((48000, 1), 16384, dtype=np.int16)
         raw._stream.feed(pcm)
         _native_aec_observation(owner, stale=False)
-        assert owner._stt_source() is owner._aec_capture
+        assert owner._stt_source() is raw
         assert owner._pending_raw_flush
         actual_drains = []
-        original_drain = raw.drain_buffer_with_spans
+        original_drain = raw.drain_buffer_before_callback
 
-        def record_drain():
-            result = original_drain()
-            actual_drains.append(result)
+        def record_drain(boundary_ns):
+            result = original_drain(boundary_ns)
+            actual_drains.append(result[0])
             return result
 
         with (
             patch.object(
-                raw, "drain_buffer_with_spans", side_effect=record_drain
+                raw, "drain_buffer_before_callback", side_effect=record_drain
             ) as drain,
             patch.object(owner._batch, "submit", wraps=owner._batch.submit) as submit,
         ):
@@ -193,33 +200,206 @@ async def test_handoff_tail_queues_behind_a_running_mic_job() -> None:
 
 
 async def test_aec_ready_mid_poll_keeps_raw_tail_for_the_handoff() -> None:
-    # Owner recording 2026-10-21_15-17-38: AEC came alive after the poll had
-    # routed STT to raw, and the discard then threw away 26 s of raw speech.
+    # The raw-only prefix is submitted from shared callback time, then the
+    # AEC source becomes eligible on the following poll.
     async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
         raw = owner._audio_recorder
         assert owner._stt_source() is raw
         raw._stream.feed(np.full((48000, 1), 16384, dtype=np.int16))
-        _native_aec_observation(owner, stale=False)
-        owner._discard_raw_if_aec_alive()  # same poll, routing still raw
-        assert raw.buffer_seconds > 0.9
-        assert owner._stt_source() is owner._aec_capture
+        aec = _native_aec_observation(owner, stale=False)
+        assert owner._stt_source() is raw
+        assert owner._pending_raw_flush
         with patch.object(owner._batch, "submit", wraps=owner._batch.submit) as submit:
             owner._discard_raw_if_aec_alive()
         assert submit.call_count == 1
         assert len(submit.call_args.args[1]) == 16000
+        assert not owner._pending_raw_flush
+        assert owner._stt_source() is aec
+
+
+async def test_rejected_raw_prefix_releases_bounded_fallback_to_raw_stt() -> None:
+    async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
+        raw = owner._audio_recorder
+        assert owner._stt_source() is raw
+        raw._stream.feed(np.full((4800, 1), 16384, dtype=np.int16))
+        aec = _native_aec_observation(owner, stale=False)
+        assert owner._stt_source() is raw
+
+        with patch.object(owner._batch, "submit", return_value=False) as submit:
+            owner._discard_raw_if_aec_alive()
+        assert submit.call_count == 1
+        assert owner._pending_raw_handoff_drain is None
+        assert not owner._pending_raw_flush
+        assert owner._aec_handoff_blocked_boundary_ns == aec.first_callback_monotonic_ns
+
+        raw._stream.feed(np.full((4800, 1), 8192, dtype=np.int16))
+        assert owner._stt_source() is raw
+        assert raw.buffer_seconds > 0
+
+
+async def test_aec_loss_before_handoff_keeps_raw_stt_draining() -> None:
+    from types import SimpleNamespace
+
+    async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
+        raw = owner._audio_recorder
+        assert owner._stt_source() is raw
+        raw._stream.feed(np.full((4800, 1), 16384, dtype=np.int16))
+        _native_aec_observation(owner, stale=False)
+        assert owner._stt_source() is raw and owner._pending_raw_flush
+
+        system_boundary = owner._system_boundary
+        owner._system_boundary = SimpleNamespace(reference_ready=False)
+        assert owner._stt_source() is raw
+        assert not owner._pending_raw_flush
+        assert raw.buffer_seconds > 0
+        owner._system_boundary = system_boundary
+
+        submitted = []
+        original_submit = owner._batch._impl._submit
+
+        def record_submit(source, audio, elapsed, span_map=None):
+            submitted.append((source, np.array(audio, copy=True)))
+            return original_submit(source, audio, elapsed, span_map)
+
+        with patch.object(owner._batch._impl, "_submit", side_effect=record_submit):
+            owner._batch.pause_drain(raw, None, owner.elapsed)
+        assert submitted and submitted[0][0] == "mic"
+        assert np.allclose(submitted[0][1], 0.5)
+
+
+async def test_mic_mute_cancels_pending_handoff_and_drains_raw_buffer() -> None:
+    async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
+        raw = owner._audio_recorder
+        assert owner._stt_source() is raw
+        raw._stream.feed(np.full((4800, 1), 16384, dtype=np.int16))
+        _native_aec_observation(owner, stale=False)
+        assert owner._stt_source() is raw and owner._pending_raw_flush
+
+        owner.set_muted("mic", True)
+        assert not owner._pending_raw_flush
+        assert owner._pending_raw_boundary_ns is None
+        assert owner._pending_raw_handoff_drain is None
+        assert raw.buffer_seconds == 0
+
+
+async def test_stop_owns_raw_buffer_while_handoff_is_pending() -> None:
+    async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
+        raw = owner._audio_recorder
+        aec = owner._aec_capture
+        raw._stream.feed(np.full((4800, 1), 16384, dtype=np.int16))
+        _native_aec_observation(owner, stale=False)
+        assert owner._stt_source() is raw and owner._pending_raw_flush
+
+        submissions = []
+        original_submit = owner._batch.submit
+
+        def record_submit(*args, **kwargs):
+            submissions.append(args)
+            return original_submit(*args, **kwargs)
+
+        with (
+            patch.object(owner._batch, "submit", side_effect=record_submit),
+            patch.object(
+                owner._batch, "terminate", wraps=owner._batch.terminate
+            ) as terminate,
+        ):
+            owner.stop()
+        assert submissions and submissions[0][0] == "mic"
+        assert len(submissions[0][1]) == 1600
+        assert np.allclose(submissions[0][1], 0.5)
+        assert terminate.call_args.args[0] is aec
+        assert terminate.call_count == 1
+        assert terminate.call_args.kwargs["flush"] is True
+
+
+def _feed_aggregate_callback(owner, amplitude: float) -> None:
+    aec = owner._aec_capture
+    frames = aec._handle.sample_rate // 10
+    block = np.zeros((frames, aec._handle.mic_channels + aec._handle.tap_channels))
+    block[:, 0] = amplitude
+    aec._stream.feed(block.astype(np.float32))
+
+
+def _feed_raw_callback(owner, amplitude: int) -> None:
+    raw = owner._audio_recorder
+    frames = raw._sample_rate // 10
+    raw._stream.feed(np.full((frames, 1), amplitude, dtype=np.int16))
+
+
+def _poll_handoff_submissions(owner):
+    from tests.native_pipeline_harness import _settle_aec
+
+    for amplitude in (4096, 8192, 4096, 8192, 4096, 8192):
+        _feed_raw_callback(owner, amplitude)
+
+    _feed_aggregate_callback(owner, 0.375)
+    _settle_aec(owner)
+    for amplitude in (0.375,) * 5 + (0.0,) * 2:
+        _feed_aggregate_callback(owner, amplitude)
+        _settle_aec(owner)
+        _feed_raw_callback(owner, 16384)
+
+    owner._cfg.VAD_MIN_SILENCE_MS = 100
+    submissions = []
+    original_submit = owner._batch._impl._submit
+
+    def record_submit(source, audio, elapsed, span_map=None):
+        submissions.append((source, np.array(audio, copy=True)))
+        return original_submit(source, audio, elapsed, span_map)
+
+    with (
+        patch.object(owner._batch._impl, "_submit", side_effect=record_submit),
+        patch.object(owner._batch._impl, "_reap_source_future", return_value=True),
+    ):
+        owner.poll()
+        assert owner._stt_source_kind == "aec"
+        owner.poll()
+    return submissions
+
+
+def _assert_raw_then_aec(submissions) -> None:
+    mic_audio = [audio for source, audio in submissions if source == "mic"]
+    assert len(mic_audio) >= 2
+    assert np.allclose(mic_audio[0][:3], 4096 / 32768)
+    assert np.allclose(mic_audio[0][1600:1603], 8192 / 32768)
+    assert np.allclose(mic_audio[1][:3], 0.375, atol=1e-4)
+
+
+async def test_start_poll_submits_raw_prefix_before_newer_aec_audio() -> None:
+    async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
+        raw = owner._audio_recorder
+        assert owner._stt_source() is raw
+        submissions = _poll_handoff_submissions(owner)
+        _assert_raw_then_aec(submissions)
+        assert raw.buffer_seconds == 0
+
+
+async def test_resume_poll_submits_raw_prefix_before_newer_aec_audio() -> None:
+    from scarecrow.native_runtime import CommandName, RuntimeCommand
+
+    async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
+        aec = _native_aec_observation(owner, stale=False)
+        assert owner._stt_source() is aec
+        for name in (CommandName.PAUSE, CommandName.RESUME):
+            assert owner._runtime.dispatch(RuntimeCommand(name, name.value, {})).ok
+        assert owner._stt_source() is owner._audio_recorder
+        submissions = _poll_handoff_submissions(owner)
+        _assert_raw_then_aec(submissions)
+        assert owner._audio_recorder.buffer_seconds == 0
 
 
 async def test_discard_raw_flush_clears_flag_when_buffer_empty() -> None:
     async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
         assert owner._stt_source() is owner._audio_recorder
         _native_aec_observation(owner, stale=False)
-        owner._stt_source()
-        assert owner._pending_raw_flush
+        assert owner._stt_source() is owner._aec_capture
+        owner._pending_raw_flush = True
+        owner._pending_raw_boundary_ns = owner._aec_capture.first_callback_monotonic_ns
         with (
             patch.object(
                 owner._audio_recorder,
-                "drain_buffer_with_spans",
-                wraps=owner._audio_recorder.drain_buffer_with_spans,
+                "drain_buffer_before_callback",
+                wraps=owner._audio_recorder.drain_buffer_before_callback,
             ) as drain,
             patch.object(owner._batch, "submit", wraps=owner._batch.submit) as submit,
         ):
@@ -238,9 +418,15 @@ async def test_discard_raw_steady_state_discards_after_flush_consumed() -> None:
         owner._stt_source()
         with (
             patch.object(
-                raw, "drain_buffer_with_spans", wraps=raw.drain_buffer_with_spans
+                raw,
+                "drain_buffer_before_callback",
+                wraps=raw.drain_buffer_before_callback,
             ) as handoff,
-            patch.object(raw, "drain_buffer", wraps=raw.drain_buffer) as discard,
+            patch.object(
+                raw,
+                "discard_buffer_after_callback",
+                wraps=raw.discard_buffer_after_callback,
+            ) as discard,
             patch.object(owner._batch, "submit", wraps=owner._batch.submit) as submit,
         ):
             owner._discard_raw_if_aec_alive()
@@ -256,13 +442,13 @@ async def test_discard_raw_steady_state_discards_after_flush_consumed() -> None:
 # ---------------------------------------------------------------------------
 
 
-async def test_stt_mic_source_sets_pending_flush_on_raw_to_aec_transition() -> None:
+async def test_stt_mic_source_skips_empty_raw_handoff() -> None:
     async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
         assert owner._stt_source() is owner._audio_recorder
         assert not owner._pending_raw_flush
-        aec = _native_aec_observation(owner, stale=False)
-        assert owner._stt_source() is aec
-        assert owner._pending_raw_flush
+        _native_aec_observation(owner, stale=False)
+        assert owner._stt_source() is owner._aec_capture
+        assert not owner._pending_raw_flush
 
 
 async def test_stt_mic_source_no_pending_flush_on_initial_resolution() -> None:
@@ -278,6 +464,62 @@ async def test_stt_mic_source_no_pending_flush_when_staying_on_raw() -> None:
         for _ in range(2):
             assert owner._stt_source() is owner._audio_recorder
         assert not owner._pending_raw_flush
+
+
+async def test_handoff_without_timing_keeps_buffer_and_routes_raw(caplog) -> None:
+    async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
+        raw = owner._audio_recorder
+        assert owner._stt_source() is raw
+        raw._buffer.append(np.full((48000, 1), 16384, dtype=np.int16), 0.5)
+        _native_aec_observation(owner, stale=False)
+        assert owner._stt_source() is raw
+        with patch.object(owner._batch, "submit", wraps=owner._batch.submit) as submit:
+            owner._discard_raw_if_aec_alive()
+        assert submit.call_count == 0
+        assert raw.buffer_seconds == 1.0
+        assert owner._stt_source() is raw
+        assert any("reason=untimed" in row.getMessage() for row in caplog.records)
+
+
+def test_callback_prefix_split_preserves_source_clock_mapping() -> None:
+    context = ClockContext(
+        "recording",
+        1,
+        "mic",
+        "1",
+        "audio_mic",
+        "epoch",
+        1000,
+        ("mono",),
+        "b" * 64,
+        None,
+        None,
+        "mic-resource",
+    )
+    first = ClockEnvelope(context, 4, 0, 0, 4_000_000, "available")
+    second = ClockEnvelope(context, 4, 4, 4_000_000, 8_000_000, "available")
+    buffer = ChunkBuffer(1000, 1000, input_format="float32")
+    buffer.append_with_spans(
+        np.ones(4, dtype=np.float32),
+        0.5,
+        SourceSpan((first,)),
+        callback_entry_ns=100,
+    )
+    buffer.append_with_spans(
+        np.ones(4, dtype=np.float32) * 2,
+        0.5,
+        SourceSpan((second,)),
+        callback_entry_ns=200,
+    )
+
+    assert buffer.callback_relation(150) == "older"
+    assert buffer.callback_relation(50) == "newer"
+    assert buffer.callback_relation(100) == "boundary"
+    prefix, status = buffer.drain_before_callback(150)
+    remainder = buffer.drain_buffer_with_spans()
+    assert status == "proven"
+    assert prefix.span_map.spans == (first,)
+    assert remainder.span_map.spans == (second,)
 
 
 # ---------------------------------------------------------------------------

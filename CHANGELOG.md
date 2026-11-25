@@ -16,6 +16,8 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 
 ### Fixed
 
+- Mac 0.8.1 can play a verified copy when a saved recording has conflicting WAV and FLAC files. Recording detail offers a retry when verification fails. Both files are preserved.
+- Mac microphone transcription now sends the raw microphone prefix before switching to echo-cancelled audio at Start or Resume. Restart diagnostics record whether callbacks contain only zeros.
 - Change history opens immediately and shows the latest edit first, even on long transcripts.
 - Stop hands timed-out speech work to saved audio when its exact range is durable. Gap replay saves each 30-second slice and its retry state, resumes after relaunch, and yields when a new capture starts. Summary generation waits until archived slices finish. Truly unarchived speech gets an explicit incomplete-audio notice; missing range capacity and oversized recovered text keep the summary blocked. Recovered speech appears once in time order in Recordings and summary input, while the original transcript journal stays unchanged.
 

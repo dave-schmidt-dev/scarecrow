@@ -85,6 +85,10 @@ class DeviceControlMixin:
                     drain = getattr(drain_source, "drain_buffer", None)
                     if callable(drain):
                         drain()
+                if source == "mic":
+                    self._pending_raw_flush = False
+                    self._pending_raw_boundary_ns = None
+                    self._pending_raw_handoff_drain = None
             if not paused:
                 action = getattr(resource, "pause" if muted else "resume", None)
                 if callable(action):

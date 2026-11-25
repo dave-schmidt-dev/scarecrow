@@ -414,6 +414,14 @@ final class ScarecrowRecordingDetailTests: XCTestCase {
         XCTAssertEqual(ScarecrowRecordingDetailView.recoveryLabel(.awaitingDecision), "Resume Decision")
         XCTAssertEqual(ScarecrowRecordingDetailView.recoveryLabel(.interrupted), "Reprocess")
         XCTAssertEqual(ScarecrowRecordingDetailView.recoveryLabel(.interruptedRecording), "Review Recovery")
+        let blockedAudio = ScarecrowMacRecordingAudioInventory(channels: [
+            .init(name: "mic", unavailableReason: "Audio source could not be verified."),
+            .init(name: "sys", unavailableReason: "Audio source could not be verified.")
+        ], blockedReason: "synthetic compaction failure")
+        XCTAssertTrue(ScarecrowRecordingDetailView.offersAudioControls(for: blockedAudio))
+        XCTAssertTrue(ScarecrowRecordingDetailView.offersAudioControls(
+            for: .init(blockedReason: "synthetic compaction failure")))
+        XCTAssertFalse(ScarecrowRecordingDetailView.offersAudioControls(for: .init()))
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }

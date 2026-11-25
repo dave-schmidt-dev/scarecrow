@@ -39,6 +39,7 @@ from .primitives import (
 from .rotation import RotationMixin
 from .startup import StartupMixin
 from .status import StatusMixin
+from .stt_handoff import SttHandoffMixin
 from .teardown import TeardownMixin
 from .topology import TopologyMixin
 
@@ -58,6 +59,7 @@ class HeadlessCaptureExecutor(
     CaptureSignalsMixin,
     CaptureHealthMixin,
     LiveSummaryCaptureMixin,
+    SttHandoffMixin,
     RotationMixin,
     TopologyMixin,
     AecRecoveryMixin,
@@ -160,6 +162,12 @@ class HeadlessCaptureExecutor(
         self._stt_source_session = None
         self._stt_source_kind = None
         self._pending_raw_flush = False
+        self._pending_raw_boundary_ns: int | None = None
+        self._pending_raw_handoff_drain = None
+        self._aec_handoff_boundary_ns: int | None = None
+        self._aec_handoff_blocked_boundary_ns: int | None = None
+        self._aec_handoff_blocked = False
+        self._last_handoff_diagnostic: tuple[int, str] | None = None
         self._far_sink_holder = None
         self._batch = None
         self._recording = False
@@ -425,65 +433,6 @@ class HeadlessCaptureExecutor(
 
             self._cfg = config.config
         return self._cfg
-
-    def _stt_source(self):
-        """Resolve the ready source and remember one raw-to-AEC handoff."""
-        if self._stt_source_session is not self._session:
-            self._stt_source_session = self._session
-            self._stt_source_kind = None
-            self._pending_raw_flush = False
-        aec = self._aec_capture
-        ready = (
-            aec is not None
-            and bool(getattr(aec, "is_alive", False))
-            and bool(getattr(aec, "has_received_callback", False))
-        )
-        boundary = self._system_boundary
-        if boundary is not None and not boundary.reference_ready:
-            ready = False
-        kind = "aec" if ready else "raw"
-        if kind == "aec" and self._stt_source_kind == "raw":
-            self._pending_raw_flush = True
-        self._stt_source_kind = kind
-        return aec if ready else self._audio_recorder
-
-    def _discard_raw_if_aec_alive(self):
-        """Submit the fallback tail once, then bound the mirrored raw buffer."""
-        aec = self._aec_capture
-        raw = self._audio_recorder
-        if (
-            self._mic_muted
-            # Act only on this poll's routing decision: AEC can come alive
-            # between _stt_source and here, and discarding then would drop
-            # the whole raw fallback window before its handoff flush
-            # (owner recording 2026-10-21_15-17-38 lost its first 26 s).
-            or self._stt_source_kind != "aec"
-            or aec is None
-            or not aec.is_alive
-            or not aec.has_received_callback
-            or raw is None
-            or (
-                self._system_boundary is not None
-                and not self._system_boundary.reference_ready
-            )
-        ):
-            return
-        if self._pending_raw_flush:
-            batch = self._batch
-            if batch is None:
-                return
-            drain = raw.drain_buffer_with_spans()
-            self._pending_raw_flush = False
-            if drain is not None and len(drain.audio) > 0:
-                batch.submit(
-                    "mic",
-                    drain.audio,
-                    self._elapsed,
-                    drain.span_map,
-                    window_boundary=True,
-                )
-            return
-        raw.drain_buffer()
 
     _ROTATION_POLL_LIMIT: int = 100  # 10 s at 0.1 s intervals
 

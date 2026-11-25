@@ -98,12 +98,13 @@ class ProcessingMixin:
 
     def _callback(self, indata: np.ndarray, _frames: int, _time, status) -> None:
         """PortAudio callback — must stay fast, no DSP here."""
+        callback_entry_ns = time.monotonic_ns()
         with self._callback_condition:
             if not self._callback_admission:
                 return
             self._callbacks_inflight += 1
         try:
-            self._callback_inner(indata, status)
+            self._callback_inner(indata, status, callback_entry_ns=callback_entry_ns)
         except Exception as exc:
             with self._callback_condition:
                 if len(self._callback_errors) < self._callback_errors.maxlen:
@@ -116,8 +117,14 @@ class ProcessingMixin:
                 self._callbacks_inflight -= 1
                 self._callback_condition.notify_all()
 
-    def _callback_inner(self, indata: np.ndarray, status) -> None:
-        self._last_callback_time = time.monotonic()
+    def _callback_inner(
+        self, indata: np.ndarray, status, *, callback_entry_ns=None
+    ) -> None:
+        if type(callback_entry_ns) is not int or callback_entry_ns <= 0:
+            callback_entry_ns = time.monotonic_ns()
+        if not self._first_callback_received:
+            self._first_callback_monotonic_ns = callback_entry_ns
+        self._last_callback_time = callback_entry_ns / 1_000_000_000
         self._first_callback_received = True
         if status:
             if "input overflow" in str(status).lower():
@@ -146,6 +153,7 @@ class ProcessingMixin:
             return
 
         mic_channels = self._mic_channels
+        self._record_callback_silence_diagnostic(indata, mic_channels)
         far_block = np.ascontiguousarray(
             indata[:, mic_channels:].mean(axis=1), dtype=np.float32
         )
@@ -188,6 +196,41 @@ class ProcessingMixin:
                         resampled_output_frames=None,
                         reason="bounded DSP queue full",
                     )
+
+    def _arm_callback_silence_diagnostic(self) -> None:
+        """Count exact zero samples for a bounded restarted-stream window."""
+        self._callback_silence_diagnostic = {
+            "active": True,
+            "callbacks": 0,
+            "mic_samples": 0,
+            "mic_exact_zero_samples": 0,
+            "system_samples": 0,
+            "system_exact_zero_samples": 0,
+        }
+
+    def _record_callback_silence_diagnostic(self, indata, mic_channels: int) -> None:
+        diagnostic = self._callback_silence_diagnostic
+        if not diagnostic["active"]:
+            return
+        mic = indata[:, :mic_channels]
+        system = indata[:, mic_channels:]
+        diagnostic["callbacks"] += 1
+        diagnostic["mic_samples"] += int(mic.size)
+        diagnostic["mic_exact_zero_samples"] += int(np.count_nonzero(mic == 0))
+        diagnostic["system_samples"] += int(system.size)
+        diagnostic["system_exact_zero_samples"] += int(np.count_nonzero(system == 0))
+        if diagnostic["callbacks"] >= 100:
+            diagnostic["active"] = False
+            log.debug(
+                "aec_restart_callback_silence callbacks=%d mic_samples=%d "
+                "mic_exact_zero_samples=%d system_samples=%d "
+                "system_exact_zero_samples=%d",
+                diagnostic["callbacks"],
+                diagnostic["mic_samples"],
+                diagnostic["mic_exact_zero_samples"],
+                diagnostic["system_samples"],
+                diagnostic["system_exact_zero_samples"],
+            )
 
     @property
     def drop_counts(self) -> dict[str, int]:

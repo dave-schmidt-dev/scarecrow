@@ -248,6 +248,26 @@ class TeardownMixin:
         self._publish_capture_idle()
         deadline = self._terminal_deadline()
         self._join_terminal_workers(deadline)
+        # Resolve any raw-only prefix before source teardown closes the AEC
+        # stream, then trim only callback-time-proven overlap.
+        mic = self._stt_source()
+        if self._pending_raw_flush:
+            snapshot = getattr(batch, "snapshot", None)
+            if getattr(snapshot, "pending_count", 0):
+                # Keep terminal ownership with raw while an older mic job is
+                # unsettled; submitting another handoff could race its failure
+                # and strand Stop before the batch fence is installed.
+                self._pending_raw_flush = False
+                self._pending_raw_boundary_ns = None
+                self._pending_raw_handoff_drain = None
+                self._stt_source_kind = "raw"
+                mic = self._audio_recorder
+            else:
+                self._discard_raw_if_aec_alive()
+                mic = self._stt_source()
+        if mic is self._aec_capture:
+            self._discard_raw_if_aec_alive()
+            mic = self._stt_source()
         return self._stop_locked(session, batch, mic, system, elapsed, deadline)
 
     def _register_session_address(self, session) -> None:

@@ -101,6 +101,8 @@ class SuspendMixin:
                 # stamp so recovery still sees it.
                 if getattr(self, "_was_alive_at_suspend", False):
                     self._first_callback_received = False
+                    self._first_callback_monotonic_ns = None
+                    self._arm_callback_silence_diagnostic()
                 try:
                     stream.start()
                 except Exception as exc:

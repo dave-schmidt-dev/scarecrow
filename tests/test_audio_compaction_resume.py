@@ -82,6 +82,31 @@ def test_inplace_flac_without_record_is_blocked(tmp_path):
     assert resume_candidates(tmp_path) == []
 
 
+def test_symlinked_inplace_flac_keeps_audio_and_persists_block_reason(tmp_path):
+    """An unsafe candidate is blocked once, without following or deleting it."""
+    session = _make_session(tmp_path)
+    target = tmp_path / "outside.flac"
+    target.write_bytes(b"synthetic external audio")
+    flac = session / "audio.flac"
+    flac.symlink_to(target)
+    wav = session / "audio.wav"
+
+    result = compact_recording(session)
+
+    assert result.problems == {"audio": "audio asset is not a regular file"}
+    assert wav.is_file()
+    assert flac.is_symlink()
+    assert target.read_bytes() == b"synthetic external audio"
+    saved = json.loads((session / ac.RECORD_NAME).read_text())
+    assert saved["blocked"] == {"audio": result.problems["audio"]}
+    assert resume_candidates(tmp_path) == []
+
+    retried = compact_recording(session)
+    assert retried.skipped == {"audio": "blocked"}
+    retried_record = json.loads((session / ac.RECORD_NAME).read_text())
+    assert retried_record["blocked"] == saved["blocked"]
+
+
 def test_recreated_work_directory_is_busy(tmp_path, monkeypatch):
     """A work directory removed and recreated between open and lock is busy."""
     session = _make_session(tmp_path)

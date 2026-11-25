@@ -50,6 +50,10 @@ class RotationMixin:
                 self._elapsed = now_elapsed
                 batch = self._batch
                 mic = self._stt_source()
+                if self._pending_raw_flush:
+                    # The handoff tick submits the raw-only prefix below, then
+                    # the next poll may drain the newer AEC buffer.
+                    mic = None
                 system = self._sys_capture
         if not vad_fenced and self.sync_audio_devices_if_stale():
             self._runtime_meter()

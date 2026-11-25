@@ -21,6 +21,7 @@ from __future__ import annotations
 import math
 import threading
 from collections import deque
+from itertools import pairwise
 
 import numpy as np
 
@@ -196,16 +197,28 @@ class ChunkBuffer:
         self._chunks: list[np.ndarray] = []
         self._energies: list[float] = []
         self._spans: list[SourceSpan] = []
+        self._callback_entry_ns: list[int | None] = []
         self._lock = threading.Lock()
 
-    def append(self, chunk: np.ndarray, energy: float) -> None:
+    def append(
+        self,
+        chunk: np.ndarray,
+        energy: float,
+        *,
+        callback_entry_ns: int | None = None,
+    ) -> None:
         """Append legacy PCM with explicit unknown source metadata. Thread-safe."""
-        self.append_with_spans(chunk, energy)
+        self.append_with_spans(chunk, energy, callback_entry_ns=callback_entry_ns)
 
     def append_with_spans(
-        self, chunk: np.ndarray, energy: float, spans: SourceSpan | None = None
+        self,
+        chunk: np.ndarray,
+        energy: float,
+        spans: SourceSpan | None = None,
+        *,
+        callback_entry_ns: int | None = None,
     ) -> None:
-        """Atomically append detached PCM, energy and supplied source extents."""
+        """Append detached PCM with source and optional host callback timing."""
         chunk = np.array(chunk, copy=True)
         if chunk.ndim not in (1, 2) or len(chunk) == 0:
             raise ValueError("chunk must contain positive frame-axis extent")
@@ -231,6 +244,86 @@ class ChunkBuffer:
             self._chunks.append(chunk)
             self._energies.append(energy)
             self._spans.append(spans)
+            stamp = callback_entry_ns
+            self._callback_entry_ns.append(
+                stamp if type(stamp) is int and stamp > 0 else None
+            )
+
+    def drain_before_callback(self, boundary_ns: int):
+        """Drain chunks with callback-entry stamps strictly before a boundary.
+
+        The proof uses only the shared monotonic clock. Missing or unordered
+        stamps leave the buffer untouched so callers can retain raw capture.
+        """
+        if type(boundary_ns) is not int or boundary_ns <= 0:
+            return None, "invalid-boundary"
+        with self._lock:
+            if not self._chunks:
+                return None, "proven"
+            stamps = self._callback_entry_ns
+            if len(stamps) != len(self._chunks) or any(
+                type(stamp) is not int or stamp <= 0 for stamp in stamps
+            ):
+                return None, "untimed"
+            if any(left > right for left, right in pairwise(stamps)):
+                return None, "unordered"
+            prefix_count = next(
+                (index for index, stamp in enumerate(stamps) if stamp >= boundary_ns),
+                len(stamps),
+            )
+            if prefix_count == 0:
+                return None, "proven"
+            chunks = self._chunks[:prefix_count]
+            energies = list(self._energies[:prefix_count])
+            spans = list(self._spans[:prefix_count])
+            del self._chunks[:prefix_count]
+            del self._energies[:prefix_count]
+            del self._spans[:prefix_count]
+            del self._callback_entry_ns[:prefix_count]
+        audio = self._finalize(chunks)
+        return (
+            source_drain(audio, energies, spans, self._src_sr, self._dst_sr),
+            "proven",
+        )
+
+    def callback_relation(self, boundary_ns: int) -> str:
+        """Classify buffered callbacks against a shared monotonic boundary."""
+        if type(boundary_ns) is not int or boundary_ns <= 0:
+            return "invalid-boundary"
+        with self._lock:
+            if not self._chunks:
+                return "empty"
+            stamps = self._callback_entry_ns
+            if len(stamps) != len(self._chunks) or any(
+                type(stamp) is not int or stamp <= 0 for stamp in stamps
+            ):
+                return "untimed"
+            if any(left > right for left, right in pairwise(stamps)):
+                return "unordered"
+            if any(stamp < boundary_ns for stamp in stamps):
+                return "older"
+            if all(stamp > boundary_ns for stamp in stamps):
+                return "newer"
+            return "boundary"
+
+    def discard_at_or_after_callback(self, boundary_ns: int) -> tuple[int, str]:
+        """Discard only a fully timed buffer newer than a callback boundary."""
+        if type(boundary_ns) is not int or boundary_ns <= 0:
+            return 0, "invalid-boundary"
+        with self._lock:
+            stamps = self._callback_entry_ns
+            if len(stamps) != len(self._chunks) or any(
+                type(stamp) is not int or stamp <= boundary_ns for stamp in stamps
+            ):
+                return 0, "proven" if not self._chunks else "not-newer"
+            if any(left > right for left, right in pairwise(stamps)):
+                return 0, "unordered"
+            frames = sum(len(chunk) for chunk in self._chunks)
+            self._chunks.clear()
+            self._energies.clear()
+            self._spans.clear()
+            self._callback_entry_ns.clear()
+            return frames, "proven"
 
     def energies_snapshot(self) -> tuple[float, ...]:
         """Return a lock-safe energy-only snapshot without draining audio."""
@@ -243,6 +336,7 @@ class ChunkBuffer:
             self._chunks.clear()
             self._energies.clear()
             self._spans.clear()
+            self._callback_entry_ns.clear()
 
     def _finalize(self, chunks: list[np.ndarray]) -> np.ndarray:
         return finalize_audio(
@@ -261,6 +355,7 @@ class ChunkBuffer:
             self._chunks.clear()
             self._energies.clear()
             self._spans.clear()
+            self._callback_entry_ns.clear()
         audio = self._finalize(chunks)
         return (
             source_drain(audio, energies, spans, self._src_sr, self._dst_sr)
@@ -387,6 +482,7 @@ class ChunkBuffer:
                     self._chunks = self._chunks[drain_end:]
                     self._energies = self._energies[drain_end:]
                     self._spans = self._spans[drain_end:]
+                    self._callback_entry_ns = self._callback_entry_ns[drain_end:]
                     return None
                 # Drain through the silence (include silent chunks so
                 # we don't clip words that fade into the silence gap)
@@ -397,6 +493,7 @@ class ChunkBuffer:
                 self._chunks = self._chunks[drain_end:]
                 self._energies = self._energies[drain_end:]
                 self._spans = self._spans[drain_end:]
+                self._callback_entry_ns = self._callback_entry_ns[drain_end:]
             elif total_seconds >= max_buffer_seconds:
                 # Hard drain — continuous speech exceeded max
                 chunks = self._chunks.copy()
@@ -405,6 +502,7 @@ class ChunkBuffer:
                 self._chunks.clear()
                 self._energies.clear()
                 self._spans.clear()
+                self._callback_entry_ns.clear()
             else:
                 # Not enough silence yet, keep accumulating
                 return None

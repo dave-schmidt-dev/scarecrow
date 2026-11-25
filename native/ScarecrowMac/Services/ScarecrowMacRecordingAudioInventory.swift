@@ -31,19 +31,26 @@ public struct ScarecrowRecordingAudioSegment: Equatable, Sendable {
     public let expectedSHA256: String?
     public let expectedFrames: Int64?
     public let expectedSampleRate: Int?
+    public let expectedByteCount: Int64?
+    public let verifiedIdentity: [Int64]?
     public init(number: Int, url: URL, duration: Double?, byteCount: Int64 = 0, modifiedAt: Date? = nil,
                 expectedSHA256: String? = nil, expectedFrames: Int64? = nil,
-                expectedSampleRate: Int? = nil) {
+                expectedSampleRate: Int? = nil, expectedByteCount: Int64? = nil,
+                verifiedIdentity: [Int64]? = nil) {
         self.number = number; self.url = url; self.duration = duration
         self.byteCount = byteCount; self.modifiedAt = modifiedAt; self.expectedSHA256 = expectedSHA256
         self.expectedFrames = expectedFrames; self.expectedSampleRate = expectedSampleRate
+        self.expectedByteCount = expectedByteCount; self.verifiedIdentity = verifiedIdentity
     }
     public func isCurrent() -> Bool {
         guard ScarecrowMacRecordingAudioInventory.regular(url),
               let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
               (attrs[.size] as? NSNumber)?.int64Value == byteCount,
               attrs[.modificationDate] as? Date == modifiedAt else { return false }
-        return true
+        guard let verifiedIdentity else { return true }
+        var current = Darwin.stat()
+        return Darwin.lstat(url.path, &current) == 0
+            && ScarecrowMacRecordingAudioInventory.identity(current) == verifiedIdentity
     }
 }
 
@@ -93,10 +100,13 @@ public struct ScarecrowMacRecordingAudioInventory: Equatable, Sendable {
     public let unavailableReason: String?
     /// Nil unless the recording has both a Mic and a System channel.
     public let mixed: ScarecrowRecordingMixedAvailability?
+    public let blockedReason: String?
     public init(channels: [ScarecrowRecordingAudioChannel] = [], unavailableReason: String? = nil,
-                mixed: ScarecrowRecordingMixedAvailability? = nil) {
+                mixed: ScarecrowRecordingMixedAvailability? = nil, blockedReason: String? = nil) {
         self.channels = channels; self.unavailableReason = unavailableReason; self.mixed = mixed
+        self.blockedReason = blockedReason
     }
+    static let maxVerifiedAudioBytes: Int64 = 2 * 1024 * 1024 * 1024
     static func regular(_ url: URL) -> Bool {
         guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]) else { return false }
         return values.isRegularFile == true && values.isSymbolicLink != true
@@ -129,6 +139,11 @@ public struct ScarecrowMacRecordingAudioInventory: Equatable, Sendable {
         let seconds = Int64(info.st_mtimespec.tv_sec) * 1_000_000_000
         let (actual, overflow) = seconds.addingReportingOverflow(Int64(info.st_mtimespec.tv_nsec))
         return !overflow && actual == modifiedNanoseconds
+    }
+    static func identity(_ value: stat) -> [Int64] {
+        [Int64(value.st_dev), Int64(value.st_ino), Int64(value.st_size),
+         Int64(value.st_mtimespec.tv_sec), Int64(value.st_mtimespec.tv_nsec),
+         Int64(value.st_ctimespec.tv_sec), Int64(value.st_ctimespec.tv_nsec)]
     }
     public static func scan(session: URL, libraryRoot: URL,
                             durationReader: @Sendable (URL) -> Double? = audioDuration,
@@ -187,11 +202,35 @@ public struct ScarecrowMacRecordingAudioInventory: Equatable, Sendable {
             }
             let imported = segment(url, number: 1, durationReader: durationReader,
                                    expectedSHA256: receipt.audioSHA256,
-                                   expectedFrames: Int64(receipt.frames), expectedSampleRate: measured.rate)
+                                   expectedFrames: Int64(receipt.frames), expectedSampleRate: measured.rate,
+                                   expectedByteCount: Int64(receipt.audioBytes))
             return .init(channels: [.init(name: "imported", segments: [imported])])
         }
         guard !names.contains("iphone_events.jsonl"), regular(session.appendingPathComponent("transcript.jsonl")) else { return .init(unavailableReason: "Recording source is unavailable.") }
+        guard let compactionURL = try? ScarecrowSessionLayout.url(.audioCompaction, in: session),
+              !ScarecrowRecordingAudioTrust.pathExists(compactionURL)
+                || ScarecrowRecordingAudioTrust.compactionRecord(compactionURL) != nil else {
+            let reason = "Audio verification record could not be read."
+            return .init(
+                channels: ["mic", "sys"].map { .init(name: $0, unavailableReason: reason) },
+                unavailableReason: reason, blockedReason: reason)
+        }
+        let compaction = ScarecrowRecordingAudioTrust.pathExists(compactionURL)
+            ? ScarecrowRecordingAudioTrust.compactionRecord(compactionURL) : nil
+        guard let archiveURL = try? ScarecrowSessionLayout.url(.archiveSpans, in: session) else {
+            return .init(unavailableReason: "Audio verification record could not be read.")
+        }
+        let archivePresent = ScarecrowRecordingAudioTrust.pathExists(archiveURL)
+        let archive = archivePresent
+            ? ScarecrowRecordingAudioTrust.archiveDigests(archiveURL, recordingID: session.lastPathComponent) : [:]
+        guard let archive else {
+            let reason = "Audio verification record could not be read."
+            return .init(
+                channels: ["mic", "sys"].map { .init(name: $0, unavailableReason: reason) },
+                unavailableReason: reason, blockedReason: reason)
+        }
         var channels: [ScarecrowRecordingAudioChannel] = []
+        var blockedReason: String?
         for channel in ["mic", "sys"] {
             let base = channel == "mic" ? "audio" : "audio_sys"
             let expression = try! NSRegularExpression(pattern: "^" + base + "(?:_seg([1-9][0-9]*))?\\.(wav|flac)$")
@@ -209,26 +248,94 @@ public struct ScarecrowMacRecordingAudioInventory: Equatable, Sendable {
             }
             guard !buckets.isEmpty else { continue }
             let keys = buckets.keys.sorted()
-            if invalid || keys != Array(1...keys.count) || buckets.values.contains(where: { $0.count != 1 }) {
+            if invalid || keys != Array(1...keys.count) || buckets.values.contains(where: { group in
+                group.count > 2 || Set(group.map(\.pathExtension)).count != group.count
+            }) {
                 channels.append(.init(name: channel, unavailableReason: "Audio segments are missing, duplicated or unsafe.")); continue
             }
-            channels.append(.init(name: channel, segments: keys.map { segment(buckets[$0]![0], number: $0, durationReader: durationReader) }))
+            var segments: [ScarecrowRecordingAudioSegment] = []
+            var channelError: String?
+            for number in keys {
+                let candidates = buckets[number]!
+                let assetID = candidates[0].deletingPathExtension().lastPathComponent
+                let rawEntry = compaction?.assets[assetID]
+                let entry = ScarecrowRecordingAudioTrust.compactionEntry(rawEntry)
+                if rawEntry != nil && entry == nil {
+                    channelError = "Audio source could not be verified."
+                    break
+                }
+                let savedBlock = compaction?.blocked[assetID]
+                if let savedBlock { blockedReason = savedBlock }
+                func expectedDigest(for url: URL) -> ScarecrowRecordingTrustedDigest? {
+                    let expected: ScarecrowRecordingTrustedDigest?
+                    if url.pathExtension == "flac" {
+                        expected = entry?.flac ?? archive[assetID]
+                    } else {
+                        expected = entry?.original ?? archive[assetID]
+                    }
+                    return expected
+                }
+                if candidates.count > 1 || savedBlock != nil {
+                    let matching: [(URL, ScarecrowRecordingTrustedDigest, [Int64])] = candidates.compactMap { url in
+                        guard let expected = expectedDigest(for: url),
+                              let measured = frameReader(url),
+                              measured.frames == expected.frames, measured.rate == expected.sampleRate,
+                              let proof = ScarecrowRecordingAudioTrust.verifiedDigest(
+                                url, expectedBytes: expected.byteCount
+                              ), proof.sha256 == expected.sha256 else { return nil }
+                        return (url, expected, proof.identity)
+                    }
+                    guard !matching.isEmpty else {
+                        channelError = "Audio source could not be verified."
+                        break
+                    }
+                    let chosen = matching.first(where: { $0.0.pathExtension == "flac" }) ?? matching[0]
+                    segments.append(segment(
+                        chosen.0, number: number, durationReader: durationReader,
+                        expectedSHA256: chosen.1.sha256, expectedFrames: chosen.1.frames,
+                        expectedSampleRate: chosen.1.sampleRate, expectedByteCount: chosen.1.byteCount,
+                        verifiedIdentity: chosen.2))
+                } else {
+                    let chosen = candidates[0]
+                    let expected = expectedDigest(for: chosen)
+                    if let expected {
+                        let currentByteCount = ((try? FileManager.default.attributesOfItem(atPath: chosen.path))?[.size]
+                            as? NSNumber)?.int64Value
+                        guard currentByteCount == expected.byteCount else {
+                            channelError = "Audio source could not be verified."
+                            break
+                        }
+                    }
+                    segments.append(segment(
+                        chosen, number: number, durationReader: durationReader,
+                        expectedSHA256: expected?.sha256, expectedFrames: expected?.frames,
+                        expectedSampleRate: expected?.sampleRate, expectedByteCount: expected?.byteCount))
+                }
+            }
+            if let channelError {
+                channels.append(.init(name: channel, unavailableReason: channelError))
+            } else {
+                channels.append(.init(name: channel, segments: segments))
+            }
         }
         let mixed = ScarecrowRecordingMixedAlignment.availability(
             session: session, mic: channels.first { $0.name == "mic" }, system: channels.first { $0.name == "sys" },
             frameReader: frameReader)
-        return .init(channels: channels, unavailableReason: channels.isEmpty ? "No verified playable audio." : nil, mixed: mixed)
+        return .init(channels: channels, unavailableReason: channels.isEmpty ? "No verified playable audio." : nil,
+                     mixed: mixed, blockedReason: blockedReason)
     }
     private static func segment(_ url: URL, number: Int, durationReader: (URL) -> Double?,
                                 expectedSHA256: String? = nil, expectedFrames: Int64? = nil,
-                                expectedSampleRate: Int? = nil) -> ScarecrowRecordingAudioSegment {
+                                expectedSampleRate: Int? = nil, expectedByteCount: Int64? = nil,
+                                verifiedIdentity: [Int64]? = nil) -> ScarecrowRecordingAudioSegment {
         let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
         let duration = durationReader(url)
         return .init(number: number, url: url, duration: duration.flatMap { $0.isFinite && $0 > 0 ? $0 : nil },
                      byteCount: (attrs?[.size] as? NSNumber)?.int64Value ?? -1,
                      modifiedAt: attrs?[.modificationDate] as? Date,
                      expectedSHA256: expectedSHA256, expectedFrames: expectedFrames,
-                     expectedSampleRate: expectedSampleRate)
+                     expectedSampleRate: expectedSampleRate, expectedByteCount: expectedByteCount,
+                     verifiedIdentity: verifiedIdentity)
     }
     private static func typedSupportTempNames(files: [URL], session: URL) -> Set<String>? {
         let expression = try! NSRegularExpression(
@@ -367,21 +474,12 @@ public struct ScarecrowMacRecordingAudioInventory: Equatable, Sendable {
         return Double(file.length) / file.processingFormat.sampleRate
     }
     static func json(_ url: URL, limit: Int = 4 * 1024 * 1024) -> [String: Any]? {
-        guard regular(url), let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= limit,
-              let data = try? Data(contentsOf: url), data.count <= limit else { return nil }
-        return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        ScarecrowRecordingAudioTrust.json(url, limit: limit)
     }
     private static func hash(_ url: URL, bytes: Int64, digest: String) -> Bool {
-        guard regular(url), bytes >= 0, bytes <= 2 * 1024 * 1024 * 1024,
-              let handle = try? FileHandle(forReadingFrom: url) else { return false }
-        defer { try? handle.close() }
-        var hasher = SHA256(); var size: Int64 = 0
-        do {
-            while let data = try handle.read(upToCount: 1024 * 1024), !data.isEmpty {
-                size += Int64(data.count); guard size <= bytes else { return false }; hasher.update(data: data)
-            }
-        } catch { return false }
-        return size == bytes && hasher.finalize().map { String(format: "%02x", $0) }.joined() == digest
+        guard bytes >= 0, bytes <= maxVerifiedAudioBytes,
+              let result = ScarecrowRecordingAudioTrust.verifiedDigest(url, expectedBytes: bytes) else { return false }
+        return result.sha256 == digest
     }
     private static func verifiedPhone(session: URL, root: URL) -> Bool {
         guard let receipt = json(session.appendingPathComponent("phone_import.json"), limit: 256 * 1024),

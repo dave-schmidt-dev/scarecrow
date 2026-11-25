@@ -108,6 +108,17 @@ class QueryMixin:
         return self._first_callback_received
 
     @property
+    def first_callback_monotonic_ns(self) -> int | None:
+        """Shared host-clock receipt stamp for this stream's first callback."""
+        stamp = self._first_callback_monotonic_ns
+        return stamp if type(stamp) is int and stamp > 0 else None
+
+    @property
+    def callback_silence_diagnostic(self) -> dict[str, int | bool]:
+        """Exact zero counts from at most 100 callbacks after restart/resume."""
+        return dict(self._callback_silence_diagnostic)
+
+    @property
     def aggregate_uid(self) -> str | None:
         """UID of the live mic+tap aggregate, or None if none is open yet.
 

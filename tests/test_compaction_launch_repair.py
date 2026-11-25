@@ -36,6 +36,24 @@ def _wait_for_repair(directory: Path) -> None:
     assert "audio" not in record["blocked"]
 
 
+def _wait_for_block(directory: Path) -> dict:
+    result: list[dict] = []
+
+    def blocked() -> bool:
+        if (directory / WORK_DIR_NAME).exists() or not (
+            directory / RECORD_NAME
+        ).is_file():
+            return False
+        record = json.loads((directory / RECORD_NAME).read_text())
+        if record.get("blocked", {}).get("audio"):
+            result[:] = [record]
+            return True
+        return False
+
+    wait_until(blocked, message="unsafe interrupted audio was not marked blocked")
+    return result[0]
+
+
 def test_launch_repairs_interrupted_compaction_without_recording(
     tmp_path, short_socket_dir
 ):
@@ -77,3 +95,32 @@ def test_launch_defers_interrupted_compaction_until_recording_stops(
         _wait_for_repair(directory)
     finally:
         server.close()
+
+
+def test_launch_sweep_preserves_blocked_audio_and_reason_across_relaunch(
+    tmp_path, short_socket_dir
+):
+    directory = _interrupted_recording(tmp_path)
+    flac = directory / "audio.flac"
+    flac.write_bytes(b"synthetic damaged FLAC")
+    originals = {
+        "audio.wav": (directory / "audio.wav").read_bytes(),
+        "audio.flac": flac.read_bytes(),
+    }
+
+    blocked_record = None
+    for index in (1, 2):
+        _, runtime, _ = _sync_runtime(tmp_path, name=f"active-{index}")
+        server = NativeBridgeServer(
+            short_socket_dir / f"repair-{index}.sock", runtime=runtime
+        )
+        try:
+            server.start()
+            blocked_record = _wait_for_block(directory)
+        finally:
+            server.close()
+
+        assert (directory / "audio.wav").read_bytes() == originals["audio.wav"]
+        assert flac.read_bytes() == originals["audio.flac"]
+        saved = json.loads((directory / RECORD_NAME).read_text())
+        assert saved["blocked"] == blocked_record["blocked"]

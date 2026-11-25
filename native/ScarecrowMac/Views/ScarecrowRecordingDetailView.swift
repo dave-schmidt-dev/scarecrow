@@ -104,7 +104,7 @@ struct ScarecrowRecordingDetailView: View {
                 if let details = row.details { Text(details).foregroundStyle(Color.scarecrowTextSecondary) }
                 if let phase = row.processingPhase { Text("Phase: \(phase)").scarecrowFont(.caption) }
                 if row.processingState == .complete,
-                   row.audioInventory.channels.contains(where: { $0.unavailableReason == nil && !$0.segments.isEmpty }),
+                   Self.offersAudioControls(for: row.audioInventory),
                    let audioLibraryRoot {
                     ScarecrowRecordingDetailAudioControls(
                         row: row, playback: audioPlayback, libraryRoot: audioLibraryRoot,
@@ -449,6 +449,13 @@ struct ScarecrowRecordingDetailView: View {
         if case .legacyReprocess = row.recoveryDisposition { return "Reprocess…" }
         return recoveryLabel(row.processingState)
     }
+
+    static func offersAudioControls(for inventory: ScarecrowMacRecordingAudioInventory) -> Bool {
+        inventory.channels.contains(where: { $0.unavailableReason == nil && !$0.segments.isEmpty })
+            || inventory.unavailableReason != nil
+            || inventory.channels.contains(where: { $0.unavailableReason != nil })
+            || inventory.blockedReason != nil
+    }
 }
 
 extension ScarecrowMacRecordingRow.ProcessingState {
@@ -477,13 +484,17 @@ private struct ScarecrowRecordingDetailAudioControls: View {
     @Binding var selection: String
     @State private var scrubPosition = 0.0
     @State private var isScrubbing = false
+    @State private var rescannedInventory: ScarecrowMacRecordingAudioInventory?
+    @State private var isRechecking = false
+
+    private var inventory: ScarecrowMacRecordingAudioInventory { rescannedInventory ?? row.audioInventory }
 
     private var channels: [ScarecrowRecordingAudioChannel] {
-        row.audioInventory.channels.filter { $0.unavailableReason == nil && !$0.segments.isEmpty }
+        inventory.channels.filter { $0.unavailableReason == nil && !$0.segments.isEmpty }
     }
 
     private var options: [String] {
-        channels.map(\.name) + (row.audioInventory.mixed?.mix == nil ? [] : [ScarecrowRecordingMixedAlignment.channelName])
+        channels.map(\.name) + (inventory.mixed?.mix == nil ? [] : [ScarecrowRecordingMixedAlignment.channelName])
     }
 
     private var ownsCurrentPlayback: Bool {
@@ -520,7 +531,7 @@ private struct ScarecrowRecordingDetailAudioControls: View {
                     Image(systemName: isCurrentPlaybackPlaying ? "pause.fill" : "play.fill")
                 }
                 .buttonStyle(ScarecrowMacActionButtonStyle(emphasis: .prominent))
-                .disabled(playback.isPreparing)
+                .disabled(playback.isPreparing || options.isEmpty)
                 .help(isCurrentPlaybackPlaying ? "Pause audio" : "Play audio")
                 .accessibilityLabel(isCurrentPlaybackPlaying ? "Pause audio" : "Play audio")
                 .accessibilityIdentifier("scarecrow.recording.audio.playPause")
@@ -545,6 +556,19 @@ private struct ScarecrowRecordingDetailAudioControls: View {
                     .disabled(playback.recordingID != row.canonicalDirectoryName)
                     .help("Stop audio")
                     .accessibilityIdentifier("scarecrow.recording.audio.stop")
+            }
+            if options.isEmpty {
+                Text(inventory.blockedReason ?? inventory.unavailableReason
+                     ?? inventory.channels.compactMap(\.unavailableReason).first
+                     ?? "No verified audio source is available.")
+                    .scarecrowFont(.caption).foregroundStyle(Color.scarecrowError)
+                    .accessibilityIdentifier("scarecrow.recording.audio.unavailable")
+                Button(isRechecking ? "Checking audio…" : "Retry audio check") {
+                    retryAudioCheck()
+                }
+                .buttonStyle(ScarecrowMacActionButtonStyle())
+                .disabled(isRechecking)
+                .accessibilityIdentifier("scarecrow.recording.audio.recheck")
             }
             if let duration = playback.duration, duration > 0,
                playback.recordingID == row.canonicalDirectoryName, playback.canSeek {
@@ -579,7 +603,12 @@ private struct ScarecrowRecordingDetailAudioControls: View {
                 selection = defaultChannel
             }
         }
-        .onChange(of: row.canonicalDirectoryName) { _, _ in selection = defaultChannel }
+        .onChange(of: row.canonicalDirectoryName) { _, _ in
+            rescannedInventory = nil
+            isRechecking = false
+            selection = defaultChannel
+        }
+        .onChange(of: row.audioInventory) { _, latest in rescannedInventory = latest }
         .onChange(of: playback.position) { _, position in
             if !isScrubbing, playback.recordingID == row.canonicalDirectoryName { scrubPosition = position }
         }
@@ -602,7 +631,7 @@ private struct ScarecrowRecordingDetailAudioControls: View {
 
     private func start(_ name: String) {
         if name == ScarecrowRecordingMixedAlignment.channelName,
-           let mix = row.audioInventory.mixed?.mix {
+           let mix = inventory.mixed?.mix {
             playback.playVerifiedMix(mix, recordingID: row.canonicalDirectoryName, libraryRoot: libraryRoot)
         } else if let channel = channels.first(where: { $0.name == name }) {
             playback.playVerifiedChannel(channel, recordingID: row.canonicalDirectoryName,
@@ -610,6 +639,24 @@ private struct ScarecrowRecordingDetailAudioControls: View {
         } else {
             playback.reportUnavailable("This audio channel is no longer available.",
                                         recordingID: row.canonicalDirectoryName)
+        }
+    }
+
+    @MainActor
+    private func retryAudioCheck() {
+        guard !isRechecking else { return }
+        isRechecking = true
+        let root = libraryRoot.standardizedFileURL
+        let session = root.appendingPathComponent(row.canonicalDirectoryName, isDirectory: true)
+        let recordingID = row.canonicalDirectoryName
+        Task {
+            let refreshed = await Task.detached(priority: .utility) {
+                ScarecrowMacRecordingAudioInventory.scan(session: session, libraryRoot: root)
+            }.value
+            guard row.canonicalDirectoryName == recordingID else { return }
+            rescannedInventory = refreshed
+            if !options.contains(selection) { selection = defaultChannel }
+            isRechecking = false
         }
     }
 }

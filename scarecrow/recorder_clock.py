@@ -21,7 +21,16 @@ class RecorderSourceClockMixin:
         clock = self._clock
         return drain if clock is None else clock.resolve(drain)
 
-    def _buffer_chunk(self, data, rms, frames: int, queued: bool, ticket=None) -> None:
+    def _buffer_chunk(
+        self,
+        data,
+        rms,
+        frames: int,
+        queued: bool,
+        ticket=None,
+        *,
+        callback_entry_ns: int | None = None,
+    ) -> None:
         """Buffer one chunk with its clock span; any clock fault keeps the chunk
         as legacy explicit-unknown rather than losing transcription audio."""
         clock = self._clock
@@ -33,13 +42,46 @@ class RecorderSourceClockMixin:
                     else clock.callback(frames, queued=queued, audible=True)
                 )
                 if span is not None:
-                    self._buffer.append_with_spans(data, rms, span)
+                    self._buffer.append_with_spans(
+                        data,
+                        rms,
+                        span,
+                        callback_entry_ns=callback_entry_ns,
+                    )
                     return
             except ValueError:
                 logging.getLogger(__name__).warning(
                     "Source clock rejected a chunk; recording it as unknown"
                 )
-        self._buffer.append(data, rms)
+        self._buffer.append(data, rms, callback_entry_ns=callback_entry_ns)
+
+    def drain_buffer_before_callback(self, boundary_ns: int):
+        """Drain only raw chunks proven older than a shared callback boundary."""
+        if type(boundary_ns) is not int or boundary_ns <= 0:
+            return None, "invalid-boundary"
+        with self._progress_lock:
+            if any(stamp < boundary_ns for stamp in self._callbacks_inflight.values()):
+                return None, "inflight"
+            drain, status = self._buffer.drain_before_callback(boundary_ns)
+            return self._resolve_clock(drain), status
+
+    def buffer_callback_relation(self, boundary_ns: int) -> str:
+        """Classify raw buffered callbacks without changing audio or mappings."""
+        if type(boundary_ns) is not int or boundary_ns <= 0:
+            return "invalid-boundary"
+        with self._progress_lock:
+            if any(stamp <= boundary_ns for stamp in self._callbacks_inflight.values()):
+                return "inflight"
+            return self._buffer.callback_relation(boundary_ns)
+
+    def discard_buffer_after_callback(self, boundary_ns: int):
+        """Drop a raw buffer only when every callback is newer than the boundary."""
+        if type(boundary_ns) is not int or boundary_ns <= 0:
+            return 0, "invalid-boundary"
+        with self._progress_lock:
+            if any(stamp <= boundary_ns for stamp in self._callbacks_inflight.values()):
+                return 0, "inflight"
+            return self._buffer.discard_at_or_after_callback(boundary_ns)
 
     def bind_source_clock(self, context, registry=None) -> None:
         """Supply the owner's clock identity; spans stay unknown until bound."""

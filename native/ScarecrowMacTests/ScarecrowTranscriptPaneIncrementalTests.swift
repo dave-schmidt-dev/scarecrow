@@ -1,4 +1,6 @@
+import AppKit
 import Foundation
+import SwiftUI
 import XCTest
 @testable import ScarecrowMac
 
@@ -129,6 +131,61 @@ final class ScarecrowTranscriptPaneIncrementalTests: XCTestCase {
             XCTAssertEqual(full.fastAppends, 0)
             XCTAssertGreaterThan(appendOnlyHeld, 10, "round \(round): held appends take the append path")
         }
+    }
+
+    func testMountedTranscriptRowsKeepDistinctUtterancesInIntentionalSpeakerGroups() async throws {
+        let turns = [
+            ScarecrowSpeakerTurn(id: "synthetic-a", elapsed: 1, source: "mic",
+                                 text: "First synthetic utterance.", speakerID: "speaker-a", speakerName: "Speaker A"),
+            ScarecrowSpeakerTurn(id: "synthetic-b", elapsed: 2, source: "mic",
+                                 text: "Second synthetic utterance.", speakerID: "speaker-a", speakerName: "Speaker A"),
+            ScarecrowSpeakerTurn(id: "synthetic-c", elapsed: 3, source: "mic",
+                                 text: "Third synthetic utterance.", speakerID: "speaker-a", speakerName: "Speaker A"),
+            ScarecrowSpeakerTurn(id: "synthetic-d", elapsed: 4, source: "mic",
+                                 text: "Fourth synthetic utterance.", speakerID: "speaker-b", speakerName: "Speaker B"),
+        ]
+        let items = ScarecrowMacContentView.captureTimelineItems(turns: turns, annotations: [])
+        XCTAssertEqual(items.count, 2, "Consecutive same-speaker turns share one paragraph; a speaker change starts another")
+        let blocks = items.compactMap { item -> ScarecrowSpeakerBlock? in
+            guard case .block(let block) = item else { return nil }
+            return block
+        }
+        guard blocks.count == 2 else { return }
+        XCTAssertEqual(blocks.map { $0.turns.map(\.id) }, [["synthetic-a", "synthetic-b", "synthetic-c"], ["synthetic-d"]])
+
+        let host = NSHostingView(rootView: VStack(alignment: .leading) {
+            ForEach(items) { item in
+                if case .block(let block) = item {
+                    ScarecrowSpeakerBlockRow(block: block, otherSpeakers: [], lastHumanOpID: nil,
+                                             newSpeakerID: nil, onSpeakerOp: nil)
+                }
+            }
+        })
+        host.frame = NSRect(x: 0, y: 0, width: 720, height: 280)
+        let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer { window.contentView = nil; window.close() }
+
+        for _ in 0..<12 {
+            await Task.yield()
+            layout(host)
+        }
+        let displayedText = try ScarecrowRenderedText.read(
+            host, customWords: turns.flatMap { $0.text.split(separator: " ").map(String.init) })
+        for utterance in turns.map(\.text) {
+            XCTAssertTrue(displayedText.localizedCaseInsensitiveContains(utterance),
+                          "The mounted transcript rows must render: \(utterance); rendered text: \(displayedText)")
+        }
+        XCTAssertTrue(displayedText.localizedCaseInsensitiveContains(blocks[0].text),
+                      "The grouped speaker paragraph must retain each distinct utterance")
+        XCTAssertTrue(displayedText.localizedCaseInsensitiveContains(blocks[1].text),
+                      "The next speaker must remain visible in a separate paragraph")
+    }
+
+    private func layout(_ host: NSView) {
+        host.layoutSubtreeIfNeeded()
+        _ = RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.005))
     }
 }
 

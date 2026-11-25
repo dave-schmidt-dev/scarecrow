@@ -89,11 +89,17 @@ def _pinned_digest(path):
         if not stat.S_ISREG(before.st_mode) or before.st_size > _MAX_ASSET_BYTES:
             raise OSError("not a bounded regular file")
         digest = hashlib.sha256()
+        total = 0
         while chunk := os.read(fd, 1 << 20):
+            total += len(chunk)
+            if total > before.st_size or total > _MAX_ASSET_BYTES:
+                raise OSError("asset grew beyond its pinned size")
             digest.update(chunk)
         after = os.fstat(fd)
-        if _identity(before) != _identity(after) or _identity(before) != _identity(
-            Path(path).lstat()
+        if (
+            total != before.st_size
+            or _identity(before) != _identity(after)
+            or _identity(before) != _identity(Path(path).lstat())
         ):
             raise OSError("asset changed during read")
         return digest.hexdigest(), list(_identity(before)), before.st_size
@@ -511,7 +517,14 @@ def _compact_locked(session, work, assets, check, status, allow_missing_registry
                 skipped[asset] = "missing audio"
                 continue
             if "irregular" in (wav_state, flac_state):
-                skipped[asset] = "audio asset is not a regular file"
+                if wav_state is None or flac_state is None:
+                    skipped[asset] = "audio asset is not a regular file"
+                    continue
+                outcome, detail = _block_asset(
+                    session, work, record, asset, "audio asset is not a regular file"
+                )
+                problems[asset] = detail
+                unfinished = unfinished or outcome == "problem"
                 continue
             outcome, detail = _process_asset(
                 session, work, asset, registry, record, check, status, no_registry

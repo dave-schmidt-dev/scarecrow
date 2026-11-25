@@ -6,6 +6,7 @@ replacement backoff, and give-up thresholds.
 
 from __future__ import annotations
 
+import logging
 import math
 import threading
 from unittest.mock import patch
@@ -291,7 +292,7 @@ async def test_recover_aec_if_dead_noop_when_resume_failed_muted_and_no_system_a
         assert owner._aec_capture is old
 
 
-async def test_resume_into_silence_reads_raw_mic_until_first_callback():
+async def test_resume_into_silence_reads_raw_mic_until_first_callback(caplog):
     # Hardware 2026-11-19: a restarted stream delivers no callbacks until
     # system audio plays. That is an idle tap: the raw mic carries speech, no
     # recovery operation runs, and the first callback hands back with a flush.
@@ -320,5 +321,38 @@ async def test_resume_into_silence_reads_raw_mic_until_first_callback():
         stream.feed(np.zeros((480, 2), dtype=np.float32))
         _settle_aec(owner)
         assert aec.has_received_callback
-        assert owner._stt_source() is aec
-        assert owner._pending_raw_flush is True
+        source = owner._stt_source()
+        if source is owner._audio_recorder:
+            assert owner._pending_raw_flush
+            owner._discard_raw_if_aec_alive()
+            assert owner._stt_source() is aec
+        else:
+            # No raw mic block arrived during the silent restart interval, so
+            # no raw-only prefix needs submission before AEC becomes eligible.
+            assert source is aec
+            assert not owner._pending_raw_flush
+        assert not owner._pending_raw_flush
+        diagnostic = aec.callback_silence_diagnostic
+        assert diagnostic == {
+            "active": True,
+            "callbacks": 1,
+            "mic_samples": 480,
+            "mic_exact_zero_samples": 480,
+            "system_samples": 480,
+            "system_exact_zero_samples": 480,
+        }
+
+        mixed = np.zeros((480, 2), dtype=np.float32)
+        mixed[:20, 0] = 0.25
+        mixed[:30, 1] = 0.5
+        with caplog.at_level(
+            logging.WARNING, logger="scarecrow.aec_capture.processing"
+        ):
+            stream.feed(mixed)
+            _settle_aec(owner)
+        diagnostic = aec.callback_silence_diagnostic
+        assert diagnostic["callbacks"] == 2
+        assert diagnostic["mic_samples"] == diagnostic["system_samples"] == 960
+        assert diagnostic["mic_exact_zero_samples"] == 940
+        assert diagnostic["system_exact_zero_samples"] == 930
+        assert not any("silence" in row.getMessage().lower() for row in caplog.records)

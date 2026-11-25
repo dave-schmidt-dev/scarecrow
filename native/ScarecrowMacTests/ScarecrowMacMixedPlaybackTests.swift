@@ -1,4 +1,5 @@
 import AVFoundation
+import CryptoKit
 import XCTest
 @testable import ScarecrowMac
 
@@ -18,12 +19,45 @@ final class ScarecrowMacMixedPlaybackTests: XCTestCase {
         let session = root.appendingPathComponent("synthetic")
         try FileManager.default.createDirectory(at: session, withIntermediateDirectories: true)
         try Data([0]).write(to: session.appendingPathComponent("transcript.jsonl"))
+        var assets: [[String: Any]] = []
         for name in files {
             let url = session.appendingPathComponent(name)
             if real { try writeSilence(url, frames: name.hasPrefix("audio_sys") ? 4_000 : 8_000) }
             else { try Data([0]).write(to: url) }
+            let assetID = url.deletingPathExtension().lastPathComponent
+            if !assets.contains(where: { $0["audio_asset_id"] as? String == assetID }) {
+                assets.append(archiveAsset(url, recordingID: session.lastPathComponent))
+            }
         }
+        try writeArchive(assets, to: session)
         return session
+    }
+    private func archiveAsset(_ url: URL, recordingID: String) -> [String: Any] {
+        let id = url.deletingPathExtension().lastPathComponent
+        let source = id.contains("_sys") ? "sys" : "mic"
+        let segment = id.range(of: #"_seg([1-9][0-9]*)$"#, options: .regularExpression) != nil
+            ? String(id.split(separator: "_").last?.dropFirst(3) ?? "1") : "1"
+        let bytes = (try? Data(contentsOf: url)) ?? Data()
+        let digest = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+        let frames = id.hasPrefix("audio_sys") ? 4_000 : 8_000
+        let context: [String: Any] = [
+            "recording_id": recordingID, "source": source, "segment_id": segment,
+            "audio_asset_id": id
+        ]
+        return [
+            "audio_asset_id": id, "source": source, "segment_id": segment,
+            "sample_rate": rate, "channel_layout": ["ch0"], "written_frames": frames,
+            "terminal_status": "complete", "unknown_reason": NSNull(),
+            "contexts": [context], "audio_sha256": digest,
+            "audio_identity": [1, 2, bytes.count, 0, 0]
+        ]
+    }
+    private func writeArchive(_ assets: [[String: Any]], to session: URL) throws {
+        let value: [String: Any] = [
+            "schema_version": 1, "recording_id": session.lastPathComponent, "assets": assets
+        ]
+        try JSONSerialization.data(withJSONObject: value)
+            .write(to: session.appendingPathComponent("archive_spans.json"))
     }
     private func writeSilence(_ url: URL, frames: Int) throws {
         let format = try XCTUnwrap(AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: Double(rate), channels: 1, interleaved: false))
@@ -51,7 +85,7 @@ final class ScarecrowMacMixedPlaybackTests: XCTestCase {
         contexts: [[String: Any]]? = nil
     ) throws {
         let context: [String: Any] = [
-            "recording_id": "recording", "capture_generation": 1,
+            "recording_id": session.lastPathComponent, "capture_generation": 1,
             "source": "mic", "segment_id": "1", "audio_asset_id": "aec_near_input",
             "clock_epoch_id": "epoch", "sample_rate": rate, "channel_layout": ["ch0"],
             "config_digest": String(repeating: "a", count: 64),
@@ -66,20 +100,52 @@ final class ScarecrowMacMixedPlaybackTests: XCTestCase {
             "provenance_file": "aec_near_input.provenance.jsonl",
             "provenance_sha256": status == "complete" ? String(repeating: "a", count: 64) : NSNull()
         ]
-        let registry: [String: Any] = [
-            "schema_version": 1, "recording_id": "recording", "assets": [asset]
-        ]
-        try JSONSerialization.data(withJSONObject: registry)
-            .write(to: session.appendingPathComponent("archive_spans.json"))
+        let saved = try JSONSerialization.jsonObject(
+            with: Data(contentsOf: session.appendingPathComponent("archive_spans.json"))) as! [String: Any]
+        try writeArchive((saved["assets"] as! [[String: Any]]) + [asset], to: session)
     }
     private func scan(_ session: URL, frames: [String: Int] = ["audio": 8_000, "audio_sys": 4_000]) -> ScarecrowMacRecordingAudioInventory {
         let rate = rate
         return ScarecrowMacRecordingAudioInventory.scan(
             session: session, libraryRoot: session.deletingLastPathComponent(), durationReader: { _ in 0.5 },
-            frameReader: { url in frames[url.deletingPathExtension().lastPathComponent].map { (Int64($0), rate) } })
+            frameReader: { url in
+                let stem = url.deletingPathExtension().lastPathComponent
+                let base = stem.replacingOccurrences(of: #"_seg[1-9][0-9]*$"#, with: "", options: .regularExpression)
+                if let count = frames[stem] { return (Int64(count), rate) }
+                return frames[base].map { (Int64($0), rate) }
+            })
+    }
+    private func writeCompaction(_ session: URL, wrongOriginal: Bool = false,
+                                 wrongFlac: Bool = false, malformed: Bool = false,
+                                 blocked: [String: String] = [:]) throws {
+        let wavData = try Data(contentsOf: session.appendingPathComponent("audio.wav"))
+        let flacData = try Data(contentsOf: session.appendingPathComponent("audio.flac"))
+        let digest: (Data) -> String = { data in
+            SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        }
+        let entry: [String: Any] = [
+            "original": [
+                "sha256": wrongOriginal ? String(repeating: "a", count: 64) : digest(wavData),
+                "descriptor": [1, 2, wavData.count, 0, 0], "byte_count": wavData.count
+            ],
+            "pcm_sha256": String(repeating: "b", count: 64),
+            "frames": 8_000, "sample_rate": rate, "channels": 1, "subtype": "PCM_16",
+            "flac": [
+                "sha256": wrongFlac ? String(repeating: "c", count: 64) : digest(flacData),
+                "byte_count": flacData.count
+            ]
+        ]
+        var savedEntry = entry
+        if malformed { savedEntry.removeValue(forKey: "frames") }
+        let record: [String: Any] = [
+            "schema": "scarecrow.audio_compaction.v1", "assets": ["audio": savedEntry],
+            "blocked": blocked
+        ]
+        try JSONSerialization.data(withJSONObject: record)
+            .write(to: session.appendingPathComponent("audio_compaction.json"))
     }
 
-    func testQualifiedRecordingOffersMixedOnOneTimelineWithAScrubber() throws {
+    func testQualifiedRecordingOffersMixedOnOneTimelineWithAScrubber() async throws {
         let session = try session(scratch()); try write(verdict(), to: session)
         let inventory = scan(session)
         XCTAssertEqual(inventory.channels.map(\.name), ["mic", "sys"], "Mixed is not a third source channel")
@@ -90,11 +156,17 @@ final class ScarecrowMacMixedPlaybackTests: XCTestCase {
         var plays: [Double] = []; var callbacks: [(Result<Void, Error>) -> Void] = []
         let playback = ScarecrowRecordingPlayback(segmentPlayer: { _, offset, completion in
             plays.append(offset); callbacks.append(completion); return {}
+        }, verificationTimeout: 2, assetVerifier: { verification in
+            (verification.audioSHA256, (verification.assetFrames, verification.sampleRate))
         })
         playback.playVerifiedMix(mix, recordingID: "synthetic")
+        for _ in 0..<100 where playback.isPreparing { try await Task.sleep(for: .milliseconds(10)) }
         XCTAssertEqual(playback.channelName, "mixed"); XCTAssertTrue(playback.isPlaying)
         XCTAssertEqual(playback.duration ?? 0, 0.5, accuracy: 1e-9); XCTAssertTrue(playback.canSeek)
-        playback.seek(to: 0.3); XCTAssertEqual(plays.last ?? 0, 0.3, accuracy: 1e-9); XCTAssertEqual(playback.position, 0.3, accuracy: 1e-9)
+        playback.seek(to: 0.3)
+        for _ in 0..<100 where playback.isPreparing { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(plays.last ?? 0, 0.3, accuracy: 1e-9)
+        XCTAssertEqual(playback.position, 0.3, accuracy: 1e-9)
         callbacks.last?(.success(())); XCTAssertFalse(playback.isPlaying); XCTAssertEqual(playback.position, 0.5, accuracy: 1e-9)
     }
 
@@ -137,6 +209,92 @@ final class ScarecrowMacMixedPlaybackTests: XCTestCase {
         let other = try scratch()
         let segmented = try session(other, files: ["audio.wav", "audio_seg2.wav", "audio_sys.wav"]); try write(verdict(), to: segmented)
         XCTAssertEqual(scan(segmented).mixed?.unavailableReason, "Audio changed after its timing was recorded.")
+    }
+
+    func testLegacySingleWavWithoutArchiveRegistryRemainsAvailable() throws {
+        let session = try session(scratch(), files: ["audio.wav"])
+        try FileManager.default.removeItem(at: session.appendingPathComponent("archive_spans.json"))
+
+        let inventory = scan(session)
+
+        let mic = try XCTUnwrap(inventory.channels.first { $0.name == "mic" })
+        XCTAssertNil(inventory.unavailableReason)
+        XCTAssertNil(mic.unavailableReason)
+        XCTAssertEqual(mic.segments.first?.url.lastPathComponent, "audio.wav")
+        XCTAssertNil(mic.segments.first?.expectedSHA256)
+    }
+
+    func testCompactionSelectionChoosesTheProvenFlacOrWavAndBlocksNeither() throws {
+        let both = try session(scratch(), files: ["audio.wav", "audio.flac", "audio_sys.wav"])
+        try writeCompaction(both, blocked: ["audio": "synthetic interrupted swap"])
+        let bothInventory = scan(both)
+        XCTAssertEqual(bothInventory.channels.first { $0.name == "mic" }?.segments.first?.url.lastPathComponent,
+                       "audio.flac", "Both recorded digests match, so the compacted copy is selected.")
+        XCTAssertEqual(bothInventory.blockedReason, "synthetic interrupted swap")
+
+        let one = try session(scratch(), files: ["audio.wav", "audio.flac", "audio_sys.wav"])
+        try writeCompaction(one, wrongFlac: true)
+        let oneInventory = scan(one)
+        XCTAssertEqual(oneInventory.channels.first { $0.name == "mic" }?.segments.first?.url.lastPathComponent,
+                       "audio.wav", "A single matching recorded digest remains playable.")
+
+        let neither = try session(scratch(), files: ["audio.wav", "audio.flac", "audio_sys.wav"])
+        try writeCompaction(neither, wrongOriginal: true, wrongFlac: true)
+        XCTAssertEqual(scan(neither).channels.first { $0.name == "mic" }?.unavailableReason,
+                       "Audio source could not be verified.")
+    }
+
+    func testMalformedCompactionAndSymlinkAudioStayBlocked() throws {
+        let malformed = try session(scratch(), files: ["audio.wav", "audio.flac", "audio_sys.wav"])
+        try writeCompaction(malformed, malformed: true)
+        XCTAssertEqual(scan(malformed).channels.first { $0.name == "mic" }?.unavailableReason,
+                       "Audio source could not be verified.")
+
+        let linked = try session(scratch(), files: ["audio.wav", "audio_sys.wav"])
+        let original = linked.appendingPathComponent("audio.wav")
+        let target = linked.appendingPathComponent("outside.wav")
+        try Data([1]).write(to: target)
+        try FileManager.default.removeItem(at: original)
+        try FileManager.default.createSymbolicLink(at: original, withDestinationURL: target)
+        XCTAssertEqual(scan(linked).channels.first { $0.name == "mic" }?.unavailableReason,
+                       "Audio segments are missing, duplicated or unsafe.")
+    }
+
+    func testRescanRecomputesSelectionAfterChosenFlacIsTampered() throws {
+        let session = try session(scratch(), files: ["audio.wav", "audio.flac", "audio_sys.wav"])
+        try writeCompaction(session)
+        let first = try XCTUnwrap(scan(session).channels.first { $0.name == "mic" }?.segments.first)
+        XCTAssertEqual(first.url.lastPathComponent, "audio.flac")
+        try Data([9]).write(to: first.url)
+        XCTAssertFalse(first.isCurrent())
+
+        let rescanned = scan(session)
+        XCTAssertEqual(rescanned.channels.first { $0.name == "mic" }?.segments.first?.url.lastPathComponent,
+                       "audio.wav", "The next read-only scan may select the remaining proven source.")
+    }
+
+    func testConcurrentSwapDuringMixedVerificationPreventsPlayback() async throws {
+        let session = try session(scratch())
+        try write(verdict(), to: session)
+        let mix = try XCTUnwrap(scan(session).mixed?.mix)
+        var playCount = 0
+        let playback = ScarecrowRecordingPlayback(segmentPlayer: { _, _, _ in
+            playCount += 1; return {}
+        }, verificationTimeout: 2, assetVerifier: { verification in
+            if verification.url.lastPathComponent == "audio_sys.wav" {
+                let original = verification.url
+                let replacement = original.appendingPathExtension("replacement")
+                try? Data([0]).write(to: replacement)
+                try? FileManager.default.removeItem(at: original)
+                try? FileManager.default.moveItem(at: replacement, to: original)
+            }
+            return (verification.audioSHA256, (verification.assetFrames, verification.sampleRate))
+        })
+        playback.playVerifiedMix(mix, recordingID: "synthetic")
+        for _ in 0..<100 where playback.isPreparing { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertFalse(playback.isPlaying)
+        XCTAssertEqual(playCount, 0)
+        XCTAssertTrue(playback.error?.contains("changed") == true)
     }
 
     func testTypedAecSupportAssetDoesNotBecomeAPlaybackChannel() throws {

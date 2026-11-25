@@ -19,7 +19,10 @@ public struct ScarecrowRecordingMix: Equatable, Sendable {
     /// One timeline segment, so position and seeking reuse the channel clock.
     var channel: ScarecrowRecordingAudioChannel {
         .init(name: ScarecrowRecordingMixedAlignment.channelName, segments: [
-            .init(number: 1, url: mic.url, duration: duration, byteCount: mic.byteCount, modifiedAt: mic.modifiedAt),
+            .init(number: 1, url: mic.url, duration: duration, byteCount: mic.byteCount,
+                  modifiedAt: mic.modifiedAt, expectedSHA256: mic.expectedSHA256,
+                  expectedFrames: micFrames, expectedSampleRate: micRate,
+                  expectedByteCount: mic.expectedByteCount, verifiedIdentity: mic.verifiedIdentity),
         ])
     }
     func isCurrent() -> Bool { mic.isCurrent() && system.isCurrent() }
@@ -86,6 +89,9 @@ public enum ScarecrowRecordingMixedAlignment {
               let micSegment = mic.segments.first, let systemSegment = system.segments.first,
               micSegment.url.deletingPathExtension().lastPathComponent == "audio",
               systemSegment.url.deletingPathExtension().lastPathComponent == "audio_sys",
+              micSegment.expectedSHA256 != nil, systemSegment.expectedSHA256 != nil,
+              micSegment.expectedFrames != nil, systemSegment.expectedFrames != nil,
+              micSegment.expectedSampleRate != nil, systemSegment.expectedSampleRate != nil,
               let micFile = frameReader(micSegment.url), let systemFile = frameReader(systemSegment.url),
               micFile.frames == micAsset.frames, micFile.rate == micAsset.rate,
               systemFile.frames == systemAsset.frames, systemFile.rate == systemAsset.rate else {

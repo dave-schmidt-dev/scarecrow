@@ -27,7 +27,7 @@ public final class ScarecrowRecordingPlayback: ObservableObject {
     private var finishObserver: NSObjectProtocol?
     private var failureObserver: NSObjectProtocol?
     private var loadTask: Task<Void, Never>?
-    private var verificationTask: Task<(String?, (frames: Int64, rate: Int)?), Never>?
+    private var verificationTask: Task<[(String?, (frames: Int64, rate: Int)?)], Never>?
     private var verificationTimeoutTask: Task<Void, Never>?
     private var verificationTimeoutNanoseconds: UInt64 = 60_000_000_000
     private var assetVerifier: @Sendable (ScarecrowRecordingAssetVerification) -> (String?, (frames: Int64, rate: Int)?) = {
@@ -289,26 +289,42 @@ public final class ScarecrowRecordingPlayback: ObservableObject {
         }
         segmentIndex = index
         position = channel.globalPosition(index: index, localTime: offset) ?? offset
-        let segmentVerification: ScarecrowRecordingAssetVerification?
-        if let verification {
-            segmentVerification = verification
+        let segmentVerifications: [ScarecrowRecordingAssetVerification]
+        if let mix {
+            guard let micSHA = mix.mic.expectedSHA256, let micFrames = mix.mic.expectedFrames,
+                  let micRate = mix.mic.expectedSampleRate,
+                  let systemSHA = mix.system.expectedSHA256, let systemFrames = mix.system.expectedFrames,
+                  let systemRate = mix.system.expectedSampleRate else {
+                fail("Mixed audio could not be verified."); return
+            }
+            segmentVerifications = [
+                .init(url: mix.mic.url, audioSHA256: micSHA, assetFrames: micFrames,
+                      sampleRate: micRate, byteCount: mix.mic.expectedByteCount ?? mix.mic.byteCount),
+                .init(url: mix.system.url, audioSHA256: systemSHA, assetFrames: systemFrames,
+                      sampleRate: systemRate, byteCount: mix.system.expectedByteCount ?? mix.system.byteCount)
+            ]
+        } else if let verification {
+            segmentVerifications = [verification]
         } else if let digest = segment.expectedSHA256,
                   let frames = segment.expectedFrames,
                   let rate = segment.expectedSampleRate {
-            segmentVerification = .init(url: segment.url, audioSHA256: digest,
-                                        assetFrames: frames, sampleRate: rate)
+            segmentVerifications = [.init(url: segment.url, audioSHA256: digest,
+                                          assetFrames: frames, sampleRate: rate,
+                                          byteCount: segment.expectedByteCount ?? segment.byteCount)]
         } else {
-            segmentVerification = nil
+            segmentVerifications = []
         }
-        if let segmentVerification {
-            guard Self.verificationURL(segmentVerification.url, belongsTo: segment, mix: mix) else {
+        if !segmentVerifications.isEmpty {
+            guard segmentVerifications.allSatisfy({
+                Self.verificationURL($0.url, belongsTo: segment, mix: mix)
+            }) else {
                 fail("Audio position does not match this recording."); return
             }
             isPreparing = true
             isPlaying = false
             let assetVerifier = self.assetVerifier
             verificationTask = Task.detached(priority: .utility) {
-                assetVerifier(segmentVerification)
+                segmentVerifications.map { assetVerifier($0) }
             }
             guard let verificationTask else { fail("Audio verification could not start."); return }
             loadTask = Task { [weak self] in
@@ -319,10 +335,13 @@ public final class ScarecrowRecordingPlayback: ObservableObject {
                 self.verificationTask = nil
                 verificationTimeoutTask?.cancel(); verificationTimeoutTask = nil
                 isPreparing = false
-                guard measured.0 == segmentVerification.audioSHA256,
-                      measured.1?.frames == segmentVerification.assetFrames,
-                      measured.1?.rate == segmentVerification.sampleRate,
-                      ScarecrowMacRecordingAudioInventory.regular(segmentVerification.url),
+                let verified = zip(segmentVerifications, measured).allSatisfy { expected, actual in
+                    actual.0 == expected.audioSHA256
+                        && actual.1?.frames == expected.assetFrames
+                        && actual.1?.rate == expected.sampleRate
+                        && ScarecrowMacRecordingAudioInventory.regular(expected.url)
+                }
+                guard measured.count == segmentVerifications.count, verified,
                       segment.isCurrent(), mix?.isCurrent() ?? true,
                       (try? readLease?.validate()) != nil else {
                     fail("Audio changed since this position was recorded.")
@@ -395,30 +414,36 @@ public final class ScarecrowRecordingPlayback: ObservableObject {
         var before = Darwin.stat()
         guard Darwin.fstat(descriptor, &before) == 0,
               (before.st_mode & S_IFMT) == S_IFREG, before.st_size >= 0,
+              before.st_size <= 2 * 1024 * 1024 * 1024,
               verification.byteCount == nil || Int64(before.st_size) == verification.byteCount else { return nil }
+        var openedPath = Darwin.stat()
+        guard Darwin.lstat(url.path, &openedPath) == 0,
+              ScarecrowMacRecordingAudioInventory.identity(openedPath)
+                == ScarecrowMacRecordingAudioInventory.identity(before) else { return nil }
         if let expected = verification.modifiedNanoseconds,
            !ScarecrowMacRecordingAudioInventory.fileSizeAndModificationMatch(
                 url, byteCount: Int64(before.st_size), modifiedNanoseconds: expected) { return nil }
         var hasher = SHA256()
-        var total: Int64 = 0
+        var remaining = Int64(before.st_size)
         do {
-            while let data = try handle.read(upToCount: 1_048_576), !data.isEmpty {
+            while remaining > 0 {
+                guard let data = try handle.read(upToCount: Int(min(1_048_576, remaining))), !data.isEmpty else { return nil }
                 guard !Task.isCancelled else { return nil }
-                total += Int64(data.count)
-                guard total <= Int64(before.st_size) else { return nil }
                 hasher.update(data: data)
+                remaining -= Int64(data.count)
             }
+            guard (try handle.read(upToCount: 1) ?? Data()).isEmpty else { return nil }
         } catch {
             return nil
         }
         var after = Darwin.stat()
+        var named = Darwin.stat()
         guard Darwin.fstat(descriptor, &after) == 0,
-              total == Int64(before.st_size), before.st_dev == after.st_dev,
-              before.st_ino == after.st_ino, before.st_size == after.st_size,
-              before.st_mtimespec.tv_sec == after.st_mtimespec.tv_sec,
-              before.st_mtimespec.tv_nsec == after.st_mtimespec.tv_nsec,
-              before.st_ctimespec.tv_sec == after.st_ctimespec.tv_sec,
-              before.st_ctimespec.tv_nsec == after.st_ctimespec.tv_nsec else { return nil }
+              Darwin.lstat(url.path, &named) == 0,
+              ScarecrowMacRecordingAudioInventory.identity(before)
+                == ScarecrowMacRecordingAudioInventory.identity(after),
+              ScarecrowMacRecordingAudioInventory.identity(before)
+                == ScarecrowMacRecordingAudioInventory.identity(named) else { return nil }
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
     private func startPlayer(_ item: AVPlayerItem, offset: Double, token: Int, itemToken: Int, index: Int, play: Bool = true) {
