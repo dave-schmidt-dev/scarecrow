@@ -278,6 +278,9 @@ final class ScarecrowMacMixedPlaybackTests: XCTestCase {
         let url = try scratch().appendingPathComponent("audio.wav")
         let bytes = Data(repeating: 7, count: 16)
         try bytes.write(to: url)
+        let sharedModificationDate = Date(timeIntervalSince1970: 1_800_000_000)
+        try FileManager.default.setAttributes(
+            [.modificationDate: sharedModificationDate], ofItemAtPath: url.path)
         let modifiedAt = try XCTUnwrap(
             FileManager.default.attributesOfItem(atPath: url.path)[.modificationDate] as? Date)
         var original = Darwin.stat()
@@ -289,7 +292,8 @@ final class ScarecrowMacMixedPlaybackTests: XCTestCase {
 
         let replacement = url.deletingLastPathComponent().appendingPathComponent("replacement.wav")
         try bytes.write(to: replacement)
-        try FileManager.default.setAttributes([.modificationDate: modifiedAt], ofItemAtPath: replacement.path)
+        try FileManager.default.setAttributes(
+            [.modificationDate: sharedModificationDate], ofItemAtPath: replacement.path)
         try FileManager.default.removeItem(at: url)
         try FileManager.default.moveItem(at: replacement, to: url)
 
