@@ -16,6 +16,8 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 
 ### Fixed
 
+- A pending Trash move appears in the recordings list and on the affected recording’s detail page.
+
 - Double-click the Mac header to expand or restore the window using the system title-bar preference.
 
 - Saved calls with echo cancellation can play their verified microphone and system audio.

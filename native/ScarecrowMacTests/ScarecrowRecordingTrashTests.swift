@@ -6,6 +6,15 @@ import XCTest
 
 @MainActor
 final class ScarecrowRecordingTrashTests: XCTestCase {
+    func testTrashRecoveryIsVisibleInListAndOnlyItsOwnDetail() {
+        let notice = ScarecrowRecordingTrash.Pending(
+            id: "pending", address: "interrupted-move", detail: "", state: "prepared",
+            finalOutcome: nil, record: nil)
+        XCTAssertTrue(notice.isVisible(for: nil))
+        XCTAssertTrue(notice.isVisible(for: "interrupted-move"))
+        XCTAssertFalse(notice.isVisible(for: "other-recording"))
+    }
+
     private func root() throws -> URL {
         let root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent("trash-native-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)

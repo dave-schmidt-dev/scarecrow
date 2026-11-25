@@ -58,7 +58,7 @@ struct ScarecrowRecordingLibraryView: View {
         VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.m) {
             if let error = trash.errorMessage { Text(error).foregroundStyle(Color.scarecrowError) }
             if trash.pendingAddress != nil { ProgressView("Updating recording location…") }
-            ForEach(trash.recovery) { pending in
+            ForEach(trash.recovery.filter { $0.isVisible(for: selectedID) }) { pending in
                 ScarecrowSessionCard {
                     VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
                         Text(pending.address).scarecrowFont(.headline)

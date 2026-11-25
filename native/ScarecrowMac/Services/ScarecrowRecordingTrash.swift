@@ -11,6 +11,10 @@ public final class ScarecrowRecordingTrash: ObservableObject {
         public let state: String
         public let finalOutcome: String?
         public let record: ScarecrowTrashRecoveryRecord?
+
+        func isVisible(for selectedAddress: String?) -> Bool {
+            selectedAddress == nil || selectedAddress == address
+        }
     }
     typealias Send = @MainActor (String, [String: Any], String) async throws -> ScarecrowRecordingDocumentResponse
     typealias Move = @Sendable (URL) throws -> URL
@@ -103,7 +107,7 @@ public final class ScarecrowRecordingTrash: ObservableObject {
                         && local.movementTicket == remote?.movementTicket && local.resourceIdentity == remote?.resourceIdentity
                         && local.bookmark == remote?.bookmark
                 }
-                return Pending(id: id, address: address, detail: "Recording recovery is pending.", state: state, finalOutcome: row["final_outcome"] as? String, record: local ?? remote)
+                return Pending(id: id, address: address, detail: "A move to or from Trash needs attention.", state: state, finalOutcome: row["final_outcome"] as? String, record: local ?? remote)
             }
             if (raw["unreadable_intents"] as? [[String: Any]])?.isEmpty == false {
                 errorMessage = "Some recording recovery evidence is unreadable. Other recordings remain available."
