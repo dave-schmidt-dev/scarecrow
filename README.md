@@ -865,6 +865,15 @@ After transfer, the Mac uses its configured processing pipeline. The phone can r
 summary and updated speaker labels when the paired Mac is available again. Speaker
 numbers belong to this recording. Confirmed names come from decisions on the Mac.
 
+On iPhone, manage the recording’s Participants and assign them to transcript
+lines with verified audio. These manual assignments stay on this phone. A
+speaker label from the paired Mac takes precedence on the same line.
+
+On an Apple Intelligence device with its on-device model ready, choose **Generate
+draft** to select excerpts from a completed recording’s verified transcript. The
+iPhone draft displays those original excerpts and stays on this phone. The Mac
+summary remains available in Mac results.
+
 Live phone delivery and the outbox are nearby-only: durable local capture,
 nearby retry and exact receipt acknowledgement do not require cloud publication.
 Incomplete speech stays local, and failed enrollment keeps pending bytes and a
