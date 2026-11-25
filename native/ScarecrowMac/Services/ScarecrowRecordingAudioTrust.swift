@@ -150,8 +150,13 @@ enum ScarecrowRecordingAudioTrust {
         for asset in assets {
             guard let id = asset["audio_asset_id"] as? String, !id.isEmpty, seen.insert(id).inserted else { return nil }
             guard let digestValue = asset["audio_sha256"], !(digestValue is NSNull) else { continue }
+            let support = isSupportAssetID(id)
+            if support || asset["asset_role"] != nil {
+                guard support, asset["asset_role"] as? String == "aec_near_support" else { return nil }
+                continue
+            }
             let idMatch = try! NSRegularExpression(
-                pattern: #"^(audio(?:_sys)?)(?:_seg([2-9]|[1-9][0-9]*))?$"#)
+                pattern: #"\A(audio(?:_sys)?)(?:_seg([2-9]|[1-9][0-9]+))?\z"#)
                 .firstMatch(in: id, range: NSRange(id.startIndex..., in: id))
             guard let idMatch, let stemRange = Range(idMatch.range(at: 1), in: id) else { return nil }
             let expectedSource = String(id[stemRange]).contains("_sys") ? "sys" : "mic"
@@ -183,6 +188,12 @@ enum ScarecrowRecordingAudioTrust {
             result[id] = .init(sha256: digest, byteCount: Int64(bytes), frames: Int64(frames), sampleRate: rate)
         }
         return result
+    }
+
+    static func isSupportAssetID(_ id: String) -> Bool {
+        id.range(
+            of: #"\Aaec_near_input(?:_seg(?:[2-9]|[1-9][0-9]+))?\z"#,
+            options: .regularExpression) != nil
     }
 
     static func json(_ url: URL, limit: Int) -> [String: Any]? {

@@ -386,9 +386,7 @@ public struct ScarecrowMacRecordingAudioInventory: Equatable, Sendable {
         var allowedTemps = Set<String>()
         for row in supportRows {
             guard let id = row["audio_asset_id"] as? String,
-                  id == "aec_near_input" || id.range(
-                    of: #"^aec_near_input_seg([2-9]|[1-9][0-9]+)$"#,
-                    options: .regularExpression) != nil,
+                  ScarecrowRecordingAudioTrust.isSupportAssetID(id),
                   rowsByID[id]?.count == 1,
                   allRowsByID[id]?.count == 1,
                   row["source"] as? String == "mic",

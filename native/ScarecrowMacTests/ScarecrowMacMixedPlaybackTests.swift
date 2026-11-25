@@ -15,6 +15,9 @@ final class ScarecrowMacMixedPlaybackTests: XCTestCase {
         addTeardownBlock { try? FileManager.default.removeItem(at: root) }
         return root
     }
+    private func digest(_ data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
     /// A stopped recording with one Mic and one System file (placeholder bytes unless `real`).
     private func session(_ root: URL, files: [String] = ["audio.wav", "audio_sys.wav"], real: Bool = false) throws -> URL {
         let session = root.appendingPathComponent("synthetic")
@@ -39,7 +42,6 @@ final class ScarecrowMacMixedPlaybackTests: XCTestCase {
         let segment = id.range(of: #"_seg([1-9][0-9]*)$"#, options: .regularExpression) != nil
             ? String(id.split(separator: "_").last?.dropFirst(3) ?? "1") : "1"
         let bytes = (try? Data(contentsOf: url)) ?? Data()
-        let digest = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
         let frames = id.hasPrefix("audio_sys") ? 4_000 : 8_000
         let context: [String: Any] = [
             "recording_id": recordingID, "source": source, "segment_id": segment,
@@ -49,7 +51,7 @@ final class ScarecrowMacMixedPlaybackTests: XCTestCase {
             "audio_asset_id": id, "source": source, "segment_id": segment,
             "sample_rate": rate, "channel_layout": ["ch0"], "written_frames": frames,
             "terminal_status": "complete", "unknown_reason": NSNull(),
-            "contexts": [context], "audio_sha256": digest,
+            "contexts": [context], "audio_sha256": digest(bytes),
             "audio_identity": [1, 2, bytes.count, 0, 0]
         ]
     }
@@ -83,7 +85,11 @@ final class ScarecrowMacMixedPlaybackTests: XCTestCase {
         _ session: URL,
         role: String = "aec_near_support",
         status: String = "writing",
-        contexts: [[String: Any]]? = nil
+        contexts: [[String: Any]]? = nil,
+        writtenFrames: Int = 0,
+        audioDigest: String? = nil,
+        audioIdentity: [Int64]? = nil,
+        provenanceDigest: String? = nil
     ) throws {
         let context: [String: Any] = [
             "recording_id": session.lastPathComponent, "capture_generation": 1,
@@ -94,16 +100,43 @@ final class ScarecrowMacMixedPlaybackTests: XCTestCase {
         ]
         let asset: [String: Any] = [
             "audio_asset_id": "aec_near_input", "source": "mic", "segment_id": "1",
-            "sample_rate": rate, "channel_layout": ["ch0"], "written_frames": 0,
+            "sample_rate": rate, "channel_layout": ["ch0"], "written_frames": writtenFrames,
             "terminal_status": status,
             "unknown_reason": status == "complete" ? NSNull() : "support writer active",
             "contexts": contexts ?? [context], "asset_role": role,
             "provenance_file": "aec_near_input.provenance.jsonl",
-            "provenance_sha256": status == "complete" ? String(repeating: "a", count: 64) : NSNull()
+            "provenance_sha256": status == "complete"
+                ? (provenanceDigest ?? String(repeating: "a", count: 64)) : NSNull(),
+            "audio_sha256": (audioDigest as Any?) ?? NSNull(),
+            "audio_identity": (audioIdentity.map { $0.map { $0 as Any } } as Any?) ?? NSNull()
         ]
         let saved = try JSONSerialization.jsonObject(
             with: Data(contentsOf: session.appendingPathComponent("archive_spans.json"))) as! [String: Any]
         try writeArchive((saved["assets"] as! [[String: Any]]) + [asset], to: session)
+    }
+    private func writeCompletedDigestedSupportAsset(_ session: URL) throws {
+        let assetID = "aec_near_input"
+        let audioURL = try ScarecrowSessionLayout.supportAudioURL(for: session, assetID: assetID)
+        try FileManager.default.createDirectory(
+            at: audioURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try writeSilence(audioURL, frames: 1)
+        let provenanceURL = try ScarecrowSessionLayout.supportProvenanceURL(for: session, assetID: assetID)
+        let provenance = Data((
+            "{\"type\":\"header\",\"schema\":\"scarecrow.aec_near_support.v1\","
+                + "\"recording_id\":\"\(session.lastPathComponent)\","
+                + "\"audio_asset_id\":\"\(assetID)\",\"asset_role\":\"aec_near_support\","
+                + "\"input_rate\":48000,\"apm_rate\":16000,\"integer_ratio\":3}\n"
+        ).utf8)
+        try provenance.write(to: provenanceURL)
+
+        var audioInfo = Darwin.stat()
+        XCTAssertEqual(Darwin.lstat(audioURL.path, &audioInfo), 0)
+        let audioData = try Data(contentsOf: audioURL)
+        try writeSupportRegistry(
+            session, status: "complete", writtenFrames: 1,
+            audioDigest: digest(audioData),
+            audioIdentity: ScarecrowMacRecordingAudioInventory.identity(audioInfo),
+            provenanceDigest: digest(provenance))
     }
     private func scan(_ session: URL, frames: [String: Int] = ["audio": 8_000, "audio_sys": 4_000]) -> ScarecrowMacRecordingAudioInventory {
         let rate = rate
@@ -362,6 +395,36 @@ final class ScarecrowMacMixedPlaybackTests: XCTestCase {
         let inventory = scan(session)
         XCTAssertEqual(inventory.channels.map(\.name), ["mic", "sys"])
         XCTAssertNotNil(inventory.mixed?.mix)
+    }
+
+    func testDigestedAecSupportAssetDoesNotDisableVerifiedPlayableAudio() throws {
+        let session = try session(scratch()); try write(verdict(), to: session)
+        try writeCompletedDigestedSupportAsset(session)
+
+        let inventory = scan(session)
+
+        XCTAssertNil(inventory.unavailableReason)
+        XCTAssertEqual(inventory.channels.map(\.name), ["mic", "sys"])
+        XCTAssertEqual(inventory.channels.first { $0.name == "mic" }?.segments.first?.expectedSHA256,
+                       digest(try Data(contentsOf: session.appendingPathComponent("audio.wav"))))
+        XCTAssertEqual(inventory.channels.first { $0.name == "sys" }?.segments.first?.expectedSHA256,
+                       digest(try Data(contentsOf: session.appendingPathComponent("audio_sys.wav"))))
+        XCTAssertFalse(inventory.channels.flatMap(\.segments).contains {
+            $0.url.lastPathComponent.hasPrefix("aec_near_input")
+        })
+        XCTAssertNotNil(inventory.mixed?.mix)
+    }
+
+    func testSupportRoleCannotMasqueradeAsPlayableAsset() throws {
+        let session = try session(scratch())
+        let archiveURL = session.appendingPathComponent("archive_spans.json")
+        let value = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: archiveURL)) as? [String: Any])
+        var assets = try XCTUnwrap(value["assets"] as? [[String: Any]])
+        assets[0]["asset_role"] = "aec_near_support"
+        try writeArchive(assets, to: session)
+
+        XCTAssertNil(ScarecrowRecordingAudioTrust.archiveDigests(
+            archiveURL, recordingID: session.lastPathComponent))
     }
 
     func testUnexplainedSupportNamespaceInvalidatesInventory() throws {

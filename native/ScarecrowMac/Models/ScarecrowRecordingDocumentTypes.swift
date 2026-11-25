@@ -89,6 +89,9 @@ public struct ScarecrowRecordingEntry: Identifiable, Equatable, Sendable {
     public let isModified: Bool
     public let isDeleted: Bool
     public let speaker: String?
+    public let effectiveSpeaker: String?
+    public let effectiveSpeakerResolved: Bool
+    public let effectiveSpeakerParts: [ScarecrowRecordingEffectiveSpeakerPart]
     public let annotationID: String?
     public let tag: String?
     public let isSidecarAddition: Bool
@@ -100,6 +103,9 @@ public struct ScarecrowRecordingEntry: Identifiable, Equatable, Sendable {
     public var lineNumber: Int { lineIndex }
     public var entryDigest: String { sourceDigest }
     public var isCorrected: Bool { isModified }
+    public var displaySpeaker: String? {
+        effectiveSpeakerResolved ? effectiveSpeaker : speaker
+    }
 
     public init(
         id: String,
@@ -114,6 +120,9 @@ public struct ScarecrowRecordingEntry: Identifiable, Equatable, Sendable {
         isModified: Bool = false,
         isDeleted: Bool = false,
         speaker: String? = nil,
+        effectiveSpeaker: String? = nil,
+        effectiveSpeakerResolved: Bool = false,
+        effectiveSpeakerParts: [ScarecrowRecordingEffectiveSpeakerPart] = [],
         annotationID: String? = nil,
         tag: String? = nil,
         isSidecarAddition: Bool = false,
@@ -132,6 +141,9 @@ public struct ScarecrowRecordingEntry: Identifiable, Equatable, Sendable {
         self.isModified = isModified
         self.isDeleted = isDeleted
         self.speaker = speaker
+        self.effectiveSpeaker = effectiveSpeaker
+        self.effectiveSpeakerResolved = effectiveSpeakerResolved
+        self.effectiveSpeakerParts = effectiveSpeakerParts
         self.annotationID = annotationID
         self.tag = tag
         self.isSidecarAddition = isSidecarAddition
@@ -173,6 +185,7 @@ public struct ScarecrowRecordingEntry: Identifiable, Equatable, Sendable {
             }
             words = decoded
         }
+        guard let speakerProjection = ScarecrowRecordingEffectiveSpeakerProjection.decode(dict) else { return nil }
         return ScarecrowRecordingEntry(
             id: id,
             lineIndex: lineIndex,
@@ -186,6 +199,9 @@ public struct ScarecrowRecordingEntry: Identifiable, Equatable, Sendable {
             isModified: dict["is_modified"] as? Bool ?? dict["is_corrected"] as? Bool ?? false,
             isDeleted: dict["is_deleted"] as? Bool ?? false,
             speaker: dict["speaker"] as? String,
+            effectiveSpeaker: speakerProjection.speaker,
+            effectiveSpeakerResolved: speakerProjection.isResolved,
+            effectiveSpeakerParts: speakerProjection.parts,
             annotationID: dict["annotation_id"] as? String,
             tag: dict["tag"] as? String,
             isSidecarAddition: dict["is_sidecar_addition"] as? Bool ?? false,

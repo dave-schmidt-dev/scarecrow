@@ -113,6 +113,8 @@ private struct ScarecrowRecordingTranscriptRow: View {
         ScarecrowSessionCard(padding: ScarecrowDesign.Spacing.m) {
             VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
                 let parts = detail.document?.speakerSplitParts(for: entry) ?? []
+                let effectiveParts = entry.effectiveSpeakerParts
+                let hasSpeakerParts = !parts.isEmpty || !effectiveParts.isEmpty
                 HStack {
                     if canReplayEntry {
                         Button(action: replayEntryAudio) {
@@ -130,7 +132,7 @@ private struct ScarecrowRecordingTranscriptRow: View {
                         Text(timestampLabel).scarecrowFont(.caption.monospaced())
                             .accessibilityIdentifier(highlighted ? "scarecrow.rich.entry.highlighted" : "")
                     }
-                    if parts.isEmpty, let speaker = entry.speaker {
+                    if !hasSpeakerParts, let speaker = entry.displaySpeaker {
                         Text(speaker).scarecrowFont(.caption.weight(.medium))
                             .foregroundStyle(Color.scarecrowSpeakerColor(forName: speaker))
                             .padding(.horizontal, 6).padding(.vertical, 2)
@@ -142,7 +144,8 @@ private struct ScarecrowRecordingTranscriptRow: View {
                     if entry.isModified { Text("Corrected").scarecrowFont(.caption) }
                 }
                 if parts.isEmpty {
-                    ScarecrowRecordingInlineEditor(detail: detail, kind: "transcript", text: entry.text, entry: entry)
+                    ScarecrowRecordingInlineEditor(detail: detail, kind: "transcript", text: entry.text,
+                        entry: entry, effectiveSpeakerParts: effectiveParts)
                 } else {
                     VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
                         ForEach(Array(parts.enumerated()), id: \.offset) { _, part in

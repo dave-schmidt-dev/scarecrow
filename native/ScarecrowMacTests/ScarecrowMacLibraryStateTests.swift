@@ -411,9 +411,12 @@ final class ScarecrowMacLibraryStateTests: XCTestCase {
 
     func testSelectionSurvivesLoadingAndFailedCatalogUntilSuccessfulPrune() async throws {
         let root = try scratch(); let store = ScarecrowLibraryReadingStateStore(root: root)
-        var state = store.load(); state.selection = "alpha"; state.revision = 1; try store.save(state)
-        let library = ScarecrowMacRecordingsViewModel(recordingsDirectory: root)
-        library.selectRecording(nil)
+        let library = ScarecrowMacRecordingsViewModel(
+            recordingsDirectory: root, initialRows: [row("alpha", title: "Alpha")])
+        library.selectRecording("alpha")
+        for _ in 0..<100 where store.load().selection != "alpha" {
+            try await Task.sleep(for: .milliseconds(10))
+        }
         XCTAssertEqual(library.selectedRecording, "alpha")
         library.loadRowsOverride = {
             try await Task.sleep(for: .milliseconds(20)); throw CocoaError(.fileReadUnknown)

@@ -170,6 +170,17 @@ def budget_document_response_payload(
         payload["next_cursor"] = index + 1 if index + 1 < len(units) else None
         if size() > budget:
             payload[section].pop()
+            if index == cursor and "effective_speaker_parts" in candidate:
+                # First give the complete row a fresh page. If even that is
+                # too small, omit split display text while retaining audio
+                # evidence and the resolved marker that suppresses stale names.
+                compact = dict(candidate)
+                del compact["effective_speaker_parts"]
+                payload[section].append(compact)
+                if size() <= budget:
+                    index += 1
+                    continue
+                payload[section].pop()
             payload["has_more"] = True
             payload["next_cursor"] = index
             if index == cursor:

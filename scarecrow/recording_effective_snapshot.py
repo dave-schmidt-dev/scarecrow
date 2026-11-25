@@ -402,19 +402,71 @@ def snapshot_wire_identity(snapshot) -> dict:
 def document_page_payload(
     doc, effective, human_draft, *, state, entry_enrichment=None, **page
 ):
-    """Budget one DTO page with its existing frozen projection and draft identity."""
+    """Budget one DTO page with frozen speaker labels and draft identity."""
+    from .live_speaker_split import MAX_SUB_ENTRIES
     from .recording_document import budget_document_response_payload
+
+    # Keep the revisioned document rows as the editable source of identity,
+    # text and audio seek evidence. Effective rows are display-only and may
+    # have child IDs after a speaker split, so fold them back under their
+    # original parent entry before they cross the bridge.
+    effective_value = effective.to_dict()
+    effective_rows = effective_value.get("effective_transcript", [])
+    effective_by_parent: dict[str, list[dict]] = {}
+    for row in effective_rows:
+        entry_id = row.get("entry_id")
+        parent_id = row.get("parent_entry_id", entry_id)
+        if isinstance(entry_id, str) and isinstance(parent_id, str):
+            effective_by_parent.setdefault(parent_id, []).append(row)
+
+    def speaker_name(row: dict) -> str | None:
+        value = row.get("speaker")
+        return value if isinstance(value, str) and value.strip() else None
+
+    def enrich_entry(entry):
+        extra = {}
+        if entry.get("entry_type") == "transcript":
+            rows = [
+                row
+                for row in effective_by_parent.get(entry.get("entry_id"), [])
+                if row.get("source_digest") == entry.get("source_digest")
+            ]
+            if rows:
+                extra["effective_speaker_resolved"] = True
+                if len(rows) == 1 and rows[0].get("entry_id") == entry.get("entry_id"):
+                    extra["effective_speaker"] = speaker_name(rows[0])
+                elif (
+                    len(rows) <= MAX_SUB_ENTRIES
+                    and all(
+                        isinstance(r.get("text"), str) and r["text"].strip()
+                        for r in rows
+                    )
+                    and any(speaker_name(row) is not None for row in rows)
+                ):
+                    extra["effective_speaker_parts"] = [
+                        {
+                            "speaker": speaker_name(row),
+                            "text": row["text"],
+                        }
+                        for row in rows
+                    ]
+
+        if entry_enrichment is not None:
+            audio = entry_enrichment(dict(entry))
+            if audio is not None:
+                extra.update(audio)
+        return extra or None
 
     response = budget_document_response_payload(
         doc=doc,
         state_str=state.value if hasattr(state, "value") else str(state),
-        entry_enrichment=entry_enrichment,
+        entry_enrichment=enrich_entry,
         **page,
     )
     response["projection_digest"] = effective.projection_digest
     response["input_digest"] = effective.input_digest
     response["selected_summary_stale"] = bool(
-        effective.to_dict().get("selected_summary_stale", False)
+        effective_value.get("selected_summary_stale", False)
     )
     if human_draft is not None:
         response["human_draft"] = {

@@ -55,6 +55,14 @@ def test_detail_mutation_receipts_drafts_and_snapshot_rendering_are_connected():
     transcript = (MAC / "Views/ScarecrowRecordingTranscriptSection.swift").read_text()
     inline = (MAC / "Views/ScarecrowRecordingInlineEditor.swift").read_text()
     client = (MAC / "Services/ScarecrowRecordingDocumentClient.swift").read_text()
+    document_types = (MAC / "Models/ScarecrowRecordingDocumentTypes.swift").read_text()
+    speaker_projection = (
+        MAC / "Models/ScarecrowRecordingEffectiveSpeaker.swift"
+    ).read_text()
+    page_projection = (ROOT / "scarecrow/recording_effective_snapshot.py").read_text()
+    transcript_clipboard = (
+        MAC / "ViewModels/ScarecrowRecordingDetailViewModel+TranscriptClipboard.swift"
+    ).read_text()
 
     transcript_calls = view.split(
         "private struct ScarecrowRecordingDetailAudioControls", 1
@@ -80,8 +88,15 @@ def test_detail_mutation_receipts_drafts_and_snapshot_rendering_are_connected():
     )
     assert (
         'ScarecrowRecordingInlineEditor(detail: detail, kind: "transcript", '
-        "text: entry.text, entry: entry)" in transcript
+        "text: entry.text," in transcript
     )
+    assert "entry: entry, effectiveSpeakerParts: effectiveParts)" in transcript
+    assert "effectiveSpeakerResolved ? effectiveSpeaker : speaker" in document_types
+    assert 'dict["effective_speaker_parts"]' in speaker_projection
+    assert "let effectiveParts = entry.effectiveSpeakerParts" in transcript
+    assert "let speaker = entry.displaySpeaker" in transcript
+    assert "entry.effectiveSpeakerParts" in transcript_clipboard
+    assert "entry_enrichment=enrich_entry" in page_projection
     sections_call = (
         "ScarecrowRecordingSummarySectionsView(detail: detail, summary: summary)"
     )
@@ -95,6 +110,9 @@ def test_detail_mutation_receipts_drafts_and_snapshot_rendering_are_connected():
     assert ".onExitCommand { Task { await detail.escapeInline() } }" in rows
     assert "await detail.flushInline(seal: true)" in rows
     assert 'kind: "transcript"' in transcript
+    assert inline.index("highlightedEntry == entry.id") < inline.index(
+        "!effectiveSpeakerParts.isEmpty"
+    )
     assert ".onTapGesture { begin() }" in inline
     assert "detail.beginInline(kind: kind, text: text, entry: entry)" in inline
     # Keyboard reach: focusable, and Space or Return starts the edit.
@@ -110,9 +128,6 @@ def test_detail_mutation_receipts_drafts_and_snapshot_rendering_are_connected():
     export_sheet = (MAC / "Views/ScarecrowRecordingExportSheet.swift").read_text()
     export_model = (
         MAC / "ViewModels/ScarecrowRecordingExportViewModel.swift"
-    ).read_text()
-    transcript_clipboard = (
-        MAC / "ViewModels/ScarecrowRecordingDetailViewModel+TranscriptClipboard.swift"
     ).read_text()
     clipboard_writer = (MAC / "Services/ScarecrowClipboardTextWriter.swift").read_text()
     assert "ScarecrowRecordingExportSheet(model: model" in view

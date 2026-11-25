@@ -6,7 +6,13 @@ from scarecrow.diarizer.labels import label_events
 from scarecrow.native_runtime import RuntimeCoordinator
 from scarecrow.recording_document_projection import project_recording_document
 from scarecrow.recording_document_store import RecordingDocumentStore
+from scarecrow.recording_document_wire import budget_document_response_payload
+from scarecrow.recording_effective_snapshot import (
+    document_page_payload,
+    effective_snapshot_for_document,
+)
 from scarecrow.runtime_protocol import CommandName, RuntimeCommand
+from scarecrow.session_layout import SPEAKER_OPS
 from scarecrow.summarizer.events import _apply_speaker_labels, _extract_participants
 
 
@@ -65,6 +71,7 @@ def test_canonical_voice_commands_and_snapshot_metadata(tmp_path):
         "type": "transcript",
         "text": "fixture",
         "source": "sys",
+        "speaker": "Raw source label",
         "run_id": "run",
         "segment_id": "1",
         "cluster_label": "A",
@@ -127,8 +134,202 @@ def test_canonical_voice_commands_and_snapshot_metadata(tmp_path):
         assert page.payload["input_digest"] == snapshot.payload["input_digest"]
         assert page.payload["selected_summary_version_id"] is None
         assert page.payload["selected_summary_stale"] is False
+        row = page.payload["entries"][0]
+        assert row["entry_id"] == "line_0"
+        assert row["effective_speaker_resolved"] is True
+        assert row["effective_speaker"] == "Human"
     finally:
         runtime.shutdown()
+
+
+def test_detail_page_uses_effective_live_label_and_preserves_raw_parent_identity(
+    tmp_path,
+):
+    session = tmp_path / "synthetic"
+    session.mkdir()
+    event = {
+        "type": "transcript",
+        "text": "fixture",
+        "source": "sys",
+        "speaker": "Raw source label",
+        "run_id": "run",
+        "segment_id": "1",
+        "cluster_label": "A",
+        "membership_proven": True,
+    }
+    (session / "transcript.jsonl").write_text(json.dumps(event) + "\n")
+    journal = SPEAKER_OPS.at(session)
+    journal.parent.mkdir(parents=True, exist_ok=True)
+    journal.write_text(
+        "".join(
+            json.dumps(operation) + "\n"
+            for operation in (
+                {
+                    "op": "detect",
+                    "op_id": "detect-fixture",
+                    "ts": 1.0,
+                    "entry_id": "line_0",
+                    "speaker_id": "ls:1",
+                    "name": "Raw source label",
+                    "confidence": 0.9,
+                },
+                {
+                    "op": "label",
+                    "op_id": "label-fixture",
+                    "ts": 2.0,
+                    "speaker_id": "ls:1",
+                    "name": "Human override",
+                },
+            )
+        )
+    )
+
+    runtime = RuntimeCoordinator(recordings_root=tmp_path)
+    try:
+        page = runtime.dispatch(
+            RuntimeCommand(
+                CommandName.RECORDING_DOCUMENT,
+                request_id="page",
+                payload={"session_id": "synthetic"},
+            )
+        )
+
+        assert page.ok
+        row = page.payload["entries"][0]
+        assert row["entry_id"] == "line_0"
+        assert row["speaker"] == "Raw source label"
+        assert row["effective_speaker"] == "Human override"
+    finally:
+        runtime.shutdown()
+
+
+def test_detail_page_maps_split_labels_to_parent_and_keeps_seek(tmp_path):
+    session = tmp_path / "synthetic"
+    session.mkdir()
+    event = {
+        "type": "transcript",
+        "text": "😀 Alpha, beta!",
+        "source": "sys",
+        "run_id": "run",
+        "segment_id": "1",
+        "cluster_label": "cluster-a",
+        "membership_proven": True,
+        "words": [
+            [0.0, 0.2, "😀"],
+            [0.2, 0.7, "Alpha,"],
+            [0.7, 1.1, "beta!"],
+        ],
+    }
+    (session / "transcript.jsonl").write_text(json.dumps(event) + "\n")
+    store = RecordingDocumentStore(tmp_path)
+    doc = store.load_document(session.name)
+    entry = doc.entries[0]
+    store.save_speaker_splits(
+        session.name,
+        items=[
+            {
+                "entry_id": entry.entry_id,
+                "expected_digest": entry.source_digest,
+                "at_words": [2],
+                "speakers": ["Mira", "Sam"],
+            }
+        ],
+        expected_revision=doc.revision,
+        expected_source_sha256=doc.source_sha256,
+        mutation_id="human-split",
+    )
+    current = store.load_document(session.name)
+    effective = effective_snapshot_for_document(current, session)
+    seek = {"status": "seekable", "source": "sys", "ranges": []}
+
+    page = document_page_payload(
+        current,
+        effective,
+        None,
+        state="idle",
+        cursor=0,
+        byte_budget=20_000,
+        request_id="synthetic-detail",
+        command_name="recording_document",
+        recovered_intervals=[],
+        recovered_intervals_identity={"state": "absent", "sha256": None},
+        entry_enrichment=lambda _entry: {"audio_seek": seek},
+    )
+
+    row = page["entries"][0]
+    assert row["entry_id"] == entry.entry_id
+    assert row["effective_speaker_resolved"] is True
+    assert row["effective_speaker_parts"] == [
+        {"speaker": "Mira", "text": "😀 Alpha,"},
+        {"speaker": "Sam", "text": " beta!"},
+    ]
+    assert row["audio_seek"] == seek
+
+    store.apply_edits(
+        session.name,
+        edits=[
+            {
+                "entry_id": entry.entry_id,
+                "expected_digest": entry.source_digest,
+                "text": "Human-edited parent text",
+            }
+        ],
+        mutation_id="edit-parent-after-split",
+        expected_revision=current.revision,
+        expected_source_sha256=current.source_sha256,
+    )
+    edited = store.load_document(session.name)
+    edited_effective = effective_snapshot_for_document(edited, session)
+    edited_page = document_page_payload(
+        edited,
+        edited_effective,
+        None,
+        state="idle",
+        cursor=0,
+        byte_budget=20_000,
+        request_id="synthetic-edited-detail",
+        command_name="recording_document",
+        recovered_intervals=[],
+        recovered_intervals_identity={"state": "absent", "sha256": None},
+        entry_enrichment=lambda _entry: {"audio_seek": seek},
+    )
+    edited_row = edited_page["entries"][0]
+    assert edited_row["entry_id"] == entry.entry_id
+    assert edited_row["text"] == "Human-edited parent text"
+    assert "effective_speaker_parts" not in edited_row
+
+
+def test_oversized_optional_detail_enrichment_keeps_raw_entry(tmp_path):
+    session = tmp_path / "synthetic"
+    session.mkdir()
+    (session / "transcript.jsonl").write_text(
+        json.dumps({"type": "transcript", "text": "source text", "source": "sys"})
+        + "\n"
+    )
+    doc = RecordingDocumentStore(tmp_path).load_document(session.name)
+
+    page = budget_document_response_payload(
+        doc=doc,
+        cursor=0,
+        byte_budget=4_000,
+        request_id="oversized-detail",
+        command_name="recording_document",
+        state_str="idle",
+        entry_enrichment=lambda _entry: {
+            "effective_speaker_resolved": True,
+            "audio_seek": {"status": "unavailable"},
+            "effective_speaker_parts": [
+                {"speaker": "Mira", "text": "oversized projected detail " * 500}
+            ],
+        },
+    )
+
+    assert page["entries"][0]["entry_id"] == doc.entries[0].entry_id
+    assert page["entries"][0]["text"] == "source text"
+    assert "effective_speaker_parts" not in page["entries"][0]
+    assert page["entries"][0]["effective_speaker_resolved"]
+    assert page["entries"][0]["audio_seek"] == {"status": "unavailable"}
+    assert page["has_more"] is False
 
 
 def test_legacy_display_is_shared_but_never_confident_membership(tmp_path):

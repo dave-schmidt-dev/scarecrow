@@ -7,6 +7,7 @@ struct ScarecrowRecordingInlineEditor: View {
     let kind: String
     let text: String
     var entry: ScarecrowRecordingEntry?
+    var effectiveSpeakerParts: [ScarecrowRecordingEffectiveSpeakerPart] = []
     /// One summary body section (see `ScarecrowSummarySections`) instead of the whole body.
     var section: Int?
     @FocusState private var focused: Bool
@@ -36,10 +37,30 @@ struct ScarecrowRecordingInlineEditor: View {
                     }
             } else {
                 Group {
-                    if kind == "summary", !text.isEmpty { ScarecrowSummaryMarkdownView(markdown: text) }
-                    else if kind == "transcript", let entry, detail.verifiedRichArtifact != nil {
-                        ScarecrowRichTranscriptText(text: text, highlight: detail.richTranscript.highlightedEntry == entry.id ? detail.richTranscript.highlightedRange : nil)
-                    } else { Text(text.isEmpty ? "Add \(kind)…" : text) }
+                    if kind == "transcript", let entry,
+                       detail.verifiedRichArtifact != nil,
+                       detail.richTranscript.highlightedEntry == entry.id,
+                       let highlight = detail.richTranscript.highlightedRange {
+                        VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
+                            let names = effectiveSpeakerParts.compactMap(\.speaker).joined(separator: " · ")
+                            if !names.isEmpty { Text(names).scarecrowFont(.caption.weight(.medium)) }
+                            ScarecrowRichTranscriptText(text: text, highlight: highlight)
+                        }
+                    } else if !effectiveSpeakerParts.isEmpty {
+                        VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
+                            ForEach(Array(effectiveSpeakerParts.enumerated()), id: \.offset) { _, part in
+                                VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
+                                    if let speaker = part.speaker {
+                                        Text(speaker).scarecrowFont(.caption.weight(.medium))
+                                            .foregroundStyle(Color.scarecrowSpeakerColor(forName: speaker))
+                                    }
+                                    Text(part.text).textSelection(.enabled)
+                                }
+                                .padding(.leading, ScarecrowDesign.Spacing.s)
+                            }
+                        }
+                    } else if kind == "summary", !text.isEmpty { ScarecrowSummaryMarkdownView(markdown: text) }
+                    else { Text(text.isEmpty ? "Add \(kind)…" : text) }
                 }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .contentShape(Rectangle())

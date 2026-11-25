@@ -32,13 +32,18 @@ extension ScarecrowRecordingDetailViewModel {
             switch item {
             case .entry(let entry):
                 let parts = document.speakerSplitParts(for: entry)
-                if parts.isEmpty {
-                    return [Self.transcriptClipboardLine(
-                        timestamp: entry.elapsed, speaker: entry.speaker, text: entry.text)].compactMap { $0 }
+                if !parts.isEmpty {
+                    return parts.compactMap {
+                        Self.transcriptClipboardLine(timestamp: entry.elapsed, speaker: $0.speaker, text: $0.text)
+                    }
                 }
-                return parts.compactMap {
-                    Self.transcriptClipboardLine(timestamp: entry.elapsed, speaker: $0.speaker, text: $0.text)
+                if !entry.effectiveSpeakerParts.isEmpty {
+                    return entry.effectiveSpeakerParts.compactMap {
+                        Self.transcriptClipboardLine(timestamp: entry.elapsed, speaker: $0.speaker, text: $0.text)
+                    }
                 }
+                return [Self.transcriptClipboardLine(
+                    timestamp: entry.elapsed, speaker: entry.displaySpeaker, text: entry.text)].compactMap { $0 }
             case .recovered(let interval):
                 return [Self.transcriptClipboardLine(
                     timestamp: interval.startSeconds, speaker: nil, text: interval.text)].compactMap { $0 }

@@ -6,6 +6,79 @@ import XCTest
 
 @MainActor
 final class ScarecrowRecordingTranscriptClipboardTests: XCTestCase {
+    func testDetailSpeakerProjectionPreservesIdentitySplitLabelsSeekAndClipboard() async throws {
+        let row = ScarecrowRecordingDetailTests.row()
+        let digest = String(repeating: "a", count: 64)
+        let audioDigest = String(repeating: "b", count: 64)
+        let audioSeek: [String: Any] = [
+            "status": "seekable", "entry_id": "line_1", "source_digest": digest,
+            "source": "sys", "precision": "stt_chunk", "ranges": [[
+                "audio_asset_id": "audio_sys", "file": "audio_sys.wav",
+                "start_frame": 24_000, "end_frame": 32_000, "sample_rate": 16_000,
+                "asset_frames": 320_000, "audio_sha256": audioDigest,
+                "byte_count": 100, "modified_ns": 0,
+            ]],
+        ]
+        let payload: [String: Any] = [
+            "session_id": row.canonicalDirectoryName,
+            "source_sha256": digest,
+            "revision": 1,
+            "document_version": 4,
+            "has_conflict": false,
+            "is_read_only": false,
+            "has_more": false,
+            "entries": [
+                [
+                    "entry_id": "line_1", "line_index": 0, "source_digest": digest,
+                    "entry_type": "transcript", "source": "sys", "elapsed": 2.0,
+                    "text": "Human attributed words", "original_text": "Human attributed words",
+                    "speaker": "Raw source label", "effective_speaker_resolved": true,
+                    "effective_speaker": "Human override", "audio_seek": audioSeek,
+                ],
+                [
+                    "entry_id": "line_2", "line_index": 1, "source_digest": String(repeating: "c", count: 64),
+                    "entry_type": "transcript", "source": "sys", "elapsed": 4.0,
+                    "text": "Mira said this. Sam replied.", "original_text": "Mira said this. Sam replied.",
+                    "effective_speaker_resolved": true,
+                    "effective_speaker_parts": [
+                        ["speaker": "Mira", "text": "Mira said this."],
+                        ["speaker": "Sam", "text": " Sam replied."],
+                    ],
+                ],
+                [
+                    "entry_id": "line_3", "line_index": 2, "source_digest": String(repeating: "d", count: 64),
+                    "entry_type": "transcript", "source": "sys", "elapsed": 6.0,
+                    "text": "Legacy words", "original_text": "Legacy words", "speaker": "Legacy raw",
+                ],
+            ],
+            "history": [], "receipts": [], "retained_corrections": [],
+            "summary_chunks": [], "summary_available": false,
+        ]
+        let document = try XCTUnwrap(ScarecrowRecordingDocument.fromPayload(payload))
+        XCTAssertEqual(document.entries.map(\.id), ["line_1", "line_2", "line_3"])
+        XCTAssertEqual(document.entries[0].displaySpeaker, "Human override")
+        XCTAssertEqual(document.entries[0].audioSeek?.entryID, "line_1")
+        XCTAssertEqual(document.entries[0].audioSeek?.status, .seekable)
+        XCTAssertEqual(document.entries[1].effectiveSpeakerParts.map(\.speaker), ["Mira", "Sam"])
+        XCTAssertEqual(document.entries[2].displaySpeaker, "Legacy raw")
+
+        let model = ScarecrowRecordingDetailTests.model(document)
+        await model.select(row)
+        XCTAssertEqual(model.entries.map(\.id), ["line_1", "line_2", "line_3"])
+
+        var copied = ""
+        XCTAssertTrue(model.copyTranscript(recordingID: row.canonicalDirectoryName) { text in
+            copied = text
+            return true
+        })
+        XCTAssertEqual(copied, """
+        [00:02] Human override: Human attributed words
+        [00:04] Mira: Mira said this.
+        [00:04] Sam: Sam replied.
+        [00:06] Legacy raw: Legacy words
+        """)
+    }
+
     func testCopyUsesAllEffectiveRowsAndReplacesTheIsolatedPasteboard() async throws {
         let row = ScarecrowRecordingDetailTests.row()
         let splitText = "Chris! Dana?"
