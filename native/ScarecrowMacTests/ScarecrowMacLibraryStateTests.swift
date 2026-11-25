@@ -385,8 +385,11 @@ final class ScarecrowMacLibraryStateTests: XCTestCase {
         library.search("Alpha")
         try await Task.sleep(for: .milliseconds(300))
         let restored = ScarecrowMacRecordingsViewModel(recordingsDirectory: root, initialRows: rows)
-        XCTAssertEqual(restored.selectedRecording, "alpha"); XCTAssertEqual(restored.query, "Alpha")
+        XCTAssertNil(restored.selectedRecording)
+        XCTAssertEqual(restored.readingState.libraryAnchor, "alpha")
+        XCTAssertEqual(restored.query, "Alpha")
         XCTAssertEqual(restored.readingState.detailAnchors["alpha"], "entry2")
+        restored.selectRecording("alpha")
         restored.loadRowsOverride = { [] }; restored.refresh()
         for _ in 0..<100 where restored.isRefreshing { try await Task.sleep(for: .milliseconds(10)) }
         XCTAssertNil(restored.selectedRecording); XCTAssertTrue(restored.readingState.detailAnchors.isEmpty)

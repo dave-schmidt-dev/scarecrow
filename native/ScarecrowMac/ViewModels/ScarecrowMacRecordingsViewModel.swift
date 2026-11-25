@@ -169,7 +169,8 @@ public final class ScarecrowMacRecordingsViewModel: ObservableObject {
         self.recoveryNoticeDismissal = dismissals.load()
         let store = ScarecrowLibraryReadingStateStore(root: standardized)
         self.readingStore = store
-        let restored = store.load()
+        var restored = store.load()
+        restored.selection = nil
         self.readingState = restored
         self.query = restored.query
         self.filter = Filter(rawValue: restored.filter) ?? .all

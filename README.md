@@ -1659,8 +1659,8 @@ installation, live-device qualification or owner acceptance. The separate
 pending boundaries; final B6 integration remains pending.
 
 Recordings supports title/corrected-transcript search, lifecycle filters, a count
-matching the query, retained selection and reading position, and Transcript/Summary
-detail. Playback and Share Audio consume every ordered segment of the selected
+matching the query, and Transcript/Summary detail. After a full quit, Recordings
+opens at the list. Reopening a recording restores its reading position. Playback and Share Audio consume every ordered segment of the selected
 Mic or System channel. Confirmed Trash stops that recording's playback, including
 interrupted-audio previews; leaving the library also stops both players.
 Seeking uses measured audio durations; unknown duration
