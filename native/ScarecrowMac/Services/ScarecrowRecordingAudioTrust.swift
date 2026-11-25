@@ -41,7 +41,7 @@ enum ScarecrowRecordingAudioTrust {
     }
 
     static func boundedData(_ url: URL, limit: Int) -> Data? {
-        guard limit >= 0,
+        guard limit >= 0, limit < Int.max,
               let (descriptor, before) = pinnedDescriptor(url, maximumBytes: Int64(limit)) else { return nil }
         let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
         defer { try? handle.close() }

@@ -43,14 +43,18 @@ public struct ScarecrowRecordingAudioSegment: Equatable, Sendable {
         self.expectedByteCount = expectedByteCount; self.verifiedIdentity = verifiedIdentity
     }
     public func isCurrent() -> Bool {
+        if let verifiedIdentity {
+            var current = Darwin.stat()
+            return Darwin.lstat(url.path, &current) == 0
+                && (current.st_mode & S_IFMT) == S_IFREG
+                && Int64(current.st_size) == byteCount
+                && ScarecrowMacRecordingAudioInventory.identity(current) == verifiedIdentity
+        }
         guard ScarecrowMacRecordingAudioInventory.regular(url),
               let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
               (attrs[.size] as? NSNumber)?.int64Value == byteCount,
               attrs[.modificationDate] as? Date == modifiedAt else { return false }
-        guard let verifiedIdentity else { return true }
-        var current = Darwin.stat()
-        return Darwin.lstat(url.path, &current) == 0
-            && ScarecrowMacRecordingAudioInventory.identity(current) == verifiedIdentity
+        return true
     }
 }
 

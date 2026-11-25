@@ -38,15 +38,17 @@ class SttHandoffMixin:
 
         callback_boundary_ns = getattr(aec, "first_callback_monotonic_ns", None)
         raw = self._audio_recorder
-        raw_buffered = bool(raw is not None and getattr(raw, "buffer_seconds", 0.0))
         relation = "empty"
-        if raw_buffered:
-            classify = getattr(raw, "buffer_callback_relation", None)
-            relation = (
-                classify(callback_boundary_ns)
-                if callable(classify)
-                else "missing-raw-clock"
-            )
+        classify = getattr(raw, "buffer_callback_relation", None)
+        valid_boundary = type(callback_boundary_ns) is int and callback_boundary_ns > 0
+        if callable(classify) and valid_boundary:
+            # Check callback admission before buffer size: a callback stamped
+            # before AEC's first callback can be in flight but not buffered yet.
+            relation = classify(callback_boundary_ns)
+        else:
+            raw_buffered = bool(raw is not None and getattr(raw, "buffer_seconds", 0.0))
+            if raw_buffered:
+                relation = "missing-raw-clock"
         if (
             self._aec_handoff_blocked
             and self._aec_handoff_blocked_boundary_ns == callback_boundary_ns

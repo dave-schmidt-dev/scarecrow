@@ -452,7 +452,6 @@ struct ScarecrowRecordingDetailView: View {
 
     static func offersAudioControls(for inventory: ScarecrowMacRecordingAudioInventory) -> Bool {
         inventory.channels.contains(where: { $0.unavailableReason == nil && !$0.segments.isEmpty })
-            || inventory.unavailableReason != nil
             || inventory.channels.contains(where: { $0.unavailableReason != nil })
             || inventory.blockedReason != nil
     }
@@ -477,6 +476,41 @@ func recordingDetailNotice(_ text: String) -> some View {
     Text(text).scarecrowFont(.callout).foregroundStyle(Color.scarecrowError).textSelection(.enabled)
 }
 
+struct ScarecrowRecordingAudioRetryFence: Equatable {
+    private(set) var recordingID: String?
+    private(set) var generation = 0
+    private(set) var isRechecking = false
+
+    mutating func select(_ recordingID: String) {
+        guard self.recordingID != recordingID else { return }
+        self.recordingID = recordingID
+        generation += 1
+        isRechecking = false
+    }
+
+    mutating func begin(for recordingID: String) -> Int {
+        select(recordingID)
+        generation += 1
+        isRechecking = true
+        return generation
+    }
+
+    mutating func invalidate() {
+        generation += 1
+        isRechecking = false
+    }
+
+    func accepts(_ generation: Int, for recordingID: String) -> Bool {
+        self.recordingID == recordingID && self.generation == generation
+    }
+
+    mutating func finish(_ generation: Int, for recordingID: String) -> Bool {
+        guard accepts(generation, for: recordingID) else { return false }
+        isRechecking = false
+        return true
+    }
+}
+
 private struct ScarecrowRecordingDetailAudioControls: View {
     let row: ScarecrowMacRecordingRow
     @ObservedObject var playback: ScarecrowRecordingPlayback
@@ -485,7 +519,7 @@ private struct ScarecrowRecordingDetailAudioControls: View {
     @State private var scrubPosition = 0.0
     @State private var isScrubbing = false
     @State private var rescannedInventory: ScarecrowMacRecordingAudioInventory?
-    @State private var isRechecking = false
+    @State private var retryFence = ScarecrowRecordingAudioRetryFence()
 
     private var inventory: ScarecrowMacRecordingAudioInventory { rescannedInventory ?? row.audioInventory }
 
@@ -563,11 +597,11 @@ private struct ScarecrowRecordingDetailAudioControls: View {
                      ?? "No verified audio source is available.")
                     .scarecrowFont(.caption).foregroundStyle(Color.scarecrowError)
                     .accessibilityIdentifier("scarecrow.recording.audio.unavailable")
-                Button(isRechecking ? "Checking audio…" : "Retry audio check") {
+                Button(retryFence.isRechecking ? "Checking audio…" : "Retry audio check") {
                     retryAudioCheck()
                 }
                 .buttonStyle(ScarecrowMacActionButtonStyle())
-                .disabled(isRechecking)
+                .disabled(retryFence.isRechecking)
                 .accessibilityIdentifier("scarecrow.recording.audio.recheck")
             }
             if let duration = playback.duration, duration > 0,
@@ -596,6 +630,7 @@ private struct ScarecrowRecordingDetailAudioControls: View {
         .padding(ScarecrowDesign.Spacing.s)
         .background(Color.scarecrowSurface, in: RoundedRectangle(cornerRadius: CGFloat(ScarecrowDesign.Metrics.cardCornerRadius)))
         .onAppear {
+            retryFence.select(row.canonicalDirectoryName)
             if playback.recordingID == row.canonicalDirectoryName,
                let active = playback.channelName, options.contains(active) {
                 selection = active
@@ -603,10 +638,13 @@ private struct ScarecrowRecordingDetailAudioControls: View {
                 selection = defaultChannel
             }
         }
-        .onChange(of: row.canonicalDirectoryName) { _, _ in
+        .onChange(of: row.canonicalDirectoryName) { _, recordingID in
+            retryFence.select(recordingID)
             rescannedInventory = nil
-            isRechecking = false
             selection = defaultChannel
+        }
+        .onDisappear {
+            retryFence.invalidate()
         }
         .onChange(of: row.audioInventory) { _, latest in rescannedInventory = latest }
         .onChange(of: playback.position) { _, position in
@@ -644,19 +682,18 @@ private struct ScarecrowRecordingDetailAudioControls: View {
 
     @MainActor
     private func retryAudioCheck() {
-        guard !isRechecking else { return }
-        isRechecking = true
+        guard !retryFence.isRechecking else { return }
         let root = libraryRoot.standardizedFileURL
         let session = root.appendingPathComponent(row.canonicalDirectoryName, isDirectory: true)
         let recordingID = row.canonicalDirectoryName
+        let retryGeneration = retryFence.begin(for: recordingID)
         Task {
             let refreshed = await Task.detached(priority: .utility) {
                 ScarecrowMacRecordingAudioInventory.scan(session: session, libraryRoot: root)
             }.value
-            guard row.canonicalDirectoryName == recordingID else { return }
+            guard retryFence.finish(retryGeneration, for: recordingID) else { return }
             rescannedInventory = refreshed
             if !options.contains(selection) { selection = defaultChannel }
-            isRechecking = false
         }
     }
 }

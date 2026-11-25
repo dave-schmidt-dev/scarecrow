@@ -437,4 +437,47 @@ final class ScarecrowRecordingDetailTests: XCTestCase {
         XCTAssertEqual(library.query, "current query")
     }
 
+    func testAudioControlVisibilityUsesChannelsOrVerifiedBlock() {
+        let playable = ScarecrowMacRecordingAudioInventory(channels: [
+            .init(name: "mic", segments: [
+                .init(number: 1, url: URL(fileURLWithPath: "/synthetic/audio.wav"), duration: 1)
+            ])
+        ], unavailableReason: "unrelated inventory note")
+        let unavailable = ScarecrowMacRecordingAudioInventory(channels: [
+            .init(name: "mic", unavailableReason: "Audio source could not be verified.")
+        ])
+
+        XCTAssertTrue(ScarecrowRecordingDetailView.offersAudioControls(for: playable))
+        XCTAssertTrue(ScarecrowRecordingDetailView.offersAudioControls(for: unavailable))
+        XCTAssertTrue(ScarecrowRecordingDetailView.offersAudioControls(
+            for: .init(blockedReason: "synthetic blocked compaction")))
+        XCTAssertFalse(ScarecrowRecordingDetailView.offersAudioControls(
+            for: .init(unavailableReason: "unrelated top-level inventory issue")))
+    }
+
+    func testAudioRetryFenceRejectsResultsAfterNavigationAndViewReuse() {
+        var fence = ScarecrowRecordingAudioRetryFence()
+        fence.select("recording-a")
+        let firstRequest = fence.begin(for: "recording-a")
+        XCTAssertTrue(fence.isRechecking)
+        XCTAssertTrue(fence.accepts(firstRequest, for: "recording-a"))
+
+        fence.select("recording-b")
+        XCTAssertFalse(fence.isRechecking, "Navigation clears the visible retry spinner.")
+        XCTAssertFalse(fence.accepts(firstRequest, for: "recording-a"))
+        let secondRequest = fence.begin(for: "recording-b")
+        XCTAssertTrue(fence.isRechecking)
+        XCTAssertTrue(fence.accepts(secondRequest, for: "recording-b"))
+
+        fence.invalidate()
+        XCTAssertFalse(fence.isRechecking)
+        XCTAssertFalse(fence.accepts(secondRequest, for: "recording-b"))
+        fence.select("recording-a")
+        XCTAssertFalse(fence.accepts(firstRequest, for: "recording-a"))
+        let reusedRequest = fence.begin(for: "recording-a")
+        XCTAssertTrue(fence.accepts(reusedRequest, for: "recording-a"))
+        XCTAssertTrue(fence.finish(reusedRequest, for: "recording-a"))
+        XCTAssertFalse(fence.isRechecking)
+    }
+
 }

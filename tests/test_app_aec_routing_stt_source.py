@@ -6,6 +6,7 @@ handoff-flag semantics, and _shutdown_context's stt_mic_source resolution.
 
 from __future__ import annotations
 
+import threading
 from unittest.mock import patch
 
 import numpy as np
@@ -215,6 +216,75 @@ async def test_aec_ready_mid_poll_keeps_raw_tail_for_the_handoff() -> None:
         assert len(submit.call_args.args[1]) == 16000
         assert not owner._pending_raw_flush
         assert owner._stt_source() is aec
+
+
+async def test_first_poll_waits_for_inflight_raw_callback_before_aec_handoff() -> None:
+    from tests.native_pipeline_harness import _bounded_wait, _settle_aec
+
+    async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
+        _bounded_wait(
+            lambda: owner._runtime.lifecycle.active is None,
+            "capture startup lease",
+        )
+        assert owner._recording and not owner._paused
+        assert owner._session is not None
+        raw = owner._audio_recorder
+        aec = owner._aec_capture
+        entered, release = threading.Event(), threading.Event()
+        original_inner = raw._callback_inner
+
+        def held_inner(*args, **kwargs):
+            entered.set()
+            assert release.wait(2)
+            return original_inner(*args, **kwargs)
+
+        pcm = np.full((4800, 1), 16384, dtype=np.int16)
+        with patch.object(raw, "_callback_inner", side_effect=held_inner):
+            worker = threading.Thread(target=lambda: raw._stream.feed(pcm), daemon=True)
+            worker.start()
+            try:
+                assert entered.wait(2)
+                assert raw.buffer_seconds == 0
+                aec._stream.feed(np.zeros((480, 2), dtype=np.float32))
+                _settle_aec(owner)
+                assert aec.first_callback_monotonic_ns is not None
+
+                submissions = []
+                original_submit = owner._batch.submit
+
+                def record_submit(*args, **kwargs):
+                    submissions.append(args)
+                    return original_submit(*args, **kwargs)
+
+                source_results = []
+                original_source = owner._stt_source
+
+                def record_source():
+                    result = original_source()
+                    source_results.append(result)
+                    return result
+
+                with patch.object(owner._batch, "submit", side_effect=record_submit):
+                    assert owner._runtime.lifecycle.active is None
+                    with patch.object(owner, "_stt_source", side_effect=record_source):
+                        owner.poll()
+                        assert source_results == [raw]
+                    assert owner._pending_raw_flush
+                    assert not submissions
+                    release.set()
+                    worker.join(timeout=2)
+                    assert not worker.is_alive()
+                    assert raw.buffer_seconds > 0
+                    owner.poll()
+
+                assert submissions and submissions[0][0] == "mic"
+                assert len(submissions[0][1]) == 1600
+                assert np.allclose(submissions[0][1], 0.5)
+                assert not owner._pending_raw_flush
+                assert owner._stt_source_kind == "aec"
+            finally:
+                release.set()
+                worker.join(timeout=2)
 
 
 async def test_rejected_raw_prefix_releases_bounded_fallback_to_raw_stt() -> None:

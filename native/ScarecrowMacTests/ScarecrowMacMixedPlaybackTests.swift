@@ -1,5 +1,6 @@
 import AVFoundation
 import CryptoKit
+import Darwin
 import XCTest
 @testable import ScarecrowMac
 
@@ -271,6 +272,37 @@ final class ScarecrowMacMixedPlaybackTests: XCTestCase {
         let rescanned = scan(session)
         XCTAssertEqual(rescanned.channels.first { $0.name == "mic" }?.segments.first?.url.lastPathComponent,
                        "audio.wav", "The next read-only scan may select the remaining proven source.")
+    }
+
+    func testVerifiedIdentityRejectsSameSizeReplacementAtSamePath() throws {
+        let url = try scratch().appendingPathComponent("audio.wav")
+        let bytes = Data(repeating: 7, count: 16)
+        try bytes.write(to: url)
+        let modifiedAt = try XCTUnwrap(
+            FileManager.default.attributesOfItem(atPath: url.path)[.modificationDate] as? Date)
+        var original = Darwin.stat()
+        XCTAssertEqual(Darwin.lstat(url.path, &original), 0)
+        let segment = ScarecrowRecordingAudioSegment(
+            number: 1, url: url, duration: 1, byteCount: Int64(bytes.count), modifiedAt: modifiedAt,
+            verifiedIdentity: ScarecrowMacRecordingAudioInventory.identity(original))
+        XCTAssertTrue(segment.isCurrent())
+
+        let replacement = url.deletingLastPathComponent().appendingPathComponent("replacement.wav")
+        try bytes.write(to: replacement)
+        try FileManager.default.setAttributes([.modificationDate: modifiedAt], ofItemAtPath: replacement.path)
+        try FileManager.default.removeItem(at: url)
+        try FileManager.default.moveItem(at: replacement, to: url)
+
+        XCTAssertEqual(
+            try FileManager.default.attributesOfItem(atPath: url.path)[.modificationDate] as? Date,
+            modifiedAt)
+        XCTAssertFalse(segment.isCurrent(), "Same-size replacement must fail the captured inode identity.")
+    }
+
+    func testBoundedMetadataReadRejectsMaximumIntegerLimit() throws {
+        let url = try scratch().appendingPathComponent("metadata.json")
+        try Data([123, 125]).write(to: url)
+        XCTAssertNil(ScarecrowRecordingAudioTrust.boundedData(url, limit: Int.max))
     }
 
     func testConcurrentSwapDuringMixedVerificationPreventsPlayback() async throws {
