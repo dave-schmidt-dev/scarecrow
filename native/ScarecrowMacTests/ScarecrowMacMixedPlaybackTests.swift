@@ -299,6 +299,28 @@ final class ScarecrowMacMixedPlaybackTests: XCTestCase {
         XCTAssertFalse(segment.isCurrent(), "Same-size replacement must fail the captured inode identity.")
     }
 
+    func testVerifiedIdentityRejectsSymlinkedParentDirectory() throws {
+        let root = try scratch()
+        let realDirectory = root.appendingPathComponent("recording", isDirectory: true)
+        try FileManager.default.createDirectory(at: realDirectory, withIntermediateDirectories: true)
+        let realFile = realDirectory.appendingPathComponent("audio.wav")
+        let bytes = Data(repeating: 4, count: 12)
+        try bytes.write(to: realFile)
+        let modifiedAt = try XCTUnwrap(
+            FileManager.default.attributesOfItem(atPath: realFile.path)[.modificationDate] as? Date)
+        var original = Darwin.stat()
+        XCTAssertEqual(Darwin.lstat(realFile.path, &original), 0)
+
+        let link = root.appendingPathComponent("recording-link", isDirectory: true)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: realDirectory)
+        let linkedFile = link.appendingPathComponent("audio.wav")
+        let segment = ScarecrowRecordingAudioSegment(
+            number: 1, url: linkedFile, duration: 1, byteCount: Int64(bytes.count), modifiedAt: modifiedAt,
+            verifiedIdentity: ScarecrowMacRecordingAudioInventory.identity(original))
+
+        XCTAssertFalse(segment.isCurrent(), "A symlinked parent must not masquerade as the original path.")
+    }
+
     func testBoundedMetadataReadRejectsMaximumIntegerLimit() throws {
         let url = try scratch().appendingPathComponent("metadata.json")
         try Data([123, 125]).write(to: url)

@@ -451,6 +451,7 @@ struct ScarecrowRecordingDetailView: View {
     }
 
     static func offersAudioControls(for inventory: ScarecrowMacRecordingAudioInventory) -> Bool {
+        // Top-level inventory notices can be unrelated to audio recovery.
         inventory.channels.contains(where: { $0.unavailableReason == nil && !$0.segments.isEmpty })
             || inventory.channels.contains(where: { $0.unavailableReason != nil })
             || inventory.blockedReason != nil
@@ -480,6 +481,8 @@ struct ScarecrowRecordingAudioRetryFence: Equatable {
     private(set) var recordingID: String?
     private(set) var generation = 0
     private(set) var isRechecking = false
+
+    init() {}
 
     mutating func select(_ recordingID: String) {
         guard self.recordingID != recordingID else { return }

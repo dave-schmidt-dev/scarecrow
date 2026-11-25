@@ -44,6 +44,9 @@ public struct ScarecrowRecordingAudioSegment: Equatable, Sendable {
     }
     public func isCurrent() -> Bool {
         if let verifiedIdentity {
+            guard url.standardizedFileURL.path == url.resolvingSymlinksInPath().standardizedFileURL.path else {
+                return false
+            }
             var current = Darwin.stat()
             return Darwin.lstat(url.path, &current) == 0
                 && (current.st_mode & S_IFMT) == S_IFREG

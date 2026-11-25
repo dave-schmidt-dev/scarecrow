@@ -285,6 +285,7 @@ async def test_first_poll_waits_for_inflight_raw_callback_before_aec_handoff() -
             finally:
                 release.set()
                 worker.join(timeout=2)
+                assert not worker.is_alive()
 
 
 async def test_rejected_raw_prefix_releases_bounded_fallback_to_raw_stt() -> None:
