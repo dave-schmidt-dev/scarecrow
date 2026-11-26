@@ -176,9 +176,9 @@
             "exchanges": [
               {
                 "reply": {
-                  "decoded_sha256": "db1fb5d1d4461f780a9287d0e3564d1abf34fb1736d787859d1cdab4bbcf81e4",
-                  "encoded_bytes": 713,
-                  "encoded_sha256": "ec52d86cc919d089cb679f77541bcd2cd980793eafb3ccf1ee31ae1755113ae6"
+                  "decoded_sha256": "8bf814f6368ec4193733feba0d29c2944119c202c976a1dec704d517f5cf3cb6",
+                  "encoded_bytes": 739,
+                  "encoded_sha256": "8d5de607defb3d2aabfb91aee1c65f91d08d20f4b7bb350e93d07338237cc5ac"
                 },
                 "request": {
                   "decoded_sha256": "9b62db015460b7f7c4d8d0ac0fa5ba3e2cc1a4883006b6c0e710fd714ec232e0",

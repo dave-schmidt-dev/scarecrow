@@ -221,6 +221,69 @@ def test_exact_eight_fields_and_matching_requires_qualified_tuple_and_config(tmp
         lib.save()
 
 
+def test_qualified_schema2_matches_project_through_enabled_people(tmp_path):
+    from scarecrow.speaker_identities import SpeakerIdentityStore
+
+    _, _, _, lib = migrated(tmp_path)
+    alice_id = lib.resolve_identity("Alice")
+    bob_id = lib.resolve_identity("Bob")
+    compat = compatibility()
+    cfg = {"synthetic-pipeline": "revision-1"}
+    query = vector(71)
+    q = query / np.linalg.norm(query)
+    other = vector(72)
+    other = other - np.dot(other, q) * q
+    other /= np.linalg.norm(other)
+    bob_vector = 0.9 * q + np.sqrt(1 - 0.9**2) * other
+    alice_ref = lib.add_reference(
+        alice_id,
+        q,
+        meta("grouped-alice"),
+        compatibility=compat,
+        config_binding=cfg,
+        provenance={"source": "alice"},
+        status="qualified",
+        thresholds=(0.8, 0.6),
+    )
+    lib.add_reference(
+        bob_id,
+        bob_vector,
+        meta("grouped-bob"),
+        compatibility=compat,
+        config_binding=cfg,
+        provenance={"source": "bob"},
+        status="qualified",
+        thresholds=(0.8, 0.6),
+    )
+    lib.save()
+
+    people = SpeakerIdentityStore(tmp_path)
+    person_id = people.create_person(
+        preferred_name="Alice Smith",
+        aliases=["Ally"],
+        members=[
+            {"source": "known_speakers", "member_id": alice_id},
+            {"source": "known_speakers", "member_id": bob_id},
+        ],
+    )
+
+    [match] = lib.match_references(q, compat, config_binding=cfg)
+    assert (match.person_id, match.member_id, match.name, match.reference_id) == (
+        person_id,
+        alice_id,
+        "Alice Smith",
+        alice_ref,
+    )
+    assert match.tier == "high"
+
+    people.edit_person(
+        person_id,
+        suggestions_enabled=False,
+        expected_revision=people.catalog()["revision"],
+    )
+    assert lib.match_references(q, compat, config_binding=cfg) == []
+
+
 @pytest.mark.parametrize(
     "kwargs",
     [

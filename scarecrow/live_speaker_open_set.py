@@ -457,6 +457,13 @@ class OpenSetDetection(SpeakerSuggestions):
             if library is None:
                 return None
             matches = library.match(cluster.centroid)
+            from .speaker_identity_projection import project_speaker_matches
+
+            path = getattr(library, "_path", None)
+            matches = project_speaker_matches(
+                matches,
+                recordings_root=path.parent if path is not None else None,
+            )
         except Exception:
             log.debug("Live speaker library naming failed", exc_info=True)
             return None

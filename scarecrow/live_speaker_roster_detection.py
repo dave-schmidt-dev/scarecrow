@@ -155,11 +155,24 @@ def _choose_member(pool, load: Counter, vector, library) -> str:
         names = {m["name"].casefold(): m["id"] for m in free}
         try:
             matches = library.match(vector)
+            from .speaker_identity_projection import project_speaker_matches
+
+            path = getattr(library, "_path", None)
+            matches = project_speaker_matches(
+                matches,
+                recordings_root=path.parent if path is not None else None,
+            )
         except Exception:
             matches = []
         for match in matches:  # best score first
-            if match.tier != "none" and str(match.name).casefold() in names:
-                return names[str(match.name).casefold()]
+            if match.tier == "none":
+                continue
+            name_key = str(match.name).casefold()
+            if name_key in names:
+                return names[name_key]
+            member_key = str(getattr(match, "member_id", "")).casefold()
+            if member_key in names:
+                return names[member_key]
     return free[0]["id"]
 
 

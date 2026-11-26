@@ -171,18 +171,33 @@ struct ScarecrowVoicesView: View {
 /// Owns the model so the Settings screen only composes it; absent capability shows the disabled card.
 struct ScarecrowVoicesSettingsHost: View {
     @StateObject private var model: ScarecrowVoicesViewModel
-    private let available: Bool
+    @StateObject private var peopleModel: ScarecrowPeopleViewModel
+    private let voicesAvailable: Bool
+    private let peopleAvailable: Bool
 
     init(bridge: any ScarecrowBridgeServing, capabilities: Set<String>, realWireReceipt: String? = nil) {
-        available = capabilities.contains(ScarecrowMacSettingsSibling.voices.requiredCapability)
+        voicesAvailable = capabilities.contains(ScarecrowMacSettingsSibling.voices.requiredCapability)
+        peopleAvailable = ScarecrowPeopleCapability.isAvailable(in: capabilities)
+        let client = ScarecrowVoiceClient(transport: bridge)
         _model = StateObject(wrappedValue: ScarecrowVoicesViewModel(
-            client: ScarecrowVoiceClient(transport: bridge), realWireReceipt: realWireReceipt))
+            client: client, realWireReceipt: realWireReceipt))
+        _peopleModel = StateObject(wrappedValue: ScarecrowPeopleViewModel(client: client))
     }
 
     var body: some View {
         ScarecrowSessionCard {
-            if available {
-                ScarecrowVoicesView(model: model)
+            if voicesAvailable || peopleAvailable {
+                VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.l) {
+                    if voicesAvailable {
+                        ScarecrowVoicesView(model: model)
+                    }
+                    if voicesAvailable && peopleAvailable {
+                        Divider()
+                    }
+                    if peopleAvailable {
+                        ScarecrowPeopleSectionView(model: peopleModel)
+                    }
+                }
             } else {
                 Text("Voices is unavailable until the speech runtime offers it.")
                     .scarecrowFont(ScarecrowFont.body).foregroundStyle(Color.scarecrowTextSecondary)

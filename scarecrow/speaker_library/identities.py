@@ -65,6 +65,9 @@ class IdentityMatch:
     name: str
     score: float
     tier: str
+    person_id: str | None = None
+    member_id: str | None = None
+    source: str = "known_speakers"
 
 
 def stable_id(kind: str, value: str) -> str:
@@ -324,9 +327,50 @@ class IdentityMixin:
             high, low = ref["thresholds"]
             tier = "high" if score >= high else "low" if score >= low else "none"
             results.append(
-                IdentityMatch(key, rid, self._identities[key]["name"], score, tier)
+                IdentityMatch(
+                    key,
+                    rid,
+                    self._identities[key]["name"],
+                    score,
+                    tier,
+                    member_id=key,
+                )
             )
-        return sorted(results, key=lambda m: (-m.score, m.identity_id, m.reference_id))
+        results.sort(key=lambda m: -m.score)
+
+        # Apply stable People grouping only after exact qualification and raw
+        # correction filtering above. The winning reference remains attached to
+        # the result, and its stored tier is preserved verbatim.
+        from scarecrow.speaker_identity_projection import (
+            load_identity_catalog,
+            project_speaker_matches,
+        )
+
+        catalog = load_identity_catalog(self._path.parent)
+        projected = project_speaker_matches(
+            results,
+            recordings_root=self._path.parent,
+            catalog=catalog,
+        )
+        strongest_reference: dict[str, IdentityMatch] = {}
+        for result in results:
+            previous = strongest_reference.get(result.identity_id)
+            if previous is None or result.score > previous.score:
+                strongest_reference[result.identity_id] = result
+        return [
+            IdentityMatch(
+                item.member_id or "",
+                strongest_reference[item.member_id].reference_id,
+                item.name,
+                item.score,
+                item.tier,
+                person_id=item.person_id,
+                member_id=item.member_id,
+                source=item.source,
+            )
+            for item in projected
+            if item.member_id in strongest_reference
+        ]
 
     def _drop_orphan_references(self) -> None:
         """Remove references only after explicit sample eviction/pruning."""

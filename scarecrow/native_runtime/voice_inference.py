@@ -38,6 +38,7 @@ from scarecrow.voice_inference_supervisor import (
 )
 from scarecrow.voice_reference_store import ReferenceError, VoiceReferenceStore
 
+from .people_management import PEOPLE_ACTIONS, manage_people
 from .voice_management import MANAGE_ACTIONS, manage_reference
 from .voices import SyntheticSourceSpan, _artifact_digest, _sha
 
@@ -179,8 +180,14 @@ class RuntimeVoiceInferenceMixin:
 
     def _vi_reference(self, command) -> dict:
         payload = command.payload
-        store = self._vi_reference_store()
         action = payload.get("action")
+        if isinstance(action, str) and action in PEOPLE_ACTIONS:
+            return manage_people(
+                self.document_store.recordings_root,
+                payload,
+                enabled=self._vi_voices_enabled,
+            )
+        store = self._vi_reference_store()
         if action in MANAGE_ACTIONS:
             return manage_reference(store, payload, enabled=self._vi_voices_enabled)
         if action == "read":

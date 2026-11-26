@@ -476,6 +476,14 @@ def _match_library(
 ) -> dict[tuple[int, str], tuple[str, float] | None]:
     """Best ``(name, score)`` library match per pair, keeping high/low tiers."""
     matched: dict[tuple[int, str], tuple[str, float] | None] = {}
+    library_path = getattr(library, "_path", None)
+    recordings_root = library_path.parent if library_path is not None else None
+    from .speaker_identity_projection import (
+        load_identity_catalog,
+        project_speaker_matches,
+    )
+
+    catalog = load_identity_catalog(recordings_root)
     for pair in pairs:
         emb = pair_embeddings.get(pair)
         if emb is None:
@@ -485,6 +493,11 @@ def _match_library(
             library.match(emb, corrected_origins=origins)
             if origins
             else library.match(emb)
+        )
+        matches = project_speaker_matches(
+            matches,
+            recordings_root=recordings_root,
+            catalog=catalog,
         )
         if matches and matches[0].tier in ("high", "low"):
             matched[pair] = (matches[0].name, matches[0].score)

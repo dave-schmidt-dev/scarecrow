@@ -113,7 +113,17 @@ class SpeakerLibrary(PersistenceMixin, IdentityMixin, MatchMixin):
                     self._path, current_model=EMBEDDING_MODEL_ID
                 )
                 fresh.require_available()
-                result = operation(fresh)
+                # Admission may map several confirmed lines to People members.
+                # Let that operation share one fresh, revision-consistent
+                # catalog instead of rereading each source library per line.
+                fresh._cache_identity_admission_catalog = True
+                fresh._identity_admission_catalog_loaded = False
+                try:
+                    result = operation(fresh)
+                finally:
+                    del fresh._cache_identity_admission_catalog
+                    fresh.__dict__.pop("_identity_admission_catalog_loaded", None)
+                    fresh.__dict__.pop("_identity_admission_catalog", None)
                 fresh._save_lock_held = True
                 try:
                     fresh.save()
@@ -169,13 +179,82 @@ class SpeakerLibrary(PersistenceMixin, IdentityMixin, MatchMixin):
             return []  # Legacy callers lack the tuple/config qualification contract.
         return super().match(embedding, corrected_origins=corrected_origins)
 
-    def admit(self, name: str, embedding: np.ndarray, meta: SampleMeta) -> AdmitResult:
-        """Refuse admission when the existing library is unavailable."""
+    def admit(
+        self,
+        name: str,
+        embedding: np.ndarray,
+        meta: SampleMeta,
+        *,
+        explicit_member_id: str | None = None,
+    ) -> AdmitResult:
+        """Admit only to a clear source member when names identify a merged person."""
         if not self.available:
             log.warning("SpeakerLibrary.admit unavailable: %s", self.unavailable_reason)
             return AdmitResult(False, "library_unavailable", None, None)
         if self._schema_version == 1:
-            return super().admit(name, embedding, meta)
+            target_person = None
+            member_id = explicit_member_id or name
+            if self._path is not None:
+                from scarecrow.speaker_identities import get_identity_store
+                from scarecrow.speaker_identity_model import normalize_query
+
+                if getattr(self, "_identity_admission_catalog_loaded", False):
+                    catalog = self._identity_admission_catalog
+                else:
+                    store = get_identity_store(self._path.parent)
+                    catalog = store.catalog()
+                    if getattr(self, "_cache_identity_admission_catalog", False):
+                        self._identity_admission_catalog = catalog
+                        self._identity_admission_catalog_loaded = True
+                matching_people = [
+                    person
+                    for person in catalog["people"]
+                    if normalize_query(name)
+                    in {
+                        normalize_query(person["preferred_name"]),
+                        *(normalize_query(alias) for alias in person["aliases"]),
+                    }
+                ]
+                if len(matching_people) > 1:
+                    return AdmitResult(False, "ambiguous_person_name", None, None)
+                if matching_people:
+                    target_person = matching_people[0]
+                    known_members = [
+                        item
+                        for item in target_person["members"]
+                        if item["source"] == "known_speakers"
+                        and item["continuity_status"] == "valid"
+                    ]
+                    if explicit_member_id is not None:
+                        selected = [
+                            item
+                            for item in known_members
+                            if item["member_id"] == explicit_member_id
+                        ]
+                        if len(selected) != 1:
+                            return AdmitResult(
+                                False, "unknown_person_member", None, None
+                            )
+                        member_id = selected[0]["member_id"]
+                    elif len(known_members) == 1:
+                        member_id = known_members[0]["member_id"]
+                    elif len(known_members) > 1:
+                        return AdmitResult(
+                            False, "ambiguous_grouped_member", None, None
+                        )
+                    else:
+                        return AdmitResult(
+                            False, "no_eligible_person_member", None, None
+                        )
+                elif explicit_member_id is not None:
+                    return AdmitResult(False, "unknown_person_member", None, None)
+            # The identity catalog stores the member's original evidence as an
+            # anchor. New library samples preserve continuity through overlap
+            # with that anchor, while merge undo compares the live source
+            # fingerprint. Updating the sidecar here would happen before a
+            # surrounding commit publishes the library and could leave false
+            # evidence if that save fails.
+            return super().admit(member_id, embedding, meta)
         from .matching import validate_admission
 
         reason = validate_admission(embedding, meta, self._embedding_model)

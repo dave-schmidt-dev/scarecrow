@@ -97,6 +97,7 @@ public struct ScarecrowVoiceImportResult: Codable, Equatable, Sendable {
 public extension ScarecrowVoiceWire {
     static let libraryActions: Set<String> = [
         "library", "rename", "set_color", "set_remember", "reassign", "remove", "import_preview", "import_confirm",
+        "people_list", "people_edit", "people_preview", "people_merge", "people_undo",
     ]
 
     static func libraryPayload(action: String, _ fields: [String: Any] = [:]) -> [String: Any] {

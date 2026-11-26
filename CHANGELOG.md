@@ -12,6 +12,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 
 ### Added
 
+- Mac Settings > Voices adds alias search, preferred speaker names, merge preview and undo, and per-person control of future suggestions.
 - Mac 0.9.0 adds recording-wide speaker assignment with a preview and one-step undo, opt-in local Markdown meeting reports, and a file picker for verifying a local summarizer model.
 
 - iOS 0.4.0 adds participant management and manual assignments to verified transcript lines. Generate a draft from transcript excerpts with the on-device Apple Intelligence model. Both features store their results on the phone.

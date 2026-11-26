@@ -1918,6 +1918,8 @@ suggestions only; names and a removal revision tombstone stay), and historical-n
 import as preview then confirm. Playback needs the 32.0 real-wire receipt and
 Confirm needs complete verified PCM; unmet gates stay visible. With Voices
 disabled every mutation is refused and the library file is left byte-identical.
+In Mac Settings > Voices, use People to find a saved speaker by name or alias, edit the preferred name, or turn future voice suggestions on or off. Select two profiles to preview a merge and choose which name to keep. Undo Merge is available after reopening the app while the merge can still be safely reversed.
+
 #### Live speaker embedding jobs (headless)
 
 `live_diarization_{ipc,worker,supervisor}.py` adapt `live_speaker_embed` jobs

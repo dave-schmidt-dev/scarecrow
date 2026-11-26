@@ -59,6 +59,12 @@ rationale: pyannote renumbers SPEAKER_xx independently per clustering unit (segm
 
 Live speaker labels (Mac 0.4.0) keep this invariant: journal ids are opaque, session-scoped `ls:<n>` values and `SPEAKER_xx` is rejected; human `assign`, `label` and `merge` ops always take precedence over automatic `detect` ops; and live names reach the recording document only after the `.active` marker is released. Only human-confirmed names receive human-provenance overrides (INV-5, INV-11).
 
+Mac saved-person merges group explicitly selected source identities. Aliases and
+preferred names change future suggestions. The original reference evidence and
+confirmed labels in older recordings remain attached to their sources. Undo after
+relaunch must restore the original people without overwriting intervening edits.
+The runtime journey is covered in `tests/test_saved_people_release_journey.py`.
+
 Automatic mid-line splits require at least 3 seconds of PCM and valid, finite,
 in-range, ordered, non-overlapping STT word spans. Invalid geometry abstains.
 Human assignments and split/unsplit decisions retain precedence. Turns at or

@@ -109,6 +109,81 @@ def test_activation_enables_exact_route_only(store):
         assert store.matchable(replace(ok.provenance, **{field: value})) == {}, field
 
 
+def test_person_projection_groups_strongest_qualified_reference_and_honors_opt_out(
+    tmp_path,
+):
+    from scarecrow.speaker_identities import SpeakerIdentityStore
+
+    path = tmp_path / "voice_references.json"
+    store = VoiceReferenceStore(path)
+    store.remember("S1", "Old Alice", remember_on=True, confirmed=True, embedding=emb())
+    store.remember(
+        "S2",
+        "Alice Work",
+        remember_on=True,
+        confirmed=True,
+        embedding=emb((0.8, 0.6), artifact_sha256="d" * 64),
+    )
+    store.activate("S1", prov(calibration_receipt=RECEIPT))
+    store.activate("S2", prov(calibration_receipt=RECEIPT, artifact_sha256="d" * 64))
+    query = emb(
+        artifact_sha256="e" * 64,
+        calibration_receipt=RECEIPT,
+    )
+    people = SpeakerIdentityStore(tmp_path)
+    person_id = people.create_person(
+        preferred_name="Alice Smith",
+        aliases=["Ally"],
+        members=[
+            {"source": "voice_references", "member_id": "S1"},
+            {"source": "voice_references", "member_id": "S2"},
+        ],
+    )
+
+    [match] = store.suggest_projected(query)
+    assert (match.name, match.person_id, match.member_id) == (
+        "Alice Smith",
+        person_id,
+        "S1",
+    )
+    assert store.suggest(query) == [("Alice Smith", 1.0)]
+    assert len(store.matchable(query.provenance)) == 2  # qualification is unchanged
+
+    people.edit_person(
+        person_id,
+        suggestions_enabled=False,
+        expected_revision=people.catalog()["revision"],
+    )
+    assert store.suggest(query) == []
+    assert len(store.matchable(query.provenance)) == 2
+
+
+def test_identity_catalog_cache_invalidates_after_voice_reference_change(
+    tmp_path, monkeypatch
+):
+    from scarecrow.speaker_identities import SpeakerIdentityStore
+    from scarecrow.speaker_identity_projection import load_identity_catalog
+
+    store = VoiceReferenceStore(tmp_path / "voice_references.json")
+    calls = 0
+    original_catalog = SpeakerIdentityStore.catalog
+
+    def counted_catalog(current):
+        nonlocal calls
+        calls += 1
+        return original_catalog(current)
+
+    monkeypatch.setattr(SpeakerIdentityStore, "catalog", counted_catalog)
+    first = load_identity_catalog(tmp_path)
+    assert load_identity_catalog(tmp_path) is first
+    assert calls == 1
+
+    store.record_name("S1", "Ada")
+    refreshed = load_identity_catalog(tmp_path)
+    assert calls == 2
+    assert refreshed is not first
+
+
 @pytest.mark.parametrize(
     "field,value",
     [

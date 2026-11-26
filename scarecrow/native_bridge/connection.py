@@ -147,6 +147,7 @@ class ConnectionMixin:
                     "recording_enrichment_v1",
                     "voice_clip_transport_v1",
                     "voice_inference_v1",
+                    "saved_speaker_people_v1",
                     "recording_search",
                 ],
             }

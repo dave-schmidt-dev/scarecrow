@@ -73,14 +73,25 @@ def _cluster_key(source: str, kind: str, identity: str) -> str:
 
 
 def _library_fingerprint(path: object) -> str:
-    """A content-free fingerprint of the library file's current identity."""
+    """Fingerprint both match data and the people catalog that names it."""
     if not isinstance(path, (str, Path)):
         return "unloaded"
+    library_path = Path(path)
     try:
-        info = Path(path).stat()
+        library_info = library_path.stat()
     except OSError:
         return "missing"
-    digest = hashlib.sha256(f"{info.st_mtime_ns}:{info.st_size}:{info.st_ino}".encode())
+    try:
+        people_info = library_path.parent.joinpath("speaker_identities.json").stat()
+        people_signature = (
+            f"{people_info.st_mtime_ns}:{people_info.st_size}:{people_info.st_ino}"
+        )
+    except OSError:
+        people_signature = "no-people-catalog"
+    library_signature = (
+        f"{library_info.st_mtime_ns}:{library_info.st_size}:{library_info.st_ino}"
+    )
+    digest = hashlib.sha256(f"{library_signature}:{people_signature}".encode())
     return digest.hexdigest()[:32]
 
 
@@ -159,25 +170,30 @@ class SpeakerSuggestions:
             ),
             key=lambda item: (item[0].casefold(), item[0]),
         )
-        saved: list[dict[str, object]] = []
-        seen: set[str] = set()
-        ambiguous = False
-        for name, _count in ordered:
-            display = _display_name(name)
+        lib_path = getattr(library, "_path", None)
+        root = lib_path.parent if lib_path else None
+        from .speaker_identity_projection import (
+            load_identity_catalog,
+            project_saved_names,
+        )
+
+        catalog = load_identity_catalog(root)
+        names, ambiguous = project_saved_names(
+            ordered,
+            recordings_root=root,
+            catalog=catalog,
+            excluded_keys=excluded,
+            max_count=MAX_SAVED_NAMES,
+        )
+        saved = []
+        for item in names:
+            display = _display_name(item.get("name"))
             if display is None or len(display) > MAX_SUGGESTION_NAME_LENGTH:
                 continue
-            key = _name_key(display)
-            if not key:
-                continue
-            if key in seen:
-                ambiguous = True
-                continue
-            seen.add(key)
-            if key in excluded or len(saved) >= MAX_SAVED_NAMES:
-                continue
-            saved.append(
-                {"name": display, "speaker_id": named_speaker(folded, display)}
-            )
+            speaker = dict(item)
+            speaker["name"] = display
+            speaker["speaker_id"] = named_speaker(folded, display)
+            saved.append(speaker)
         return saved, ambiguous
 
     @staticmethod
@@ -412,8 +428,22 @@ class SpeakerSuggestions:
                 saved_names=saved,
                 reason=None if ambiguous else "no_voice_cluster",
             )
+        identity_catalog = None
+        lib_path = getattr(library, "_path", None)
+        root = lib_path.parent if lib_path else None
+        if root is not None:
+            from .speaker_identity_projection import load_identity_catalog
+
+            identity_catalog = load_identity_catalog(root)
         try:
             matches = library.match(centroid)
+            from .speaker_identity_projection import project_speaker_matches
+
+            matches = project_speaker_matches(
+                matches,
+                recordings_root=root,
+                catalog=identity_catalog,
+            )
         except Exception:
             log.debug("Live speaker suggestion match failed", exc_info=True)
             matches = []
@@ -448,8 +478,11 @@ class SpeakerSuggestions:
                 "score": round(min(1.0, max(0.0, score)), 4),
                 "tier": tier,
                 "speaker_id": named_speaker(folded, name),
+                "person_id": getattr(m, "person_id", None),
+                "member_id": getattr(m, "member_id", None),
+                "source": getattr(m, "source", "known_speakers"),
             }
-            for _match, name, tier, score in unique_matches[:MAX_SUGGESTIONS]
+            for m, name, tier, score in unique_matches[:MAX_SUGGESTIONS]
         ]
         eligible_matches = [item[0] for item in unique_matches]
         ambiguous = duplicate_match_names

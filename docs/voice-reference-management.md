@@ -1,7 +1,8 @@
 # Voice reference management
 
-Status: 2026-10-30. Reference storage and matching are implemented. The complete
-native management workflow below is planned, not shipped.
+Mac Settings > Voices includes People for managing preferred names and aliases,
+previewing and undoing profile merges, and controlling future suggestions.
+The remaining reference-management work is listed below.
 
 ## What is active
 
@@ -96,7 +97,7 @@ data. No further manual labeling is required unless an ambiguity needs review.
 
 Scarecrow should own the complete workflow as one product:
 
-1. People: names, aliases, merge/delete and “do not remember this speaker.”
+1. People: deleting a profile and forgetting stored voice evidence remain planned.
 2. References: source recording, timestamp, exact duration, segment-only
    playback, removal and clear distinction from legacy cluster references.
 3. Enrollment: corrected Scarecrow speech and labeled MacWhisper imports,

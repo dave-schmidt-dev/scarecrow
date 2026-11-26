@@ -34,12 +34,13 @@ def test_sibling_lives_in_new_mac_settings_types_and_screen_composes_it():
 
 
 def test_library_actions_match_python_runtime_actions():
+    from scarecrow.native_runtime.people_management import PEOPLE_ACTIONS
     from scarecrow.native_runtime.voice_management import MANAGE_ACTIONS
 
     types = (NATIVE / "ScarecrowMac/Models/ScarecrowMacSettingsTypes.swift").read_text()
     block = types[types.index("libraryActions") :]
     declared = set(re.findall(r'"(\w+)"', block[: block.index("]")]))
-    assert declared == set(MANAGE_ACTIONS)
+    assert declared == MANAGE_ACTIONS | PEOPLE_ACTIONS
 
 
 def test_no_parallel_settings_store_and_destructive_actions_send_confirmed_flag():

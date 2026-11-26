@@ -16,6 +16,7 @@ import re
 import threading
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from scarecrow.atomic_io import atomic_write_bytes
 from scarecrow.diarizer.excerpt_embeddings import (
@@ -23,6 +24,9 @@ from scarecrow.diarizer.excerpt_embeddings import (
     ExcerptEmbedding,
     ExcerptProvenance,
 )
+
+if TYPE_CHECKING:
+    from scarecrow.speaker_identity_projection import ProjectedMatch
 
 # Fields that must be equal for activation (calibration handled apart).
 COMPAT_FIELDS = (
@@ -249,10 +253,10 @@ class VoiceReferenceStore:
                 out[label] = tuple(ref["vector"])
         return out
 
-    def suggest(self, query: ExcerptEmbedding) -> list[tuple[str, float]]:
-        """Cosine suggestions drawn only from ``matchable`` references."""
+    def suggest_projected(self, query: ExcerptEmbedding) -> list[ProjectedMatch]:
+        """Qualified suggestions projected onto enabled stable local people."""
         q = query.vector
-        scores = []
+        scores: list[tuple[str, float]] = []
         for label, vec in self.matchable(query.provenance).items():
             if len(vec) != len(q):
                 continue
@@ -260,7 +264,34 @@ class VoiceReferenceStore:
             norm = (sum(a * a for a in q) ** 0.5) * (sum(b * b for b in vec) ** 0.5)
             if norm:
                 scores.append((label, dot / norm))
-        return sorted(scores, key=lambda s: -s[1])
+        from types import SimpleNamespace
+
+        from scarecrow.speaker_identity_projection import (
+            load_identity_catalog,
+            project_speaker_matches,
+        )
+
+        catalog = load_identity_catalog(self.path.parent)
+        matches = [
+            SimpleNamespace(
+                name=label,
+                member_id=label,
+                source="voice_references",
+                score=score,
+                tier="high",
+            )
+            for label, score in scores
+        ]
+        return project_speaker_matches(
+            matches,
+            recordings_root=self.path.parent,
+            source="voice_references",
+            catalog=catalog,
+        )
+
+    def suggest(self, query: ExcerptEmbedding) -> list[tuple[str, float]]:
+        """Cosine suggestions from qualified references, grouped by enabled people."""
+        return [(match.name, match.score) for match in self.suggest_projected(query)]
 
     # -- management: identity, preference, removal, import -----------------
     @property
