@@ -100,7 +100,7 @@ extension ScarecrowiOSContentView {
                         Label(isRefreshing ? "Checking Mac…" : "Refresh Mac results", systemImage: "arrow.clockwise")
                     }
                     .buttonStyle(.bordered)
-                    .disabled(isRefreshing || model.isDeliveringPending || model.pendingDeliveryCount > 0)
+                    .disabled(isRefreshing || hasPriorityDeliveryWork)
                     .accessibilityIdentifier("scarecrow.recording.results.refresh.\(sessionID)")
                 }
             }

@@ -22,7 +22,6 @@ public final class ScarecrowPhoneResultsController: ObservableObject {
     private var isConnected: Bool?
     private var isActive = true
     private var isDeliveryPending = false
-    private var hasPendingOutboxPackages = false
     private var visibleSessionID: String?
     private var onReconnect: (@MainActor @Sendable () -> Void)?
 
@@ -158,11 +157,7 @@ public final class ScarecrowPhoneResultsController: ObservableObject {
     private func refreshPackages() async throws {
         let records = try await uploader.recordingPackages()
         packageBySessionID = Dictionary(uniqueKeysWithValues: records.map { ($0.sessionID, $0) })
-        hasPendingOutboxPackages = records.contains { record in
-            !record.isMarkedIncomplete &&
-                record.failureDisposition != .contentInvalid &&
-                [.queued, .failed, .published].contains(record.state)
-        }
+
     }
 
     private func enqueueEligiblePackages() {
@@ -199,7 +194,6 @@ public final class ScarecrowPhoneResultsController: ObservableObject {
         guard isActive,
               isConnected != false,
               !isDeliveryPending,
-              !hasPendingOutboxPackages,
               inFlightSessionID == nil else { return }
         guard let sessionID = nextReadySessionID() else {
             scheduleRetryWake()

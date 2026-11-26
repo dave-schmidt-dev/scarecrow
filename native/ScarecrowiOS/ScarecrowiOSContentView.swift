@@ -90,10 +90,10 @@ public struct ScarecrowiOSContentView: View {
                 phoneResults.deactivate()
             }
         }
-        .onChange(of: model.isDeliveringPending) { _, _ in
-            phoneResults.setDeliveryPending(hasPriorityDeliveryWork)
+        .onChange(of: phoneResults.refreshingSessionIDs) { _, active in
+            if active.isEmpty { nearby.refresh() }
         }
-        .onChange(of: model.pendingDeliveryCount) { _, _ in
+        .onChange(of: hasPriorityDeliveryWork) { _, _ in
             phoneResults.setDeliveryPending(hasPriorityDeliveryWork)
         }
         .sheet(item: $activeAnnotationEditor, onDismiss: {
@@ -136,8 +136,9 @@ public struct ScarecrowiOSContentView: View {
         }
     }
 
-    private var hasPriorityDeliveryWork: Bool {
-        model.isDeliveringPending || model.pendingDeliveryCount > 0
+    var hasPriorityDeliveryWork: Bool {
+        if case .uploading = model.deliveryState { return true }
+        return model.isDeliveringPending
     }
 
     @ViewBuilder

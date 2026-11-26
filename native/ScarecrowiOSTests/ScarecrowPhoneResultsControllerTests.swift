@@ -107,6 +107,20 @@ final class ScarecrowPhoneResultsControllerTests: XCTestCase {
         XCTAssertEqual(name, "Dana")
     }
 
+    func testFailedDeliveryDoesNotStarveAutomaticResultsForAcknowledgedRecording() async throws {
+        let id = "00000000-0000-4000-8000-0000000000c1"
+        var failed = package("00000000-0000-4000-8000-0000000000c2")
+        failed.state = .failed
+        let result = try snapshot(sessionID: id, revision: 1, speaker: .confirmed(name: "Dana"))
+        let uploader = ResultsUploader(packages: [failed, package(id)], outcomes: [id: [.success(result)]])
+        let controller = ScarecrowPhoneResultsController(uploader: uploader)
+        await controller.activate(deliveryPending: true)
+        XCTAssertTrue(uploader.queryOrder.isEmpty)
+        controller.setDeliveryPending(false)
+        await waitUntil { controller.snapshots[id] == result }
+        XCTAssertEqual(uploader.queryOrder, [id])
+    }
+
     func testLaterRevisionReplacesCachedResultAndFailedRefreshRetainsLastGoodSnapshot() async throws {
         let sessionID = "00000000-0000-4000-8000-0000000000b1"
         let first = try snapshot(sessionID: sessionID, revision: 1, speaker: .recordingLocal(id: "speaker-2"))

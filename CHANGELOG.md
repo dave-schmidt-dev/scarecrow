@@ -5,6 +5,10 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 
 ## [Unreleased]
 
+### Fixed
+
+- iOS 0.4.1 automatically checks the paired Mac for results even when another recording is waiting for retry.
+
 ### Added
 
 - iOS 0.4.0 adds participant management and manual assignments to verified transcript lines. Generate a draft from transcript excerpts with the on-device Apple Intelligence model. Both features store their results on the phone.
