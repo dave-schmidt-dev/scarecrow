@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import uuid
+from functools import partial
 
 from scarecrow.atomic_io import full_fsync
 from scarecrow.recording_document import (
@@ -58,6 +59,7 @@ class RootTrashLedger(RecordingFence):
         resource_identity,
         expected_source_sha256,
         interrupted_unrecovered=False,
+        phone_import_receipt_sha256=None,
     ):
         """Freeze before draining and issue one ticket only after source validation.
 
@@ -69,6 +71,14 @@ class RootTrashLedger(RecordingFence):
         """
         if not isinstance(interrupted_unrecovered, bool):
             raise DocumentValidationError("interrupted_unrecovered must be boolean")
+        if phone_import_receipt_sha256 is not None and (
+            not isinstance(phone_import_receipt_sha256, str)
+            or len(phone_import_receipt_sha256) != 64
+            or any(
+                char not in "0123456789abcdef" for char in phone_import_receipt_sha256
+            )
+        ):
+            raise DocumentValidationError("invalid phone import receipt digest")
 
         _identifier(intent_id)
         try:
@@ -90,12 +100,21 @@ class RootTrashLedger(RecordingFence):
             prior is None or prior.get("state") in self.released
         ):
             document = self.store.load_document(address)
-            # A dead capture is read-only only because of its marker.
-            if document.has_conflict or (
-                document.is_read_only
-                and not trash_may_waive_marker(directory, interrupted_unrecovered)
-            ):
+            if document.has_conflict:
                 raise DocumentReadOnlyError("protected recording cannot be moved")
+            if document.is_read_only:
+                allowed_phone_marker = (
+                    phone_import_receipt_sha256 is not None
+                    and document.conflict_reason
+                    in {
+                        "recording has active or interrupted marker",
+                        "phone import transcript is not available",
+                    }
+                )
+                if not allowed_phone_marker and not trash_may_waive_marker(
+                    directory, interrupted_unrecovered
+                ):
+                    raise DocumentReadOnlyError("protected recording cannot be moved")
         with self.transaction():
             existing = self.read(address)
             if existing and existing.get("state") not in self.released:
@@ -107,6 +126,7 @@ class RootTrashLedger(RecordingFence):
                         ("bookmark", bookmark),
                         ("resource_identity", resource_identity),
                         ("expected_source_sha256", expected_source_sha256),
+                        ("phone_import_receipt_sha256", phone_import_receipt_sha256),
                     )
                 ):
                     raise DocumentConflictError("Trash intent guards changed")
@@ -125,6 +145,8 @@ class RootTrashLedger(RecordingFence):
                 "resource_identity": resource_identity,
                 "detail": "draining owners",
             }
+            if phone_import_receipt_sha256 is not None:
+                record["phone_import_receipt_sha256"] = phone_import_receipt_sha256
             if interrupted_unrecovered:
                 record["interrupted_unrecovered"] = True
             self.write(record)
@@ -135,8 +157,10 @@ class RootTrashLedger(RecordingFence):
             with self.lease(address, exclusive=True):
                 marker = directory / ".active"
                 if (
-                    marker.exists() or marker.is_symlink()
-                ) and not trash_may_waive_marker(directory, interrupted_unrecovered):
+                    (marker.exists() or marker.is_symlink())
+                    and phone_import_receipt_sha256 is None
+                    and not trash_may_waive_marker(directory, interrupted_unrecovered)
+                ):
                     raise DocumentReadOnlyError(
                         "active, unreadable or decision marker protects recording"
                     )
@@ -154,24 +178,55 @@ class RootTrashLedger(RecordingFence):
                         prepare_trash_tombstone,
                     )
 
-                    phone_admission = prepare_trash_tombstone
+                    phone_admission = partial(
+                        prepare_trash_tombstone,
+                        allow_stale_phone_processing=(
+                            phone_import_receipt_sha256 is not None
+                        ),
+                    )
                 else:
                     phone_admission = None
-                if (
-                    hashlib.sha256(
-                        _read_file_safe(directory / "transcript.jsonl")
-                    ).hexdigest()
-                    != expected_source_sha256
-                ):
-                    raise DocumentConflictError("Trash transcript source guard changed")
-                digest, identity = source_identity(directory)
-                if identity != resource_identity:
-                    raise DocumentConflictError("native source identity changed")
-                if phone_admission is not None:
-                    record["phone_receipt"] = phone_admission(
-                        self.root, address, intent_id, digest
-                    )
                 with lock:
+                    transcript = directory / "transcript.jsonl"
+                    if transcript.exists() or transcript.is_symlink():
+                        source_sha256 = hashlib.sha256(
+                            _read_file_safe(transcript)
+                        ).hexdigest()
+                    elif phone_import_receipt_sha256 is not None:
+                        source_sha256 = phone_import_receipt_sha256
+                    else:
+                        source_sha256 = hashlib.sha256(
+                            _read_file_safe(transcript)
+                        ).hexdigest()
+                    if source_sha256 != expected_source_sha256:
+                        raise DocumentConflictError("Trash source guard changed")
+                    digest, identity = source_identity(
+                        directory,
+                        require_transcript=phone_import_receipt_sha256 is None,
+                        expected_phone_import_receipt_sha256=(
+                            phone_import_receipt_sha256
+                        ),
+                    )
+                    if identity != resource_identity:
+                        raise DocumentConflictError("native source identity changed")
+                    phone_proof = None
+                    if phone_admission is not None:
+                        phone_proof = phone_admission(
+                            self.root, address, intent_id, digest
+                        )
+                    if phone_import_receipt_sha256 is not None and phone_proof is None:
+                        raise DocumentReadOnlyError(
+                            "verified phone import proof is unavailable"
+                        )
+                    if phone_proof is not None and (
+                        phone_import_receipt_sha256 is not None
+                        and phone_proof["receipt_sha256"] != phone_import_receipt_sha256
+                    ):
+                        raise DocumentConflictError(
+                            "phone import receipt changed since catalog review"
+                        )
+                    if phone_proof is not None:
+                        record["phone_receipt"] = phone_proof
                     record.update(
                         source_digest=digest,
                         action_token=uuid.uuid4().hex,
@@ -242,7 +297,18 @@ class RootTrashLedger(RecordingFence):
 
     def _verify(self, record, location):
         location = trash_location(location)
-        digest, identity = source_identity(location)
+        phone_receipt_sha256 = record.get("phone_import_receipt_sha256")
+        if phone_receipt_sha256 is not None and (
+            not isinstance(phone_receipt_sha256, str)
+            or len(phone_receipt_sha256) != 64
+            or any(char not in "0123456789abcdef" for char in phone_receipt_sha256)
+        ):
+            raise DocumentConflictError("invalid phone import receipt guard")
+        digest, identity = source_identity(
+            location,
+            require_transcript=phone_receipt_sha256 is None,
+            expected_phone_import_receipt_sha256=phone_receipt_sha256,
+        )
         if (
             digest != record.get("source_digest")
             or identity != record["resource_identity"]
@@ -479,7 +545,10 @@ def trash_response(store, command, state):
                 "bookmark": str,
                 "resource_identity": str,
             },
-            {"interrupted_unrecovered": bool},
+            {
+                "interrupted_unrecovered": bool,
+                "phone_import_receipt_sha256": str,
+            },
         ),
         "status": ({}, {"intent_id": str}),
         "move": ({"intent_id": str, "movement_ticket": str}, {}),

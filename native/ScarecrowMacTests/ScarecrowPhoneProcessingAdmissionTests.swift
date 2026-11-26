@@ -91,6 +91,8 @@ final class ScarecrowPhoneProcessingAdmissionTests: XCTestCase {
         XCTAssertEqual(row.transferBadge, .received)
         XCTAssertEqual(row.processingState, .interrupted)
         XCTAssertTrue(row.enabledActions.contains(.recover))
+        XCTAssertTrue(row.enabledActions.contains(.trash), "A verified, idle iPhone import can be moved to Trash")
+        XCTAssertTrue(row.isTrashableInterruptedPhoneImport)
         if case .phoneImportResume(_, let boundPair, _, _) = row.recoveryDisposition {
             XCTAssertEqual(boundPair, pairID)
         } else {
@@ -119,6 +121,7 @@ final class ScarecrowPhoneProcessingAdmissionTests: XCTestCase {
         XCTAssertEqual(row.transferBadge, .received)
         XCTAssertEqual(row.processingState, .interrupted)
         XCTAssertTrue(row.enabledActions.contains(.recover))
+        XCTAssertFalse(row.enabledActions.contains(.trash), "A live held import owner keeps its files protected")
 
         // pending decision
         let decisionMarker: [String: Any] = [
@@ -137,6 +140,7 @@ final class ScarecrowPhoneProcessingAdmissionTests: XCTestCase {
         row = try XCTUnwrap(rows.first)
         XCTAssertEqual(row.transferBadge, .received)
         XCTAssertEqual(row.processingState, .awaitingDecision)
+        XCTAssertFalse(row.enabledActions.contains(.trash), "An unanswered speaker decision stays protected")
         if case .unavailable = row.recoveryDisposition {
             // Speakers stay on Mac; transfer success remains independent.
         } else {
@@ -176,6 +180,64 @@ final class ScarecrowPhoneProcessingAdmissionTests: XCTestCase {
         let foreignRow = try XCTUnwrap(ScarecrowMacRecordingCatalog(recordingsDirectory: destination).load().first)
         XCTAssertEqual(foreignRow.transferBadge, .received)
         XCTAssertNotEqual(foreignRow.processingState, .complete)
+    }
+
+    func testVerifiedInterruptedPhoneImportCanBeTrashedWithoutTranscriptButLiveOwnerCannot() async throws {
+        let destination = try temporaryDirectory(for: self)
+        let pairID = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"
+        let package = try makePackage(audio: Data("receipt-only-phone-import".utf8), sessionSuffix: "e", createdAt: 1_777_100_250)
+        let committed = try await ScarecrowMacCanonicalCommitter(recordingsDirectory: destination)
+            .commit(package, pairID: pairID, onProgress: { _ in })
+        let directory = try XCTUnwrap(committed.receiptURL).deletingLastPathComponent()
+        try FileManager.default.removeItem(at: directory.appendingPathComponent("transcript.jsonl"))
+        let admission = try XCTUnwrap(ScarecrowPhoneProcessingAdmissionDocument.load(from: directory))
+        let marker: [String: Any] = [
+            "owner": "local-capture",
+            "origin": "phone-import",
+            "intent_id": admission.intentID,
+            "intent_digest": admission.intentDigest,
+            "phase": "diarize",
+            "import_held": false,
+            "pid": Int(Int32.max),
+            "create_time": 1.0,
+        ]
+        let markerURL = directory.appendingPathComponent(".active")
+        try JSONSerialization.data(withJSONObject: marker, options: [.sortedKeys]).writeOwnerOnly(to: markerURL)
+
+        var row = try XCTUnwrap(ScarecrowMacRecordingCatalog(recordingsDirectory: destination).load().first)
+        XCTAssertEqual(row.processingState, .interrupted)
+        XCTAssertTrue(row.enabledActions.contains(.trash))
+        XCTAssertTrue(row.isTrashableInterruptedPhoneImport)
+        XCTAssertEqual(row.artifacts.first(where: { $0.kind == .transcript }), nil)
+        let receiptBytes = try Data(contentsOf: directory.appendingPathComponent("phone_import.json"))
+        let receiptDigest = SHA256.hash(data: receiptBytes).map { String(format: "%02x", $0) }.joined()
+        XCTAssertEqual(row.phoneImportReceiptSHA256, receiptDigest)
+
+        var liveHeldMarker = marker
+        liveHeldMarker["import_held"] = true
+        liveHeldMarker["pid"] = Int(getpid())
+        liveHeldMarker["create_time"] = Date().timeIntervalSince1970
+        try JSONSerialization.data(withJSONObject: liveHeldMarker, options: [.sortedKeys]).writeOwnerOnly(to: markerURL)
+        row = try XCTUnwrap(ScarecrowMacRecordingCatalog(recordingsDirectory: destination).load().first)
+        XCTAssertEqual(row.processingState, .interrupted)
+        XCTAssertFalse(row.enabledActions.contains(.trash))
+        XCTAssertFalse(row.isTrashableInterruptedPhoneImport)
+
+        var liveMarker = liveHeldMarker
+        liveMarker["import_held"] = false
+        try JSONSerialization.data(withJSONObject: liveMarker, options: [.sortedKeys]).writeOwnerOnly(to: markerURL)
+        row = try XCTUnwrap(ScarecrowMacRecordingCatalog(recordingsDirectory: destination).load().first)
+        XCTAssertEqual(row.processingState, .processing)
+        XCTAssertTrue(row.enabledActions.contains(.rename), "Active rows keep their existing non-Trash actions")
+        XCTAssertTrue(row.enabledActions.contains(.editDetails), "Active rows keep their existing non-Trash actions")
+        XCTAssertFalse(row.enabledActions.contains(.trash))
+
+        var foreignMarker = marker
+        foreignMarker["owner"] = "foreign-owner"
+        try JSONSerialization.data(withJSONObject: foreignMarker, options: [.sortedKeys]).writeOwnerOnly(to: markerURL)
+        row = try XCTUnwrap(ScarecrowMacRecordingCatalog(recordingsDirectory: destination).load().first)
+        XCTAssertEqual(row.processingState, .interruptedRecordingManual)
+        XCTAssertFalse(row.enabledActions.contains(.trash))
     }
 
     func testPublishedCallbackRunsBeforeReceiptAcknowledgementWindow() async throws {

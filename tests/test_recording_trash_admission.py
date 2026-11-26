@@ -44,15 +44,18 @@ def setup(tmp_path):
 
 def prepare(ledger, directory, **changes):
     info = directory.stat()
+    expected_source_sha256 = changes.pop("expected_source_sha256", None)
+    if expected_source_sha256 is None:
+        expected_source_sha256 = hashlib.sha256(
+            (directory / "transcript.jsonl").read_bytes()
+        ).hexdigest()
     payload = dict(
         address=directory.name,
         intent_id=str(uuid.uuid4()),
         native_handles_drained=True,
         bookmark="c3ludGhldGlj",
         resource_identity=f"{info.st_dev}:{info.st_ino}",
-        expected_source_sha256=hashlib.sha256(
-            (directory / "transcript.jsonl").read_bytes()
-        ).hexdigest(),
+        expected_source_sha256=expected_source_sha256,
     )
     payload.update(changes)
     return ledger.prepare(**payload)
@@ -457,20 +460,6 @@ def test_held_verification_does_not_block_unrelated_admission(tmp_path, monkeypa
         finally:
             release.set()
         assert pending.result(timeout=2)["state"] == "moving"
-
-
-def test_phone_tombstone_retains_exact_receipt_through_ledger(tmp_path):
-    from tests.test_trash_tombstones import phone_recording
-
-    root, address, _package, original = phone_recording(tmp_path)
-    store = RecordingDocumentStore(root)
-    ledger = RootTrashLedger(root, store=store)
-    record = prepare(ledger, root / address)
-    retained = ledger.read(address)["phone_receipt"]
-    assert retained["receipt_sha256"] == hashlib.sha256(original).hexdigest()
-    with pytest.raises(DocumentReadOnlyError):
-        store.load_document(address)
-    assert ledger.read(address)["state"] == record["state"]
 
 
 def test_transferable_permit_concurrent_release_closes_once(tmp_path, monkeypatch):

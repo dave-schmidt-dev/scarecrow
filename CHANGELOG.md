@@ -7,6 +7,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 
 ### Fixed
 
+- Mac 0.8.2 lets you move a recording received from your iPhone to Trash directly from the Mac Library, even if processing was interrupted.
 - iOS 0.4.1 automatically checks the paired Mac for results even when another recording is waiting for retry.
 
 ### Added

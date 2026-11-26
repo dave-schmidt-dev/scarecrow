@@ -12,6 +12,7 @@ public struct ScarecrowTrashRecoveryRecord: Codable, Equatable, Sendable, Identi
     public let recordingID: String
     public let address: String
     public let sourceDigest: String
+    public let phoneImportReceiptSHA256: String?
     public let actionToken: String
     public let movementTicket: String
     public var restoreTicket: String? = nil
@@ -23,7 +24,8 @@ public struct ScarecrowTrashRecoveryRecord: Codable, Equatable, Sendable, Identi
     public var needsRecovery: Bool { [.prepared, .moving, .unknown, .restoring].contains(state) }
     private enum CodingKeys: String, CodingKey {
         case schema, id = "intent_id", recordingID = "recording_id", sourceDigest = "source_digest"
-        case address, actionToken = "action_token", movementTicket = "movement_ticket", restoreTicket = "restore_ticket"
+        case address, phoneImportReceiptSHA256 = "phone_import_receipt_sha256"
+        case actionToken = "action_token", movementTicket = "movement_ticket", restoreTicket = "restore_ticket"
         case resourceIdentity = "resource_identity", bookmark, originalURL = "original_url", resultURL = "result_url", state
     }
 }
@@ -47,7 +49,10 @@ public struct ScarecrowTrashRecoveryLocator: Sendable {
     ///
     /// A recording whose state directory is mid-migration has no trustworthy
     /// manifest, so the scan refuses instead of hashing a moving layout.
-    public static func sourceIdentity(_ directory: URL) throws -> (digest: String, resourceIdentity: String) {
+    public static func sourceIdentity(
+        _ directory: URL,
+        phoneImportReceiptSHA256: String? = nil
+    ) throws -> (digest: String, resourceIdentity: String) {
         _ = try ScarecrowSessionLayout.stateDirectory(for: directory)
         let resource = try resourceIdentity(directory)
         let started = ProcessInfo.processInfo.systemUptime
@@ -89,7 +94,16 @@ public struct ScarecrowTrashRecoveryLocator: Sendable {
             }
         }
         try visit(directory, relative: "", depth: 0)
-        guard manifest.contains(where: { $0["path"] as? String == "transcript.jsonl" }) else { throw CocoaError(.fileReadCorruptFile) }
+        if !manifest.contains(where: { $0["path"] as? String == "transcript.jsonl" }) {
+            guard let phoneImportReceiptSHA256,
+                  ScarecrowRecordingExportSelection.hex(phoneImportReceiptSHA256),
+                  manifest.contains(where: {
+                      $0["path"] as? String == "phone_import.json"
+                          && $0["sha256"] as? String == phoneImportReceiptSHA256
+                  }) else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+        }
         for (path, stamp) in stamps {
             guard try ScarecrowRecordingArchiveOperations.Identity(path: path) == stamp else { throw CocoaError(.fileReadCorruptFile) }
         }

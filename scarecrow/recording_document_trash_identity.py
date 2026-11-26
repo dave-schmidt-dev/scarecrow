@@ -30,6 +30,8 @@ MAX_SOURCE_DEPTH = 8
 def source_identity(
     directory: Path,
     *,
+    require_transcript: bool = True,
+    expected_phone_import_receipt_sha256: str | None = None,
     excluded_paths: frozenset[str] = TRASH_SOURCE_EXCLUDED,
     max_bytes: int = MAX_SOURCE_BYTES,
     max_seconds: float = MAX_SOURCE_SECONDS,
@@ -41,7 +43,20 @@ def source_identity(
 
     SHA256 compact sorted-key JSON [{path,size,sha256},...], sorted POSIX path.
     Limit exhaustion refuses admission; it never produces an approximate digest.
+    ``require_transcript=False`` is reserved for receipt-verified phone imports.
+    When supplied, the expected receipt digest must match the hashed manifest.
     """
+    if type(require_transcript) is not bool:
+        raise DocumentValidationError("transcript requirement must be boolean")
+    if expected_phone_import_receipt_sha256 is not None and (
+        not isinstance(expected_phone_import_receipt_sha256, str)
+        or len(expected_phone_import_receipt_sha256) != 64
+        or any(
+            char not in "0123456789abcdef"
+            for char in expected_phone_import_receipt_sha256
+        )
+    ):
+        raise DocumentValidationError("invalid phone import receipt digest")
     if not directory.is_absolute() or any(
         p.is_symlink() for p in (directory, *directory.parents)
     ):
@@ -121,8 +136,20 @@ def source_identity(
     ):
         raise DocumentConflictError("Trash source tree changed while hashing")
     manifest.sort(key=lambda item: item["path"])
-    if not any(item["path"] == "transcript.jsonl" for item in manifest):
+    if require_transcript and not any(
+        item["path"] == "transcript.jsonl" for item in manifest
+    ):
         raise DocumentValidationError("Trash source transcript missing")
+    receipt_entry = next(
+        (item for item in manifest if item["path"] == "phone_import.json"), None
+    )
+    if not require_transcript and receipt_entry is None:
+        raise DocumentValidationError("Trash source phone import receipt missing")
+    if expected_phone_import_receipt_sha256 is not None and (
+        receipt_entry is None
+        or receipt_entry["sha256"] != expected_phone_import_receipt_sha256
+    ):
+        raise DocumentConflictError("Trash phone import receipt digest changed")
     info = directories_seen[directory]
     raw = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
     return hashlib.sha256(raw).hexdigest(), f"{info[0]}:{info[1]}"

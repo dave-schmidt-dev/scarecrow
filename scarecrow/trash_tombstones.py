@@ -8,8 +8,18 @@ admission and release. It never mints a replacement receipt.
 from __future__ import annotations
 
 import json
+import math
 import os
 from pathlib import Path
+
+from scarecrow.session.active_marker import (
+    PHASE_AWAITING_DECISION,
+    PHASE_COMPRESS,
+    PHASE_DIARIZE,
+    PHASE_REVIEW,
+    PHASE_SUMMARIZE,
+    session_is_live,
+)
 
 
 class TrashTombstoneError(RuntimeError):
@@ -18,6 +28,44 @@ class TrashTombstoneError(RuntimeError):
 
 # Retain receipt bytes without reminting import time, counts, or identity.
 _RECEIPT_LIMIT = 16 * 1024
+_ACTIVE_MARKER_LIMIT = 64 * 1024
+_PHONE_IMPORT_PHASES = frozenset(
+    {PHASE_COMPRESS, PHASE_DIARIZE, PHASE_REVIEW, PHASE_SUMMARIZE}
+)
+
+
+def _validate_inactive_phone_marker(directory):
+    """Permit only a stale, ordinary phone-processing marker for Trash."""
+    marker_path = directory / ".active"
+    if not marker_path.exists() and not marker_path.is_symlink():
+        return
+    if marker_path.is_symlink():
+        raise TrashTombstoneError("phone processing marker is unsafe")
+    try:
+        marker = json.loads(_phone_regular(marker_path, limit=_ACTIVE_MARKER_LIMIT))
+    except (OSError, ValueError) as exc:
+        raise TrashTombstoneError("phone processing marker is unreadable") from exc
+    if (
+        not isinstance(marker, dict)
+        or marker.get("owner") != "local-capture"
+        or marker.get("origin") != "phone-import"
+        or not isinstance(marker.get("phase"), str)
+        or not marker["phase"]
+        or marker["phase"] not in _PHONE_IMPORT_PHASES
+        or marker["phase"] == PHASE_AWAITING_DECISION
+        or type(marker.get("pid")) is not int
+        or marker["pid"] <= 0
+        or marker["pid"] > 2**31 - 1
+        or isinstance(marker.get("create_time"), bool)
+        or not isinstance(marker.get("create_time"), (int, float))
+        or marker["create_time"] >= 1_000_000_000_000
+        or not math.isfinite(marker["create_time"])
+        or marker["create_time"] <= 0
+        or ("import_held" in marker and type(marker["import_held"]) is not bool)
+    ):
+        raise TrashTombstoneError("phone processing marker is protected")
+    if session_is_live(directory):
+        raise TrashTombstoneError("live phone processing owner protects this recording")
 
 
 def _phone_address(root, address):
@@ -160,7 +208,14 @@ def _phone_assets(directory, receipt):
     )
 
 
-def prepare_trash_tombstone(root, address, intent_id, source_digest):
+def prepare_trash_tombstone(
+    root,
+    address,
+    intent_id,
+    source_digest,
+    *,
+    allow_stale_phone_processing=False,
+):
     """Retain the exact original receipt under the caller's exclusive root/store lease.
 
     Args:
@@ -176,12 +231,21 @@ def prepare_trash_tombstone(root, address, intent_id, source_digest):
     Raises:
         TrashTombstoneError: If the directory is unsafe, an active import
             protects it, or the receipt, index, or assets cannot be verified.
+
+        The stale phone-processing marker exception is available only to the
+        confirmed Trash path. Rename handoff and legacy callers keep the
+        original reject-any-marker behavior.
     """
     import base64
     import hashlib
 
+    if type(allow_stale_phone_processing) is not bool:
+        raise TrashTombstoneError("invalid stale phone marker policy")
     directory = _phone_address(root, address)
-    if (directory / ".active").exists() or (directory / ".active").is_symlink():
+    marker_path = directory / ".active"
+    if allow_stale_phone_processing:
+        _validate_inactive_phone_marker(directory)
+    elif marker_path.exists() or marker_path.is_symlink():
         raise TrashTombstoneError("active or pending import protects this recording")
     raw = _phone_regular(directory / "phone_import.json", limit=_RECEIPT_LIMIT)
     receipt = _phone_receipt(raw)

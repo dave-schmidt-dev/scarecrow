@@ -295,6 +295,13 @@ class RecordingDocumentStore(RecordingMutationsMixin):
             else:
                 conflict_reason = "recording has active or interrupted marker"
 
+        if (
+            not (session_dir / "transcript.jsonl").exists()
+            and (session_dir / "phone_import.json").exists()
+        ):
+            is_read_only = True
+            conflict_reason = "phone import transcript is not available"
+
         # Imported artifacts remain read-only unless the durable receipt/index and
         # every immutable asset identity can be verified away from capture.
         if (session_dir / "iphone_events.jsonl").exists() or (
@@ -487,12 +494,13 @@ class RecordingDocumentStore(RecordingMutationsMixin):
             from .recording_document_io import load_display_evidence
 
             doc.voice_base = load_base_evidence(session_dir)
-            doc.voice_evidence = load_display_evidence(
-                session_dir,
-                audio_import_receipt=audio_import_receipt,
-                entries=doc.entries,
-                verification_cache=self._import_cache,
-            )
+            if (session_dir / "transcript.jsonl").is_file():
+                doc.voice_evidence = load_display_evidence(
+                    session_dir,
+                    audio_import_receipt=audio_import_receipt,
+                    entries=doc.entries,
+                    verification_cache=self._import_cache,
+                )
             voice = corrections.get(VOICE_KEY, {}).get("value", {})
             doc.voice_assignments = voice.get("assignments", {})
             doc.entry_voice_overrides = voice.get("entries", {})
@@ -714,10 +722,17 @@ class RecordingDocumentStore(RecordingMutationsMixin):
         )
 
 
-def source_identity(directory: Path) -> tuple[str, str]:
-    """Hash a bounded trash-source manifest using store-owned limits."""
+def source_identity(
+    directory: Path,
+    *,
+    require_transcript: bool = True,
+    expected_phone_import_receipt_sha256: str | None = None,
+) -> tuple[str, str]:
+    """Hash a bounded Trash manifest with store-owned limits."""
     return _source_identity(
         directory,
+        require_transcript=require_transcript,
+        expected_phone_import_receipt_sha256=expected_phone_import_receipt_sha256,
         excluded_paths=TRASH_SOURCE_EXCLUDED,
         max_bytes=MAX_SOURCE_BYTES,
         max_seconds=MAX_SOURCE_SECONDS,

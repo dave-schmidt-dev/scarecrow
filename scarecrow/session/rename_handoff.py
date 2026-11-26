@@ -603,18 +603,59 @@ class RecordingFence:
                 "explicit unticketed admission cancellation required"
             )
         directory = self.root / record["address"]
-        if (directory / ".active").exists() or (directory / ".active").is_symlink():
+        phone_receipt_sha256 = record.get("phone_import_receipt_sha256")
+        marker = directory / ".active"
+        token = directory / ".scarecrow-trash-action.json"
+        if (
+            phone_receipt_sha256 is not None
+            and record.get("movement_ticket") is None
+            and not token.exists()
+            and not token.is_symlink()
+        ):
+            record.update(
+                state="cancelled",
+                detail="confirmed before a Trash movement ticket was issued",
+            )
+            self.write(record)
+            return self._receipt(record)
+        if phone_receipt_sha256 is None and (marker.exists() or marker.is_symlink()):
             raise DocumentValidationError("active marker prevents admission recovery")
-        digest, resource = source_identity(directory)
+        digest, resource = source_identity(
+            directory,
+            require_transcript=phone_receipt_sha256 is None,
+            expected_phone_import_receipt_sha256=phone_receipt_sha256,
+        )
+        phone_proof = None
+        if phone_receipt_sha256 is not None:
+            from scarecrow.trash_tombstones import prepare_trash_tombstone
+
+            phone_proof = prepare_trash_tombstone(
+                self.root,
+                record["address"],
+                record["intent_id"],
+                digest,
+                allow_stale_phone_processing=True,
+            )
+            if phone_proof["receipt_sha256"] != phone_receipt_sha256:
+                raise DocumentConflictError(
+                    "phone import receipt changed since catalog review"
+                )
+        transcript = directory / "transcript.jsonl"
+        if (
+            phone_receipt_sha256 is not None
+            and not transcript.exists()
+            and not transcript.is_symlink()
+        ):
+            current_source_sha256 = phone_proof["receipt_sha256"]
+        else:
+            current_source_sha256 = hashlib.sha256(
+                _read_file_safe(transcript)
+            ).hexdigest()
         if (
             resource != record["resource_identity"]
-            or hashlib.sha256(
-                _read_file_safe(directory / "transcript.jsonl")
-            ).hexdigest()
-            != record["expected_source_sha256"]
+            or current_source_sha256 != record["expected_source_sha256"]
         ):
             raise DocumentConflictError("original admission proof changed")
-        token = directory / ".scarecrow-trash-action.json"
         if token.exists() or token.is_symlink():
             proof = json.loads(_read_file_safe(token, max_bytes=4096))
             expected = {
@@ -626,7 +667,10 @@ class RecordingFence:
             ):
                 raise DocumentConflictError("interrupted admission token changed")
         record["source_digest"] = digest
-        if (directory / "phone_import.json").exists():
+        if phone_proof is not None:
+            phone_proof["source_digest"] = digest
+            record["phone_receipt"] = phone_proof
+        elif (directory / "phone_import.json").exists():
             from scarecrow.trash_tombstones import prepare_trash_tombstone
 
             record["phone_receipt"] = prepare_trash_tombstone(

@@ -86,6 +86,7 @@ public struct ScarecrowMacRecordingRow: Identifiable, Equatable, Sendable {
     public let byteCount: Int64?
     public let location: Location
     public let transferBadge: TransferBadge?
+    public let phoneImportReceiptSHA256: String?
     public let enabledActions: Set<Action>
     public internal(set) var audioInventory: ScarecrowMacRecordingAudioInventory
     public let audioURL: URL
@@ -113,6 +114,17 @@ public struct ScarecrowMacRecordingRow: Identifiable, Equatable, Sendable {
             && [.interruptedRecording, .interruptedRecordingManual].contains(processingState)
     }
 
+    /// An imported iPhone recording whose interrupted processing is safe to move.
+    public var isTrashableInterruptedPhoneImport: Bool {
+        guard source == .phone, processingState == .interrupted,
+              phoneImportReceiptSHA256 != nil, enabledActions.contains(.trash) else { return false }
+        switch recoveryDisposition {
+        case .phoneImportResume, .phoneImportUnavailable: return true
+        case .none, .legacyReprocess, .legacyUnavailable, .audioImportResume,
+             .audioImportUnavailable, .unavailable, .noRecoverableAudio, .nativeResume: return false
+        }
+    }
+
     /// Legacy recordings awaiting review, and native captures cut off mid-recording.
     public var needsRecovery: Bool {
         switch recoveryDisposition {
@@ -135,6 +147,7 @@ public struct ScarecrowMacRecordingRow: Identifiable, Equatable, Sendable {
         byteCount: Int64?,
         location: Location,
         transferBadge: TransferBadge?,
+        phoneImportReceiptSHA256: String? = nil,
         enabledActions: Set<Action>,
         audioURL: URL,
         audioInventory: ScarecrowMacRecordingAudioInventory = .init(),
@@ -155,6 +168,7 @@ public struct ScarecrowMacRecordingRow: Identifiable, Equatable, Sendable {
         self.byteCount = byteCount
         self.location = location
         self.transferBadge = transferBadge
+        self.phoneImportReceiptSHA256 = phoneImportReceiptSHA256
         self.enabledActions = enabledActions
         self.audioURL = audioURL
         self.audioInventory = audioInventory

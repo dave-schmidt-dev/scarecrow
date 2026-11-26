@@ -192,6 +192,42 @@ extension ScarecrowRecordingTrashTests {
         XCTAssertNil(backend.preparePayloads.first?["interrupted_unrecovered"])
     }
 
+    func testInterruptedPhoneImportUsesReceiptIdentityWhenTranscriptIsMissing() async throws {
+        let fixture = try trashFixture(source: .phone)
+        try FileManager.default.removeItem(at: fixture.session.appendingPathComponent("transcript.jsonl"))
+        let receiptBytes = Data("{\"status\":\"imported\"}".utf8)
+        try receiptBytes.write(to: fixture.session.appendingPathComponent("phone_import.json"))
+        let receiptDigest = SHA256.hash(data: receiptBytes).map { String(format: "%02x", $0) }.joined()
+        let document = ScarecrowRecordingDocument(
+            sessionID: "one", sourceSHA256: receiptDigest, revision: 0, entries: [], isReadOnly: true)
+        let row = ScarecrowMacRecordingRow(
+            id: "one", canonicalDirectoryName: "one", recordedAt: Date(), source: .phone,
+            byteCount: nil, location: .mac, transferBadge: .received,
+            phoneImportReceiptSHA256: receiptDigest, enabledActions: [.recover, .trash],
+            audioURL: fixture.session.appendingPathComponent("audio.wav"),
+            processingState: .interrupted,
+            recoveryDisposition: .phoneImportResume(
+                directory: "one", pairID: "11111111-1111-4111-8111-111111111111",
+                intentID: "22222222-2222-4222-8222-222222222222", intentDigest: String(repeating: "a", count: 64)))
+        let backend = NativeTrashFixtureBackend(root: fixture.root)
+        let destination = fixture.root.appendingPathComponent(".synthetic-trash/one", isDirectory: true)
+        let service = ScarecrowRecordingTrash(root: fixture.root, load: { _ in document },
+            send: backend.send, move: { source in
+                try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try FileManager.default.moveItem(at: source, to: destination)
+                return destination
+            })
+
+        XCTAssertTrue(row.isTrashableInterruptedPhoneImport)
+        await service.trash(row, confirmed: true)
+        XCTAssertNil(service.errorMessage)
+        XCTAssertEqual(backend.preparePayloads.count, 1)
+        XCTAssertEqual(backend.preparePayloads.first?["expected_source_sha256"] as? String, receiptDigest)
+        XCTAssertEqual(backend.preparePayloads.first?["phone_import_receipt_sha256"] as? String, receiptDigest)
+        XCTAssertNil(backend.preparePayloads.first?["interrupted_unrecovered"])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: destination.appendingPathComponent("phone_import.json").path))
+    }
+
     func testFailedSyntheticMoverPreservesSourceAndReleasesOnlyVerifiedFence() async throws {
         let fixture = try trashFixture()
         let backend = NativeTrashFixtureBackend(root: fixture.root)
@@ -263,7 +299,8 @@ extension ScarecrowRecordingTrashTests {
         let identity = try ScarecrowTrashRecoveryLocator.sourceIdentity(fixture.session)
         let id = UUID().uuidString.lowercased()
         let record = ScarecrowTrashRecoveryRecord(id: id, recordingID: String(repeating: "a", count: 32), address: "one",
-            sourceDigest: identity.digest, actionToken: String(repeating: "b", count: 32), movementTicket: String(repeating: "c", count: 32),
+            sourceDigest: identity.digest, phoneImportReceiptSHA256: nil,
+            actionToken: String(repeating: "b", count: 32), movementTicket: String(repeating: "c", count: 32),
             resourceIdentity: identity.resourceIdentity, bookmark: Data([0]), originalURL: fixture.session, state: .unknown)
         let token: [String: Any] = ["schema": 1, "intent_id": id, "recording_id": record.recordingID,
                                    "source_digest": record.sourceDigest, "action_token": record.actionToken]
@@ -370,7 +407,9 @@ private final class NativeTrashFixtureBackend {
         case "recording_trash_prepare":
             preparePayloads.append(payload)
             let address = try XCTUnwrap(payload["address"] as? String)
-            let identity = try ScarecrowTrashRecoveryLocator.sourceIdentity(root.appendingPathComponent(address))
+            let identity = try ScarecrowTrashRecoveryLocator.sourceIdentity(
+                root.appendingPathComponent(address),
+                phoneImportReceiptSHA256: payload["phone_import_receipt_sha256"] as? String)
             current = payload
             current["schema"] = 1; current["state"] = "prepared"
             current["recording_id"] = String(repeating: "a", count: 32); current["generation"] = String(repeating: "b", count: 32)

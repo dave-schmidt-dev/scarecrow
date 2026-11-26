@@ -272,9 +272,15 @@ def verify_import_provenance(
             index_bytes, index_identity = _dependency(
                 root / ".native-import-index.json", MAX_DOCUMENT_BYTES
             )
-            _, source_identity = _dependency(
-                session / "transcript.jsonl", MAX_DOCUMENT_BYTES
-            )
+            try:
+                _, source_identity = _dependency(
+                    session / "transcript.jsonl", MAX_DOCUMENT_BYTES
+                )
+            except FileNotFoundError:
+                # A committed iPhone import can precede generation of the Mac
+                # transcript. Its exact receipt and immutable assets still
+                # form a verified source identity for the recording document.
+                source_identity = None
             receipt, index = json.loads(receipt_bytes), json.loads(index_bytes)
             if (
                 not isinstance(receipt, dict)
@@ -360,6 +366,14 @@ def verify_import_provenance(
                 ),
                 (session / "transcript.jsonl", source_identity, MAX_DOCUMENT_BYTES),
             ):
+                if identity is None:
+                    try:
+                        path.stat(follow_symlinks=False)
+                    except FileNotFoundError:
+                        continue
+                    raise DocumentValidationError(
+                        "import proof dependency appeared during verification"
+                    )
                 if _dependency(path, limit)[1] != identity:
                     raise DocumentValidationError("import proof dependency changed")
             cache.proofs[address] = proof
@@ -452,10 +466,25 @@ def load_source_entries(
         MAX_DOCUMENT_BYTES,
         DocumentCorruptError,
         DocumentNotFoundError,
+        DocumentValidationError,
     )
 
     transcript_path = session_dir / "transcript.jsonl"
     if not transcript_path.exists():
+        if transcript_path.is_symlink():
+            raise DocumentCorruptError("transcript.jsonl is an unsafe symlink")
+        receipt_path = session_dir / "phone_import.json"
+        if receipt_path.exists() and not receipt_path.is_symlink():
+            try:
+                receipt_bytes = _read_file_safe(receipt_path, max_bytes=1024**2)
+                receipt = json.loads(receipt_bytes)
+            except (OSError, ValueError) as exc:
+                raise DocumentCorruptError(
+                    "could not read phone import receipt for source identity"
+                ) from exc
+            if not isinstance(receipt, dict) or receipt.get("status") != "imported":
+                raise DocumentValidationError("invalid phone import source receipt")
+            return hashlib.sha256(receipt_bytes).hexdigest(), []
         raise DocumentNotFoundError(f"transcript.jsonl missing in {session_dir.name}")
 
     try:

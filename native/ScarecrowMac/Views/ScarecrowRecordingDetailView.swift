@@ -123,10 +123,11 @@ struct ScarecrowRecordingDetailView: View {
                             row: row, root: recoveryEvidence.root, player: recoveryEvidence.player,
                             showsTranscriptLines: true)
                     }
-                    if row.recoveryDisposition.isNoRecoverableAudio || row.isInterruptedUnrecoveredCapture, let moveToTrash {
+                    if row.recoveryDisposition.isNoRecoverableAudio || row.isInterruptedUnrecoveredCapture
+                        || row.isTrashableInterruptedPhoneImport, let moveToTrash {
                         Button("Move to Trash…") { moveToTrash(row) }
                             .buttonStyle(ScarecrowMacActionButtonStyle(emphasis: .destructive))
-                            .help("The recording can be recovered from Trash.")
+                            .help("You can restore the recording from Finder.")
                             .accessibilityIdentifier("scarecrow.recording.recovery.trash")
                     }
                     if row.enabledActions.contains(.recover) {

@@ -168,9 +168,8 @@ public struct ScarecrowMacRecordingCatalog: Sendable {
         let receiptURL = directory.appendingPathComponent("phone_import.json")
         let audioURL = directory.appendingPathComponent("audio.wav")
         let iphoneEventsURL = directory.appendingPathComponent("iphone_events.jsonl")
-        let transcriptURL = directory.appendingPathComponent("transcript.jsonl")
         guard isRegularFile(receiptURL), isRegularFile(audioURL),
-              isRegularFile(iphoneEventsURL), isRegularFile(transcriptURL),
+              isRegularFile(iphoneEventsURL),
               let data = try? Data(contentsOf: receiptURL, options: .mappedIfSafe),
               data.count <= 256 * 1_024,
               let receipt = try? PhoneImportReceipt.decodeCanonical(data),
@@ -208,12 +207,14 @@ public struct ScarecrowMacRecordingCatalog: Sendable {
         let actions: Set<ScarecrowMacRecordingRow.Action>
         if midMigration {
             actions = []
-        } else if case .phoneImportResume = processing.disposition {
-            actions = [.recover]
+        } else if case .phoneImportResume = processing.disposition, processing.state == .interrupted {
+            actions = processing.canTrashInterruptedImport ? [.recover, .trash] : [.recover]
+        } else if processing.canTrashInterruptedImport {
+            actions = [.trash]
         } else if processing.state == .complete {
             actions = resolved.enabledActions
         } else {
-            actions = resolved.enabledActions.subtracting([.shareAudio])
+            actions = resolved.enabledActions.subtracting([.shareAudio, .trash])
         }
         return .init(
             id: indexed.sessionID,
@@ -225,6 +226,7 @@ public struct ScarecrowMacRecordingCatalog: Sendable {
             byteCount: byteCount,
             location: resolved.location,
             transferBadge: resolved.transferBadge,
+            phoneImportReceiptSHA256: SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined(),
             enabledActions: actions,
             audioURL: audioURL,
             audioInventory: ScarecrowMacRecordingAudioInventory.scan(session: directory, libraryRoot: recordingsDirectory),

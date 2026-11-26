@@ -64,7 +64,14 @@ public final class ScarecrowRecordingTrash: ObservableObject {
               let bookmark = Data(base64Encoded: encoded), !bookmark.isEmpty, bookmark.count <= 24 * 1024 else {
             throw ScarecrowBridgeClientError.invalidFrame
         }
-        var result = ScarecrowTrashRecoveryRecord(id: id, recordingID: recordingID, address: address, sourceDigest: source,
+        let receiptDigest = raw["phone_import_receipt_sha256"] as? String
+        guard !raw.keys.contains("phone_import_receipt_sha256")
+                || receiptDigest.map(ScarecrowRecordingExportSelection.hex) == true else {
+            throw ScarecrowBridgeClientError.invalidFrame
+        }
+        var result = ScarecrowTrashRecoveryRecord(
+            id: id, recordingID: recordingID, address: address, sourceDigest: source,
+            phoneImportReceiptSHA256: receiptDigest,
             actionToken: token, movementTicket: ticket, resourceIdentity: resource, bookmark: bookmark,
             originalURL: root.appendingPathComponent(address, isDirectory: true),
             resultURL: raw["trash_url"].flatMap { Self.location($0 as? String) }, state: .unknown)
@@ -82,7 +89,8 @@ public final class ScarecrowRecordingTrash: ObservableObject {
         return url.standardizedFileURL
     }
     nonisolated private static func verify(_ record: ScarecrowTrashRecoveryRecord, at location: URL) throws {
-        let identity = try ScarecrowTrashRecoveryLocator.sourceIdentity(location)
+        let identity = try ScarecrowTrashRecoveryLocator.sourceIdentity(
+            location, phoneImportReceiptSHA256: record.phoneImportReceiptSHA256)
         guard identity.digest == record.sourceDigest, identity.resourceIdentity == record.resourceIdentity,
               try ScarecrowTrashRecoveryLocator(root: record.originalURL.deletingLastPathComponent()).candidate(for: record, selected: location) == location.standardizedFileURL else {
             throw ScarecrowBridgeClientError.invalidFrame
@@ -118,8 +126,12 @@ public final class ScarecrowRecordingTrash: ObservableObject {
     public func trash(_ row: ScarecrowMacRecordingRow, confirmed: Bool) async {
         let deadEmptyCapture = row.recoveryDisposition.isNoRecoverableAudio
         let interruptedCapture = row.isInterruptedUnrecoveredCapture
+        let interruptedPhoneImport = row.isTrashableInterruptedPhoneImport
+        let phoneImportReceiptDigest = row.source == .phone ? row.phoneImportReceiptSHA256 : nil
+        let receiptOnlyPhoneImport = row.source == .phone && phoneImportReceiptDigest != nil
+            && !row.artifacts.contains { $0.kind == .transcript }
         guard confirmed, pendingAddress == nil,
-              row.processingState == .complete || deadEmptyCapture || interruptedCapture else { return }
+              row.processingState == .complete || deadEmptyCapture || interruptedCapture || interruptedPhoneImport else { return }
         let address = row.canonicalDirectoryName, intent = UUID().uuidString.lowercased()
         pendingAddress = address; errorMessage = nil
         defer { pendingAddress = nil }
@@ -127,22 +139,37 @@ public final class ScarecrowRecordingTrash: ObservableObject {
         do {
             try await ScarecrowRecordingArchiveOperations.freezeAndDrain(root: root, recordingID: address, intentID: intent)
             let document = try await load(address)
-            // A dead capture is read-only only because of its marker; the backend re-proves it.
-            guard document.sessionID == address, deadEmptyCapture || interruptedCapture || !document.isReadOnly, !document.hasConflict,
-                  document.correctionStateAvailable,
-                  ScarecrowRecordingExportSelection.hex(document.sourceSHA256) else { throw ScarecrowBridgeClientError.invalidFrame }
+            // Imports without a transcript use their verified receipt as the source identity.
+            let expectedSourceDigest = receiptOnlyPhoneImport
+                ? phoneImportReceiptDigest
+                : document.sourceSHA256
+            guard document.sessionID == address,
+                  deadEmptyCapture || interruptedCapture || interruptedPhoneImport
+                    || receiptOnlyPhoneImport || !document.isReadOnly,
+                  !document.hasConflict,
+                  receiptOnlyPhoneImport || document.correctionStateAvailable,
+                  let expectedSourceDigest,
+                  ScarecrowRecordingExportSelection.hex(expectedSourceDigest),
+                  !receiptOnlyPhoneImport || document.sourceSHA256 == expectedSourceDigest else {
+                throw ScarecrowBridgeClientError.invalidFrame
+            }
             let source = root.appendingPathComponent(address, isDirectory: true)
             let (bookmark, resource) = try await Task.detached {
                 (try ScarecrowTrashRecoveryLocator.bookmark(source), try ScarecrowTrashRecoveryLocator.resourceIdentity(source))
             }.value
             var prepare: [String: Any] = ["address": address, "intent_id": intent,
                 "native_handles_drained": true, "bookmark": bookmark.base64EncodedString(),
-                "resource_identity": resource, "expected_source_sha256": document.sourceSHA256]
+                "resource_identity": resource, "expected_source_sha256": expectedSourceDigest]
             if interruptedCapture { prepare["interrupted_unrecovered"] = true }
+            if let phoneImportReceiptDigest {
+                prepare["phone_import_receipt_sha256"] = phoneImportReceiptDigest
+            }
             let raw = try await request("recording_trash_prepare", prepare)
             var record = try self.record(raw, expectedAddress: address)
             guard record.id == intent, raw["state"] as? String == "prepared", record.resourceIdentity == resource,
-                  record.bookmark == bookmark, raw["expected_source_sha256"] as? String == document.sourceSHA256 else {
+                  record.bookmark == bookmark,
+                  record.phoneImportReceiptSHA256 == phoneImportReceiptDigest,
+                  raw["expected_source_sha256"] as? String == expectedSourceDigest else {
                 throw ScarecrowBridgeClientError.invalidFrame
             }
             record.state = .moving; prepared = record

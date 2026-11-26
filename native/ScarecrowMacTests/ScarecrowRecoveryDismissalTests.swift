@@ -240,5 +240,17 @@ final class ScarecrowRecoveryDismissalTests: XCTestCase {
                        "The recording can be recovered from Trash. Recordings still being captured cannot be moved.")
         XCTAssertEqual(ScarecrowMacRecordingsViewModel.trashConfirmationMessage(for: nil),
                        ScarecrowMacRecordingsViewModel.trashConfirmationMessage(for: complete))
+        let phone = ScarecrowMacRecordingRow(
+            id: "phone", canonicalDirectoryName: "phone", recordedAt: Date(), source: .phone,
+            byteCount: nil, location: .mac, transferBadge: .received,
+            phoneImportReceiptSHA256: String(repeating: "a", count: 64), enabledActions: [.trash],
+            audioURL: URL(fileURLWithPath: "/synthetic/phone/audio.wav"),
+            processingState: .interrupted,
+            recoveryDisposition: .phoneImportResume(
+                directory: "phone", pairID: "pair", intentID: "intent", intentDigest: String(repeating: "b", count: 64)))
+        XCTAssertTrue(phone.isTrashableInterruptedPhoneImport)
+        XCTAssertNil(ScarecrowMacRecordingsViewModel.trashUnavailableReason(phone))
+        XCTAssertEqual(ScarecrowMacRecordingsViewModel.trashConfirmationMessage(for: phone),
+                       "Move this received iPhone recording to Trash? You can restore it from Finder.")
     }
 }
