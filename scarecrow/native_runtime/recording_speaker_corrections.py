@@ -62,6 +62,8 @@ class RecordingSpeakerCorrectionsMixin:
         if name not in {
             CommandName.RECORDING_VOICE_READ,
             CommandName.RECORDING_VOICE_ASSIGN,
+            CommandName.RECORDING_VOICE_PREVIEW,
+            CommandName.RECORDING_VOICE_BULK_ASSIGN,
         }:
             return None
 
@@ -72,6 +74,44 @@ class RecordingSpeakerCorrectionsMixin:
         )
         if name is CommandName.RECORDING_VOICE_READ:
             result = self.document_store.recording_voice_read(recording_id)
+        elif name is CommandName.RECORDING_VOICE_PREVIEW:
+            kwargs = {}
+            if "expected_revision" in payload:
+                kwargs["expected_revision"] = payload["expected_revision"]
+            if "expected_source_sha256" in payload:
+                kwargs["expected_source_sha256"] = payload["expected_source_sha256"]
+            if "expected_projection_digest" in payload:
+                kwargs["expected_projection_digest"] = payload[
+                    "expected_projection_digest"
+                ]
+            if "speaker" in payload:
+                kwargs["speaker"] = payload["speaker"]
+            if "cursor" in payload or "page_cursor" in payload:
+                kwargs["page_cursor"] = payload.get(
+                    "cursor", payload.get("page_cursor", 0)
+                )
+            if "page_size" in payload:
+                kwargs["page_size"] = payload["page_size"]
+            result = self.document_store.recording_voice_preview(recording_id, **kwargs)
+        elif name is CommandName.RECORDING_VOICE_BULK_ASSIGN:
+            required = (
+                "name",
+                "entry_ids",
+                "expected_revision",
+                "expected_source_sha256",
+                "expected_projection_digest",
+                "mutation_id",
+            )
+            if any(key not in payload for key in required):
+                raise DocumentValidationError(
+                    "missing bulk voice assignment guards or entries"
+                )
+            kwargs = {key: payload[key] for key in required}
+            result = self.document_store.recording_voice_bulk_assign(
+                recording_id, **kwargs
+            )
+            self.speaker_summary_refresh.request(recording_id, result.revision)
+            result = result.to_dict()
         else:
             required = (
                 "run_id",

@@ -11,6 +11,11 @@ struct ScarecrowRecordingDefaultsSettingsCard: View {
     @State private var meetingTypeDraft: ScarecrowMeetingType
     @State private var savedMeetingType: ScarecrowMeetingType
     @State private var automaticTitles: Bool
+    @State private var automaticReports: Bool
+    @State private var automaticReportTemplateID: String
+    @State private var automaticReportTemplates: [ScarecrowReportTemplate] = []
+    @State private var isLoadingReportTemplates = false
+    @State private var reportTemplateLoadFailed = false
     @State private var didRestoreMicDraft = false
     @State private var didRestoreMicIdentityDraft = false
     @State private var didRestoreMeetingTypeDraft = false
@@ -24,6 +29,8 @@ struct ScarecrowRecordingDefaultsSettingsCard: View {
     init(model: ScarecrowLocalRecorderViewModel) {
         self.model = model
         _automaticTitles = State(initialValue: model.recordingDefaultsStore.automaticTitles)
+        _automaticReports = State(initialValue: model.recordingDefaultsStore.automaticReports)
+        _automaticReportTemplateID = State(initialValue: model.recordingDefaultsStore.automaticReportTemplate)
         let names = model.defaultMicSpeakers
         _micRows = State(initialValue: Self.rows(for: names))
         _savedMicNames = State(initialValue: names)
@@ -78,6 +85,36 @@ struct ScarecrowRecordingDefaultsSettingsCard: View {
                     message: ScarecrowSettingsHelp.automaticTitles,
                     identifier: "scarecrow.settings.recordingDefaults.automaticTitles")
                     .onChange(of: automaticTitles) { _, enabled in model.recordingDefaultsStore.saveAutomaticTitles(enabled) }
+                ScarecrowSettingsInfoToggle(
+                    title: "Automatically generate Markdown reports",
+                    isOn: $automaticReports,
+                    message: "When transcript and speaker decisions are resolved, locally generate a structured Markdown report.",
+                    identifier: "scarecrow.settings.recordingDefaults.automaticReports")
+                    .onChange(of: automaticReports) { _, enabled in model.recordingDefaultsStore.saveAutomaticReports(enabled) }
+                if automaticReports {
+                    if !automaticReportTemplates.isEmpty {
+                        Picker("Report template", selection: $automaticReportTemplateID) {
+                            ForEach(automaticReportTemplates) { template in
+                                Text(template.label).tag(template.id)
+                            }
+                        }
+                        .accessibilityIdentifier("scarecrow.settings.recordingDefaults.automaticReportTemplate")
+                        .onChange(of: automaticReportTemplateID) { _, templateID in
+                            model.recordingDefaultsStore.saveAutomaticReportTemplate(templateID)
+                        }
+                    } else if isLoadingReportTemplates {
+                        Text("Loading report templates…")
+                            .scarecrowFont(.caption).foregroundStyle(Color.scarecrowTextSecondary)
+                    } else {
+                        HStack(spacing: ScarecrowDesign.Spacing.s) {
+                            Text(reportTemplateLoadFailed ? "Report templates could not be loaded." : "Connect to choose a report template.")
+                                .scarecrowFont(.caption).foregroundStyle(Color.scarecrowTextSecondary)
+                            Button("Retry") { Task { await loadAutomaticReportTemplates() } }
+                                .disabled(isLoadingReportTemplates)
+                                .accessibilityIdentifier("scarecrow.settings.recordingDefaults.automaticReportTemplate.retry")
+                        }
+                    }
+                }
                 if model.supportsPriorContext {
                     ScarecrowPriorContextSettingsToggle()
                 }
@@ -205,6 +242,33 @@ struct ScarecrowRecordingDefaultsSettingsCard: View {
             meetingTypeDraft = type
             savedMeetingType = type
             meetingTypeDraftRestoration = ""
+        }
+        .task { await loadAutomaticReportTemplates() }
+    }
+
+    @MainActor
+    private func loadAutomaticReportTemplates() async {
+        guard !isLoadingReportTemplates else { return }
+        isLoadingReportTemplates = true
+        defer { isLoadingReportTemplates = false }
+        let requestID = UUID().uuidString
+        do {
+            let response = try await model.bridge.sendDocumentCommand(
+                name: "recording_report_templates", payload: [:], requestID: requestID)
+            guard response.requestID == requestID,
+                  response.command == "recording_report_templates", response.ok else {
+                throw ScarecrowBridgeClientError.invalidFrame
+            }
+            let templates = try ScarecrowRecordingReportViewModel.decodeTemplates(response.payloadDictionary)
+            automaticReportTemplates = templates
+            reportTemplateLoadFailed = false
+            if !templates.contains(where: { $0.id == automaticReportTemplateID }),
+               let selected = templates.first(where: { $0.id == "meeting-report" }) ?? templates.first {
+                automaticReportTemplateID = selected.id
+                model.recordingDefaultsStore.saveAutomaticReportTemplate(selected.id)
+            }
+        } catch {
+            reportTemplateLoadFailed = true
         }
     }
 

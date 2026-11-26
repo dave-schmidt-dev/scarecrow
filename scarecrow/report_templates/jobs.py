@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import json
 import os
 import stat
 import unicodedata
 import uuid
+from pathlib import Path
 
 from scarecrow.atomic_io import full_fsync
 from scarecrow.recording_export.render import canonical, sha256
@@ -177,3 +179,107 @@ def publish_report(session, frozen, raw, model_text):
         for fd in (lock_fd, root_fd, session_fd):
             if fd is not None:
                 os.close(fd)
+
+
+def read_session_automatic_report(session_dir: Path) -> tuple[bool, str | None]:
+    """Read opt-in automatic report template from the session's start event."""
+    import re
+
+    from scarecrow.mic_speaker_defaults import _read_session_start_event
+
+    event = _read_session_start_event(Path(session_dir))
+    if not isinstance(event, dict) or "automatic_report" not in event:
+        return False, None
+    enabled = event["automatic_report"]
+    if type(enabled) is not bool:
+        raise ValueError("invalid_automatic_report_start")
+    if not enabled:
+        return False, None
+    template_id = event.get("automatic_report_template", "meeting-report")
+    if (
+        not isinstance(template_id, str)
+        or re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", template_id) is None
+    ):
+        raise ValueError("invalid_automatic_report_template")
+    return True, template_id
+
+
+def verify_and_reconcile_report(
+    session_path: Path,
+    report_id: str,
+    *,
+    expected_frozen: dict,
+    expected_intent_digest: str,
+) -> dict:
+    """Verify a report artifact against its frozen job and published bytes."""
+    bundle_path = Path(session_path) / "reports" / report_id
+    if not bundle_path.is_dir() or bundle_path.is_symlink():
+        raise FileNotFoundError("report_bundle_not_found")
+    manifest_file = bundle_path / "manifest.json"
+    content_file = bundle_path / "report.md"
+    if manifest_file.is_symlink() or content_file.is_symlink():
+        raise ValueError("report_artifact_changed")
+    if not manifest_file.is_file() or not content_file.is_file():
+        raise ValueError("report_artifact_changed")
+    manifest_bytes = manifest_file.read_bytes()
+    content_bytes = content_file.read_bytes()
+    try:
+        receipt = json.loads(manifest_bytes)
+    except Exception as exc:
+        raise ValueError("report_artifact_changed") from exc
+    if not isinstance(receipt, dict):
+        raise ValueError("report_artifact_changed")
+    try:
+        snapshot = expected_frozen["snapshot"]
+        template = validate_frozen(expected_frozen["template"])
+        frozen_recording_id = expected_frozen["recording_id"]
+        frozen_intent_id = expected_frozen["intent_id"]
+        frozen_intent_digest = sha256(canonical(expected_frozen))
+        frozen_digests = (
+            snapshot["source_digest"],
+            snapshot["input_digest"],
+            snapshot["projection_digest"],
+        )
+        if (
+            expected_frozen["kind"] != "report"
+            or not isinstance(snapshot, dict)
+            or type(snapshot["revision"]) is not int
+            or any(
+                not isinstance(value, str)
+                or len(value) != 64
+                or any(char not in "0123456789abcdef" for char in value)
+                for value in frozen_digests
+            )
+            or not isinstance(frozen_recording_id, str)
+            or not isinstance(frozen_intent_id, str)
+        ):
+            raise ValueError("invalid frozen report identity")
+        expected_template_digest = template_digest(template["definition"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError("report_artifact_changed") from exc
+    if (
+        receipt.get("report_id") != report_id
+        or receipt.get("relative_path") != f"reports/{report_id}/report.md"
+        or receipt.get("format") != "md"
+        or type(receipt.get("schema_version")) is not int
+        or receipt.get("schema_version") != 1
+        or type(receipt.get("revision")) is not int
+        or type(receipt.get("byte_count")) is not int
+        or receipt.get("byte_count") < 0
+        or len(content_bytes) != receipt.get("byte_count")
+        or sha256(content_bytes) != receipt.get("sha256")
+        or Path(session_path).name != frozen_recording_id
+        or report_id != frozen_intent_digest
+        or expected_intent_digest != frozen_intent_digest
+        or receipt.get("recording_id") != frozen_recording_id
+        or receipt.get("revision") != snapshot["revision"]
+        or receipt.get("source_sha256") != snapshot["source_digest"]
+        or receipt.get("input_digest") != snapshot["input_digest"]
+        or receipt.get("projection_digest") != snapshot["projection_digest"]
+        or receipt.get("template_digest") != expected_template_digest
+        or receipt.get("intent_id") != frozen_intent_id
+        or receipt.get("intent_digest") != frozen_intent_digest
+        or receipt.get("cadence") != template["metadata"]["cadence"]
+    ):
+        raise ValueError("report_artifact_changed")
+    return receipt

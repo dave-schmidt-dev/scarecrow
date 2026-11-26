@@ -18,6 +18,7 @@ private final class RootBridge: ScarecrowBridgeServing, ScarecrowComponentComman
     var calls: [String] = []
     var revision = 0
     var asset: [String: Any]?
+    var receipt: [String: Any]?
     var inspectedPaths: [String] = []
     var name = "Synthetic model"
     var architecture = "gemma4"
@@ -51,16 +52,20 @@ private final class RootBridge: ScarecrowBridgeServing, ScarecrowComponentComman
         } else {
             if name == "component_select" {
                 guard payload["expected_revision"] as? Int == revision else { throw NSError(domain: "stale", code: 1) }
-                if payload["verify"] as? Bool == true { throw NSError(domain: "unsupported-owner", code: 1) }
-                asset = makeAsset(path: payload["path"] as! String); revision += 1
+                let candidate = makeAsset(path: payload["path"] as! String)
+                asset = candidate; revision += 1
+                if payload["verify"] as? Bool == true {
+                    receipt = ["owner_id": "synthetic-owner", "asset_sha256": candidate["sha256"]!,
+                               "runtime": "synthetic-runtime", "synthetic": true]
+                }
             }
             if name == "component_clear" {
                 guard payload["expected_revision"] as? Int == revision else { throw NSError(domain: "stale", code: 1) }
-                if asset != nil { asset = nil; revision += 1 }
+                if asset != nil { asset = nil; receipt = nil; revision += 1 }
             }
             body["selection"] = ["revision": revision, "asset": asset as Any? ?? NSNull(),
-                                 "receipt": NSNull(), "invalidated": false]
-            body["load_verified"] = false; body["applies_to"] = "next_summary_admission"
+                                 "receipt": receipt as Any? ?? NSNull(), "invalidated": false]
+            body["load_verified"] = receipt != nil; body["applies_to"] = "next_summary_admission"
         }
         return .init(requestID: requestID, command: name, ok: true, state: "idle",
                      payloadData: try JSONSerialization.data(withJSONObject: body))
@@ -488,13 +493,14 @@ final class ScarecrowModelsRootRenderTests: XCTestCase {
         // The fixture component client completes synchronously; the drain above settles its reads.
         let expectedEnabled = [
             "refresh": true,
+            "choose": hasSelectionSnapshot,
             "inspect": hasSelectionSnapshot && currentPath.hasPrefix("/")
                 && currentPath.utf8.count <= 4096 && !currentPath.contains("\0"),
             "save": hasSelectionSnapshot && inspectedCurrentPath,
             "verify": hasSelectionSnapshot && hasSavedReference,
             "reload": hasSelectionSnapshot,
         ]
-        let actionIDs = ["refresh", "inspect", "save", "verify", "reload"]
+        let actionIDs = ["refresh", "choose", "inspect", "save", "verify", "reload"]
         let disabledActions = try actionIDs.filter {
             try XCTUnwrap(expectedEnabled[$0]) == false
         }.map { try action($0, f.host) }

@@ -51,9 +51,11 @@ class SpeakerSummaryRefresh:
                     return
                 self.release_recovery_inflight.add(address)
                 claimed = True
-            retry_live_speaker_publication(
+            published = retry_live_speaker_publication(
                 Path(session), self.runtime.document_store, proof
             )
+            if published:
+                self.runtime.resume_deferred_archive_jobs()
         except Exception:
             logging.getLogger(__name__).warning(
                 "Could not recover released speaker publication for %s",

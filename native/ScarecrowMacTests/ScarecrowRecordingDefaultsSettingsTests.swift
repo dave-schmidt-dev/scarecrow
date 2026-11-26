@@ -70,6 +70,26 @@ final class ScarecrowRecordingDefaultsSettingsTests: XCTestCase {
         }
     }
 
+    func testAutomaticReportPickerLoadsAvailableTemplates() async throws {
+        ScarecrowHostingAccessibility.enable(for: self)
+        let (model, defaults) = try modelWithDefaults()
+        let store = ScarecrowRecordingDefaults(defaults: defaults)
+        store.saveAutomaticReports(true)
+        let host = mount(model, width: 660)
+
+        await ScarecrowHostingAccessibility.drain(host)
+        let pickerID = "scarecrow.settings.recordingDefaults.automaticReportTemplate"
+        let mountedElements = ScarecrowHostingAccessibility.elements(in: host)
+        let identifiers = mountedElements.compactMap {
+            ScarecrowHostingAccessibility.value($0, "accessibilityIdentifier") as? String
+        }
+        XCTAssertTrue(identifiers.contains(pickerID),
+                      "Missing " + pickerID + "; rendered identifiers: " + String(describing: identifiers)
+                        + "; text: " + ScarecrowHostingAccessibility.text(in: host))
+        XCTAssertEqual(store.automaticReportTemplate, "meeting-report")
+        XCTAssertTrue(ScarecrowHostingAccessibility.text(in: host).contains("Meeting Report"))
+    }
+
     func testMicDraftRequiresSaveClearRemovesPreferenceAndMeetingTypePersists() async throws {
         ScarecrowHostingAccessibility.enable(for: self)
         let (model, defaults) = try modelWithDefaults(micNames: ["Morgan"], meetingType: .classSession)
@@ -261,7 +281,7 @@ final class ScarecrowRecordingDefaultsSettingsTests: XCTestCase {
         try store.saveMicSpeakers(micNames)
         store.saveMeetingType(meetingType)
         let model = ScarecrowLocalRecorderViewModel(
-            bridge: CaptureFakeBridge(),
+            bridge: FakeBridge(),
             microphonePermission: CaptureFakePermission(),
             recordingDefaults: defaults
         )

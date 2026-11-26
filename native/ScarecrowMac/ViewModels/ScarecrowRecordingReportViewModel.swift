@@ -19,6 +19,7 @@ final class ScarecrowRecordingReportViewModel: ObservableObject {
     @Published var cadence = "" { didSet { if oldValue != cadence { navigationChanged() } } }
     @Published private(set) var isPending = false
     @Published private(set) var isLoadingTemplates = false
+    @Published private(set) var isLoadingStatus = false
     /// No template list arrived; tracked apart from `errorMessage`, which edits clear.
     @Published private(set) var templateLoadFailed = false
     @Published private(set) var status = "Choose a template, then generate a report."
@@ -57,9 +58,32 @@ final class ScarecrowRecordingReportViewModel: ObservableObject {
         return reply.payloadDictionary
     }
 
+    static func decodeTemplates(_ raw: [String: Any]) throws -> [ScarecrowReportTemplate] {
+        guard recordingWireInteger(raw["schema_version"]) == 1,
+              let rows = raw["templates"] as? [[String: Any]],
+              (1...20).contains(rows.count) else {
+            throw ScarecrowBridgeClientError.invalidFrame
+        }
+        var ids = Set<String>()
+        return try rows.map { row in
+            guard let id = row["id"] as? String,
+                  ScarecrowRecordingExportSelection.component(id), id.utf8.count <= 64,
+                  ids.insert(id).inserted,
+                  let label = row["label"] as? String,
+                  !label.isEmpty, label.utf8.count <= 80 else {
+                throw ScarecrowBridgeClientError.invalidFrame
+            }
+            return ScarecrowReportTemplate(id: id, label: label)
+        }
+    }
+
     /// Plain text for the bounded reason codes the runtime reports; raw codes are never shown.
     static func failureMessage(_ code: String?) -> String {
         switch code {
+        case "speaker_publication_unproven":
+            return "Speaker publication could not be verified. Retry after processing finishes."
+        case "report_artifact_changed", "report_publication_corrupt":
+            return "The saved report could not be verified. Regenerate to create it again."
         case "archive_context_capacity", "archive_context_overflow", "archive_input_capacity":
             return "This recording is too long for a local report."
         case "archive_timeout":
@@ -86,10 +110,13 @@ final class ScarecrowRecordingReportViewModel: ObservableObject {
     /// since no report can be generated without one.
     var primaryActionTitle: String {
         if errorMessage != nil || templateLoadFailed { return "Retry" }
+        if status == "Needs regeneration." { return "Regenerate" }
         return artifact == nil ? "Generate Report" : "Regenerate"
     }
 
-    var canGenerate: Bool { !isPending && !isLoadingTemplates && (!templates.isEmpty || templateLoadFailed) }
+    var canGenerate: Bool {
+        !isPending && !isLoadingTemplates && !isLoadingStatus && (!templates.isEmpty || templateLoadFailed)
+    }
 
     /// Reload templates when they never arrived; otherwise generate or retry the report.
     func primaryAction(row: ScarecrowMacRecordingRow, document: ScarecrowRecordingDocument) async {
@@ -110,19 +137,84 @@ final class ScarecrowRecordingReportViewModel: ObservableObject {
         if templateLoadFailed { errorMessage = nil }
         do {
             let raw = try await request("recording_report_templates", [:])
-            guard recordingWireInteger(raw["schema_version"]) == 1,
-                  let rows = raw["templates"] as? [[String: Any]], (1...20).contains(rows.count) else {
-                throw ScarecrowBridgeClientError.invalidFrame
-            }
-            var ids = Set<String>()
-            let values = try rows.map { row -> ScarecrowReportTemplate in
-                guard let id = row["id"] as? String, ScarecrowRecordingExportSelection.component(id), id.utf8.count <= 64,
-                      ids.insert(id).inserted, let label = row["label"] as? String,
-                      !label.isEmpty, label.utf8.count <= 80 else { throw ScarecrowBridgeClientError.invalidFrame }
-                return .init(id: id, label: label)
-            }
+            let values = try Self.decodeTemplates(raw)
             templates = values; templateLoadFailed = false; errorMessage = nil
         } catch { templateLoadFailed = templates.isEmpty; errorMessage = error.localizedDescription }
+    }
+
+    func loadStatus(row: ScarecrowMacRecordingRow, document: ScarecrowRecordingDocument) async {
+        guard !isPending, !isLoadingStatus else { return }
+        isLoadingStatus = true
+        defer { isLoadingStatus = false }
+        do {
+            let selected = try ScarecrowRecordingExportSelection(row: row, document: document, root: root)
+            let deadline = Date().addingTimeInterval(180)
+            var raw = try await request("recording_report_status", ["recording_id": selected.recordingID])
+            while !Task.isCancelled {
+                guard recordingWireInteger(raw["schema_version"]) == 1,
+                      raw["recording_id"] as? String == selected.recordingID,
+                      raw["kind"] as? String == "report",
+                      let state = raw["state"] as? String else {
+                    return
+                }
+                let needsRegeneration = (raw["needs_regeneration"] as? Bool) == true
+                switch state {
+                case "completed":
+                    guard let artifactRaw = raw["artifact"] as? [String: Any],
+                          let intent = raw["intent_id"] as? String,
+                          let digest = raw["intent_digest"] as? String else {
+                        errorMessage = Self.failureMessage("report_artifact_changed")
+                        status = "Report not generated."
+                        return
+                    }
+                    do {
+                        let result = try ScarecrowRecordingReportArtifact.decode(
+                            artifactRaw, selection: selected, intentID: intent, intentDigest: digest)
+                        _ = try await Task.detached { try result.verifiedBytes() }.value
+                        guard !Task.isCancelled else { return }
+                        artifact = result
+                        intentID = intent
+                        intentDigest = digest
+                        intentCompleted = true
+                        selection = selected
+                        status = needsRegeneration ? "Needs regeneration." : "Report ready."
+                        errorMessage = nil
+                    } catch {
+                        errorMessage = Self.failureMessage("report_artifact_changed")
+                        status = "Report not generated."
+                    }
+                    return
+                case "deferred":
+                    let code = raw["error"] as? String
+                    errorMessage = code != nil ? Self.failureMessage(code) : nil
+                    status = "Recording has priority. Retry after processing finishes."
+                    return
+                case "running", "admitted":
+                    status = "Generating report…"
+                    guard Date() < deadline else {
+                        errorMessage = "Report timed out. Retry the same request."
+                        status = "Report not generated."
+                        return
+                    }
+                    try await Task.sleep(for: .milliseconds(500))
+                    raw = try await request("recording_report_status", ["recording_id": selected.recordingID])
+                case "failed":
+                    errorMessage = Self.failureMessage(raw["error"] as? String)
+                    status = "Report not generated."
+                    return
+                case "cancelled":
+                    status = "Report cancelled."
+                    return
+                default:
+                    return
+                }
+            }
+        } catch {
+            if !Task.isCancelled {
+                errorMessage = error.localizedDescription
+                status = "Report status unavailable."
+            }
+        }
     }
 
     func generate(row: ScarecrowMacRecordingRow, document: ScarecrowRecordingDocument) {
@@ -130,7 +222,7 @@ final class ScarecrowRecordingReportViewModel: ObservableObject {
         do {
             let selected = try ScarecrowRecordingExportSelection(row: row, document: document, root: root)
             guard goal.utf8.count <= 2048, cadence.utf8.count <= 256 else { throw ScarecrowBridgeClientError.invalidFrame }
-            if selection != selected || intentCompleted { intentID = nil }
+            if selection != selected || intentCompleted || status == "Needs regeneration." { intentID = nil }
             if intentID == nil { intentDigest = nil }
             intentCompleted = false
             selection = selected
@@ -167,12 +259,18 @@ final class ScarecrowRecordingReportViewModel: ObservableObject {
                             let result = try ScarecrowRecordingReportArtifact.decode(raw, selection: selected, intentID: intent, intentDigest: digest)
                             try await Task.detached { _ = try result.verifiedBytes() }.value
                             guard generation == token, selection == selected, !Task.isCancelled else { return }
-                            artifact = result; intentCompleted = true; status = "Report ready."; return
-                        case "deferred": status = "Recording has priority. Retry after processing finishes."; return
+                            artifact = result; intentCompleted = true
+                            let needsRegeneration = (reply["needs_regeneration"] as? Bool) == true
+                            status = needsRegeneration ? "Needs regeneration." : "Report ready."
+                            return
+                        case "deferred":
+                            let code = reply["error"] as? String
+                            if let code { errorMessage = Self.failureMessage(code) }
+                            status = "Recording has priority. Retry after processing finishes."
+                            return
                         case "cancelled": intentID = nil; status = "Report cancelled."; return
                         case "failed":
                             let code = reply["error"] as? String
-                            if let code, code != "archive_timeout" { intentID = nil }
                             throw ScarecrowBridgeClientError.commandFailed(Self.failureMessage(code), code: code)
                         case "admitted", "running": status = "Generating report…"
                         default: throw ScarecrowBridgeClientError.invalidFrame

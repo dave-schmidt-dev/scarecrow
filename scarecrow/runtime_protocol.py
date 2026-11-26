@@ -6,6 +6,7 @@ Wire values are independent of capture, audio, and presentation code.
 from __future__ import annotations
 
 import math
+import re
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -267,6 +268,26 @@ class RuntimeCommand:
             normalize_mic_speaker_default_identity(
                 self.payload["mic_speaker_default_identity"]
             )
+        if self.name is CommandName.START and "automatic_report" in self.payload:
+            val = self.payload["automatic_report"]
+            if type(val) is not bool:
+                raise ValueError("automatic_report must be a boolean")
+        if (
+            self.name is CommandName.START
+            and "automatic_report_template" in self.payload
+        ):
+            tmpl = self.payload["automatic_report_template"]
+            if (
+                not isinstance(tmpl, str)
+                or re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", tmpl) is None
+            ):
+                raise ValueError(
+                    "automatic_report_template must be a valid template id"
+                )
+            if self.payload.get("automatic_report", False) is not True:
+                raise ValueError(
+                    "automatic_report_template requires automatic_report opt-in"
+                )
         if self.name is CommandName.MEETING_TYPE:
             value = self.payload.get("meeting_type")
             if not isinstance(value, str):

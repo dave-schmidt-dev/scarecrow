@@ -180,6 +180,55 @@ final class ScarecrowArchiveRequestRoundTripTests: XCTestCase {
                        "The report probe stops before model execution.")
     }
 
+    func testAutomaticReportStatusFromPythonIsAcceptedByReportViewModel() async throws {
+        let root = try scratch()
+        let recordingID = "report-status-probe"
+        let row = ScarecrowMacRecordingRow(
+            id: recordingID, canonicalDirectoryName: recordingID, recordedAt: Date(),
+            source: .local, byteCount: nil, location: .mac, transferBadge: nil, enabledActions: [],
+            audioURL: root.appendingPathComponent(recordingID).appendingPathComponent("audio.wav"))
+        let document = ScarecrowRecordingDocument(
+            sessionID: recordingID, sourceSHA256: String(repeating: "a", count: 64), revision: 0,
+            entries: [], projectionDigest: String(repeating: "b", count: 64),
+            inputDigest: String(repeating: "c", count: 64))
+        let helper = Self.sourceRoot.appendingPathComponent("tests/report_status_roundtrip_probe.py")
+        let model = ScarecrowRecordingReportViewModel(root: root) { name, payload, requestID in
+            XCTAssertEqual(name, "recording_report_status")
+            let replyRecordingID = try XCTUnwrap(payload["recording_id"] as? String)
+            let result = try RoundTripProcess.run(
+                executable: Self.python,
+                arguments: [
+                    "-I", "-S", helper.path,
+                    "--recordings-root", root.path,
+                    "--recording-id", replyRecordingID,
+                    "--request-id", requestID,
+                ],
+                sourceRoot: Self.sourceRoot,
+                scratch: root)
+            XCTAssertFalse(result.timedOut, "Python report status probe exceeded its deadline")
+            XCTAssertFalse(result.oversized, "Python report status reply exceeded its output bound")
+            XCTAssertEqual(result.exitCode, 0, String(decoding: result.stderr, as: UTF8.self))
+            guard let message = try JSONSerialization.jsonObject(with: result.stdout) as? [String: Any],
+                  let ok = message["ok"] as? Bool,
+                  let state = message["state"] as? String,
+                  let responsePayload = message["payload"] as? [String: Any] else {
+                throw ScarecrowBridgeClientError.unsupportedDocuments
+            }
+            return ScarecrowRecordingDocumentResponse(
+                requestID: message["request_id"] as? String ?? requestID,
+                command: message["command"] as? String ?? name,
+                ok: ok, state: state, payload: responsePayload,
+                errorCode: message["error_code"] as? String,
+                error: message["error"] as? String)
+        }
+
+        await model.loadStatus(row: row, document: document)
+
+        XCTAssertEqual(model.status, "Recording has priority. Retry after processing finishes.")
+        XCTAssertEqual(model.errorMessage,
+                       "Speaker publication could not be verified. Retry after processing finishes.")
+    }
+
     private static func isSHA256(_ value: String) -> Bool {
         value.count == 64 && value.allSatisfy { "0123456789abcdef".contains($0) }
     }

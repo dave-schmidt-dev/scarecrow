@@ -51,6 +51,8 @@ class CommandName(StrEnum):
     RECORDING_SEARCH = "recording_search"
     RECORDING_VOICE_READ = "recording_voice_read"
     RECORDING_VOICE_ASSIGN = "recording_voice_assign"
+    RECORDING_VOICE_PREVIEW = "recording_voice_preview"
+    RECORDING_VOICE_BULK_ASSIGN = "recording_voice_bulk_assign"
     RECORDING_SNAPSHOT = "recording_snapshot"
     PHONE_RESULT_SNAPSHOT = "phone_result_snapshot"
     RECORDING_EXPORT = "recording_export"
@@ -137,6 +139,8 @@ ARCHIVE_COMMANDS = frozenset(
         CommandName.RECORDING_SEARCH,
         CommandName.RECORDING_VOICE_READ,
         CommandName.RECORDING_VOICE_ASSIGN,
+        CommandName.RECORDING_VOICE_PREVIEW,
+        CommandName.RECORDING_VOICE_BULK_ASSIGN,
         CommandName.RECORDING_SNAPSHOT,
         CommandName.PHONE_RESULT_SNAPSHOT,
         CommandName.RECORDING_EXPORT,

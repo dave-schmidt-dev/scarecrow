@@ -37,6 +37,8 @@ from scarecrow.summarizer.versions import (
     read_summary_version,
 )
 
+from .automatic_reports import persist_current_automatic_report_status
+
 
 def atomic_json(path: Path, value: dict):
     """Fsync bounded metadata then atomically replace in its explicit namespace."""
@@ -495,13 +497,45 @@ class SummaryAdmissionMixin:
                 job = self._archive_jobs[safe_id(intent_id)]
                 frozen = json.loads(job["raw"])
                 permit = job.get("permit")
+            if frozen.get("automatic") is True:
+                from .automatic_reports import (
+                    _read_automatic_status,
+                    _speaker_publication_is_current,
+                    _update_automatic_status,
+                )
+
+                status = (
+                    _read_automatic_status(
+                        self._archive_directory(frozen["recording_id"], intent_id)
+                    )
+                    or {}
+                )
+                if not _speaker_publication_is_current(
+                    self, frozen["recording_id"], status
+                ):
+                    with self._archive_jobs_lock:
+                        job.update(
+                            state="deferred", error="speaker_publication_unproven"
+                        )
+                    _update_automatic_status(
+                        self,
+                        frozen["recording_id"],
+                        intent_id,
+                        state="deferred",
+                        error="speaker_publication_unproven",
+                        intent_digest=digest(job["raw"]),
+                    )
+                    return self.archive_job_status(intent_id)
             acquired = permit is None
             if acquired:
                 permit = self.document_store.trash_fence.acquire(frozen["recording_id"])
             try:
                 try:
                     permit.check_current()
-                    if frozen["archive_permit"] != {
+                    if frozen.get("automatic") is True:
+                        if permit.address != frozen["recording_id"]:
+                            raise ValueError("archive_permit_changed")
+                    elif frozen["archive_permit"] != {
                         "identity": permit.identity,
                         "address": permit.address,
                         "generation": permit.generation,
@@ -520,6 +554,8 @@ class SummaryAdmissionMixin:
                     intent_id, permit, borrowed=not acquired
                 )
                 if status is not None:
+                    if frozen.get("automatic") is True:
+                        persist_current_automatic_report_status(self, intent_id)
                     return status
             finally:
                 if acquired:

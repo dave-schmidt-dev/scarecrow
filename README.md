@@ -162,7 +162,7 @@ uv run --with textual python scripts/live_caption_prototype.py
 
 ### 2.0 output compatibility
 
-CLI/package **4.1.0** (tag `v4.1.0`, released 2026-11-20) identifies the repository release. The current Mac app version is **0.8.2**. iOS is
+CLI/package **4.1.0** (tag `v4.1.0`, released 2026-11-20) identifies the repository release. The current Mac app version is **0.9.0**. iOS is
 **0.4.1** and its native build number is **5**. Canonical Mac install builds
 reserve monotonically increasing integer build numbers (`CURRENT_PROJECT_VERSION`,
 consuming the number on each build attempt) with persistent state in `.build/mac_build_number`. Install from the canonical
@@ -683,6 +683,12 @@ Audio is captured as WAV (raw PCM in the audio callback, zero CPU overhead). Whe
 Known limits: a blocked recording (both WAV and FLAC present after an interrupted compaction that fails re-verification) keeps both files, and that track is unavailable in the Mac player until repaired in a later release. Interrupted compactions are retried after the next successful recording. The record file detects accidental change and is not authentication.
 
 New system-audio archives are mono and use the aggregate's configured sample rate. The aggregate follows its microphone clock (including 24 kHz Bluetooth input) rather than forcing the output tap's rate; startup verifies the nominal rate before opening the stream and passes that rate to the capture resamplers and archives. Selecting a Bluetooth input alone does not raise a warning; actual silence, overflow, and capture failures still do. Existing sessions may contain stereo `audio_sys.flac`; the resolver, streaming compressor, playback helper, diarizer downmix, and corpus replay remain channel-agnostic.
+
+## Saved recording tools on Mac
+
+- In a saved recording, choose **Assign speaker…**, preview the transcript lines and their audio sources, select the lines to rename, and apply the name. **Undo** reverts the whole assignment.
+- In **Settings → Recording defaults**, enable **Automatically generate Markdown reports** and choose a report template. New Mac captures use that choice. Open the finished report from the saved recording. Reports require a verified local summarizer.
+- In **Settings → Models**, choose a local GGUF file and select **Verify & Save**. Failed verification preserves the previously saved selection. A successful selection applies to subsequent jobs.
 
 ## Development
 

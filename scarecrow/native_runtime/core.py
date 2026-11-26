@@ -167,6 +167,9 @@ class RuntimeCoordinator(
         bind_runtime = getattr(self.capture, "bind_runtime", None)
         if callable(bind_runtime):
             bind_runtime(self)
+        from .automatic_report_recovery import recover_automatic_reports_on_startup
+
+        recover_automatic_reports_on_startup(self)
 
     @property
     def state(self) -> RuntimeState:

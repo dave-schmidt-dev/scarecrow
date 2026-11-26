@@ -103,6 +103,25 @@ final class ScarecrowBridgeClientTests: XCTestCase {
         XCTAssertEqual(payload["mic_speaker_defaults"] as? [String], ["Ada Quill", "Bo Reyes"])
     }
 
+    func testStartFramePreservesAutomaticReportOptInAsJSONBoolean() throws {
+        let frame = try ScarecrowBridgeFrameParser.command(
+            "start",
+            payload: [
+                "automatic_report": "true",
+                "automatic_report_template": "one-on-one",
+            ],
+            requestID: "automatic-report")
+        let command = try XCTUnwrap(JSONSerialization.jsonObject(with: frame) as? [String: Any])
+        let payload = try XCTUnwrap(command["payload"] as? [String: Any])
+        XCTAssertEqual(payload["automatic_report"] as? Bool, true)
+        XCTAssertEqual(payload["automatic_report_template"] as? String, "one-on-one")
+    }
+
+    func testStartFrameRejectsInvalidAutomaticReportOptIn() {
+        XCTAssertThrowsError(try ScarecrowBridgeFrameParser.command(
+            "start", payload: ["automatic_report": "yes"], requestID: "invalid-automatic-report"))
+    }
+
     func testStartFrameRejectsMalformedOrWrongTypeMicSpeakerDefaults() {
         for encoded in ["not-json", #"{"name":"Ada"}"#, #""Ada""#] {
             XCTAssertThrowsError(try ScarecrowBridgeFrameParser.command(

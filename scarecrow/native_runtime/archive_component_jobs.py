@@ -20,6 +20,7 @@ from .archive_component_job_runner import ArchiveComponentJobRunnerMixin
 from .archive_title_model import admitted_summary_selection
 from .recording_autoname import archive_source_guard, title_admission
 from .report_jobs import REPORT_COMMANDS
+from .summary_admission import atomic_json
 
 ARCHIVE_JOB_COMMANDS = (
     frozenset(
@@ -73,10 +74,13 @@ class ArchiveComponentJobsMixin(ArchiveComponentJobRunnerMixin):
                 chars_per_token=config.SUMMARIZER_CHARS_PER_TOKEN,
             ),
         )
+        if job.selection is None:
+            raise ValueError("qualified_existing_local_owner_required")
         receipt = job.selection.receipt
         if (
             not job.selection.load_verified
             or job.selection.asset is None
+            or receipt is None
             or receipt.runtime != "llama-cpp-python"
             or receipt.owner_id
             != getattr(self.component_processing_owner, "owner_id", None)
@@ -102,6 +106,7 @@ class ArchiveComponentJobsMixin(ArchiveComponentJobRunnerMixin):
         system,
         template,
         user_initiated=False,
+        automatic=False,
         timeout=120.0,
         context_size=None,
         expected_source_sha256=None,
@@ -114,7 +119,9 @@ class ArchiveComponentJobsMixin(ArchiveComponentJobRunnerMixin):
         service never changes catalog metadata or selects a summary version.
         """
         requested_guard = expected_source_sha256, expected_projection_digest
-        title_admission(kind, template, user_initiated, requested_guard)
+        title_admission(
+            kind, template, user_initiated, requested_guard, automatic=automatic
+        )
         if not isinstance(system, str) or not 0 < len(system.encode()) <= 16384:
             raise ValueError("archive_system_capacity")
         if type(timeout) not in (int, float) or not 0 < timeout <= 300:
@@ -149,6 +156,7 @@ class ArchiveComponentJobsMixin(ArchiveComponentJobRunnerMixin):
             "component_template": self.component_template_snapshot(),
             "timeout": timeout,
             "user_initiated": user_initiated,
+            "automatic": automatic,
             "archive_permit": {
                 "identity": _permit.identity,
                 "address": _permit.address,
@@ -174,7 +182,22 @@ class ArchiveComponentJobsMixin(ArchiveComponentJobRunnerMixin):
             if not self.accepting or self._archive_shutting_down:
                 raise ValueError("archive_service_closed")
             if len(self._archive_jobs) >= 16 and intent_id not in self._archive_jobs:
-                raise ValueError("archive_intent_capacity")
+                for old_id, old_job in list(self._archive_jobs.items()):
+                    old_frozen = json.loads(old_job["raw"])
+                    worker = old_job.get("worker")
+                    if (
+                        old_frozen.get("automatic") is True
+                        and old_job["state"] in {"completed", "failed", "cancelled"}
+                        and (worker is None or not worker.is_alive())
+                        and old_job.get("reaped")
+                    ):
+                        held = old_job.pop("permit", None)
+                        if held is not None:
+                            held.release()
+                        self._archive_jobs.pop(old_id, None)
+                        break
+                else:
+                    raise ValueError("archive_intent_capacity")
             directory.mkdir(parents=True, exist_ok=True, mode=0o700)
             path = directory / "intent.json"
             try:
@@ -198,6 +221,54 @@ class ArchiveComponentJobsMixin(ArchiveComponentJobRunnerMixin):
                 }
             elif previous.get("permit") is None and previous["state"] != "completed":
                 previous["permit"] = permit
+            frozen = json.loads(raw)
+            if (
+                frozen.get("kind") == "report"
+                and frozen.get("template", {}).get("report_contract") == 1
+            ):
+                report_id = digest(raw)
+                try:
+                    session = self.document_store.validate_address(recording_id)
+                    from scarecrow.report_templates.jobs import (
+                        verify_and_reconcile_report,
+                    )
+
+                    receipt = verify_and_reconcile_report(
+                        session,
+                        report_id,
+                        expected_frozen=frozen,
+                        expected_intent_digest=report_id,
+                    )
+                    result_path = directory / "result.json"
+                    if not result_path.exists():
+                        atomic_json(
+                            result_path,
+                            {
+                                "intent_digest": report_id,
+                                "kind": "report",
+                                "source_revision": frozen["snapshot"]["revision"],
+                                "projection_digest": frozen["snapshot"][
+                                    "projection_digest"
+                                ],
+                                "report": receipt,
+                            },
+                        )
+                    result = json.loads(_read_regular(result_path))
+                    if (
+                        not isinstance(result, dict)
+                        or result.get("intent_digest") != report_id
+                        or result.get("kind") != "report"
+                        or result.get("source_revision")
+                        != frozen["snapshot"]["revision"]
+                        or result.get("projection_digest")
+                        != frozen["snapshot"]["projection_digest"]
+                        or result.get("report") != receipt
+                    ):
+                        raise ValueError("archive_result_identity")
+                    self._archive_jobs[intent_id]["state"] = "completed"
+                except FileNotFoundError:
+                    if (directory / "result.json").exists():
+                        raise ValueError("report_artifact_changed") from None
             result_path = directory / "result.json"
             if result_path.exists():
                 result = json.loads(_read_regular(result_path))

@@ -13,6 +13,29 @@ final class ScarecrowRecordingDetailViewModel: ObservableObject {
     typealias SummaryRead = (ScarecrowSummaryVersionList, String) async throws -> ScarecrowSummaryVersionPreview
     typealias SummarySelect = (String, String, Int, String, String) async throws -> ScarecrowRecordingMutationReceipt
     typealias SummaryRequests = (ScarecrowSummaryVersionList, String) async throws -> ScarecrowSummaryRequestInspection
+    enum BulkSpeakerSourceFilter: String, CaseIterable, Identifiable {
+        case all
+        case mic
+        case system
+
+        var id: String { rawValue }
+        var title: String {
+            switch self {
+            case .all: "All"
+            case .mic: "Mic"
+            case .system: "System"
+            }
+        }
+
+        func includes(source: String?) -> Bool {
+            switch self {
+            case .all: true
+            case .mic: source == "mic"
+            case .system: source == "sys"
+            }
+        }
+    }
+
     struct Draft {
         var texts: [String: String] = [:]
         var note = ""
@@ -96,8 +119,130 @@ final class ScarecrowRecordingDetailViewModel: ObservableObject {
     var namespace = "synthetic"
     var load: Load
     var edit: Edit
+    public typealias BulkSpeakerPreview = (String, Int?, String?, String?, String?, Int, Int) async throws -> [String: Any]
+    public typealias BulkSpeakerAssign = (String, String, [[String: String]], Int, String, String, String) async throws -> ScarecrowRecordingMutationReceipt
     var speakerSplitOperation: SpeakerSplit?
+    var bulkSpeakerPreviewOperation: BulkSpeakerPreview?
+    var bulkSpeakerAssignOperation: BulkSpeakerAssign?
     var undoOperation: Undo
+    @Published public var bulkSpeakerPreviewEntries: [[String: Any]] = []
+    @Published public var bulkSpeakerSourceFilter: BulkSpeakerSourceFilter = .all
+    @Published public var bulkSpeakerSelectedEntryIDs: Set<String> = []
+    @Published public var bulkSpeakerPreviewCursor = 0
+    @Published public var bulkSpeakerPreviewNextCursor: Int?
+    @Published public var bulkSpeakerPreviewTotalCount = 0
+    @Published public var bulkSpeakerIneligibleIdentityCount = 0
+    var bulkSpeakerSelectedSourceDigests: [String: String] = [:]
+    var bulkSpeakerBaseRevision: Int?
+    var bulkSpeakerBaseSourceSHA256: String?
+    var bulkSpeakerRequestedSpeaker: String?
+
+    nonisolated static let maxBulkSpeakerSelectionBytes = 60_000
+
+    public var bulkSpeakerVisiblePreviewEntries: [[String: Any]] {
+        bulkSpeakerPreviewEntries.filter {
+            bulkSpeakerSourceFilter.includes(source: $0["source"] as? String)
+        }
+    }
+
+    public var bulkSpeakerPreviewRangeLabel: String {
+        guard !bulkSpeakerPreviewEntries.isEmpty else { return "No matching utterances" }
+        let first = bulkSpeakerPreviewCursor + 1
+        let last = bulkSpeakerPreviewCursor + bulkSpeakerPreviewEntries.count
+        return "Showing \(first)-\(last) of \(bulkSpeakerPreviewTotalCount)"
+    }
+
+    func bulkSpeakerSelectionItems(
+        for ids: Set<String>,
+        sourceDigests: [String: String]? = nil
+    ) -> [[String: String]]? {
+        let digests = sourceDigests ?? bulkSpeakerSelectedSourceDigests
+        var items: [[String: String]] = []
+        for entryID in ids.sorted() {
+            guard let digest = digests[entryID], digest.utf8.count == 64 else { return nil }
+            items.append(["entry_id": entryID, "expected_digest": digest])
+        }
+        return items
+    }
+
+    public func setBulkSpeakerEntry(
+        id entryID: String,
+        sourceDigest: String,
+        selected: Bool
+    ) {
+        var candidateIDs = bulkSpeakerSelectedEntryIDs
+        var candidateDigests = bulkSpeakerSelectedSourceDigests
+        if selected {
+            guard !entryID.isEmpty, sourceDigest.utf8.count == 64 else {
+                errorMessage = "This utterance lacks a stable source identity and cannot be selected."
+                return
+            }
+            candidateIDs.insert(entryID)
+            candidateDigests[entryID] = sourceDigest
+            guard bulkSpeakerSelectionSize(candidateIDs, sourceDigests: candidateDigests)
+                    <= Self.maxBulkSpeakerSelectionBytes else {
+                errorMessage = "These lines exceed the safe request size. Select fewer lines."
+                return
+            }
+        } else {
+            candidateIDs.remove(entryID)
+            candidateDigests.removeValue(forKey: entryID)
+        }
+        bulkSpeakerSelectedEntryIDs = candidateIDs
+        bulkSpeakerSelectedSourceDigests = candidateDigests
+        errorMessage = nil
+    }
+
+    public func selectAllVisibleBulkSpeakerEntries() {
+        var candidateIDs = bulkSpeakerSelectedEntryIDs
+        var candidateDigests = bulkSpeakerSelectedSourceDigests
+        for entry in bulkSpeakerVisiblePreviewEntries {
+            guard let entryID = entry["entry_id"] as? String,
+                  !entryID.isEmpty,
+                  let digest = entry["source_digest"] as? String,
+                  digest.utf8.count == 64 else {
+                errorMessage = "A visible utterance lacks a stable source identity."
+                return
+            }
+            candidateIDs.insert(entryID)
+            candidateDigests[entryID] = digest
+        }
+        guard bulkSpeakerSelectionSize(candidateIDs, sourceDigests: candidateDigests)
+                <= Self.maxBulkSpeakerSelectionBytes else {
+            errorMessage = "These lines exceed the safe request size. Select fewer lines."
+            return
+        }
+        bulkSpeakerSelectedEntryIDs = candidateIDs
+        bulkSpeakerSelectedSourceDigests = candidateDigests
+        errorMessage = nil
+    }
+
+    func bulkSpeakerSelectionSize(
+        _ ids: Set<String>,
+        sourceDigests: [String: String]? = nil
+    ) -> Int {
+        guard let items = bulkSpeakerSelectionItems(for: ids, sourceDigests: sourceDigests),
+              let data = try? JSONSerialization.data(withJSONObject: items) else {
+            return Self.maxBulkSpeakerSelectionBytes + 1
+        }
+        return data.count
+    }
+
+    public func deselectVisibleBulkSpeakerEntries() {
+        var candidateIDs = bulkSpeakerSelectedEntryIDs
+        var candidateDigests = bulkSpeakerSelectedSourceDigests
+        for entry in bulkSpeakerVisiblePreviewEntries {
+            guard let entryID = entry["entry_id"] as? String else { continue }
+            candidateIDs.remove(entryID)
+            candidateDigests.removeValue(forKey: entryID)
+        }
+        bulkSpeakerSelectedEntryIDs = candidateIDs
+        bulkSpeakerSelectedSourceDigests = candidateDigests
+        errorMessage = nil
+    }
+    @Published public var bulkSpeakerBoundProjectionDigest: String? = nil
+    @Published public var bulkSpeakerTargetName: String = ""
+    @Published public var isBulkSpeakerActive: Bool = false
     private var summaryListOperation: SummaryList?
     private var summaryReadOperation: SummaryRead?
     private var summarySelectOperation: SummarySelect?
@@ -119,6 +264,10 @@ final class ScarecrowRecordingDetailViewModel: ObservableObject {
             expectedRevision: $2, expectedSourceSHA256: $3, edits: $4) }
         speakerSplitOperation = { try await client.applySpeakerSplits(sessionID: $0, mutationID: $1,
             expectedRevision: $2, expectedSourceSHA256: $3, items: $4) }
+        bulkSpeakerPreviewOperation = { try await client.previewBulkSpeakerAssignment(sessionID: $0,
+            expectedRevision: $1, expectedSourceSHA256: $2, expectedProjectionDigest: $3, speaker: $4, cursor: $5, pageSize: $6) }
+        bulkSpeakerAssignOperation = { try await client.bulkAssignSpeakers(sessionID: $0, name: $1,
+            items: $2, expectedRevision: $3, expectedSourceSHA256: $4, expectedProjectionDigest: $5, mutationID: $6) }
         undoOperation = { try await client.undo(sessionID: $0, expectedRevision: $1,
             expectedSourceSHA256: $2) }
         summaryListOperation = { try await client.listSummaryVersions(sessionID: $0,
@@ -136,9 +285,12 @@ final class ScarecrowRecordingDetailViewModel: ObservableObject {
     init(load: @escaping Load, edit: @escaping Edit, undo: @escaping Undo,
          summaryList: SummaryList? = nil, summaryRead: SummaryRead? = nil,
          summarySelect: SummarySelect? = nil, summaryRequests: SummaryRequests? = nil,
-         inlineOperation: InlineOperation? = nil, speakerSplit: SpeakerSplit? = nil) {
+         inlineOperation: InlineOperation? = nil, speakerSplit: SpeakerSplit? = nil,
+         bulkSpeakerPreview: BulkSpeakerPreview? = nil, bulkSpeakerAssign: BulkSpeakerAssign? = nil) {
         self.load = load; self.edit = edit; undoOperation = undo
         speakerSplitOperation = speakerSplit
+        bulkSpeakerPreviewOperation = bulkSpeakerPreview
+        bulkSpeakerAssignOperation = bulkSpeakerAssign
         self.inlineOperation = inlineOperation
         summaryListOperation = summaryList; summaryReadOperation = summaryRead
         summarySelectOperation = summarySelect; summaryRequestsOperation = summaryRequests
@@ -217,6 +369,10 @@ final class ScarecrowRecordingDetailViewModel: ObservableObject {
             expectedRevision: $2, expectedSourceSHA256: $3, edits: $4) }
         speakerSplitOperation = { try await client.applySpeakerSplits(sessionID: $0, mutationID: $1,
             expectedRevision: $2, expectedSourceSHA256: $3, items: $4) }
+        bulkSpeakerPreviewOperation = { try await client.previewBulkSpeakerAssignment(sessionID: $0,
+            expectedRevision: $1, expectedSourceSHA256: $2, expectedProjectionDigest: $3, speaker: $4, cursor: $5, pageSize: $6) }
+        bulkSpeakerAssignOperation = { try await client.bulkAssignSpeakers(sessionID: $0, name: $1,
+            items: $2, expectedRevision: $3, expectedSourceSHA256: $4, expectedProjectionDigest: $5, mutationID: $6) }
         undoOperation = { try await client.undo(sessionID: $0, expectedRevision: $1, expectedSourceSHA256: $2) }
         summaryListOperation = { try await client.listSummaryVersions(sessionID: $0,
             expectedRevision: $1, expectedInputDigest: $2) }

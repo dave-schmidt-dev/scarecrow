@@ -36,8 +36,9 @@ class PostprocessingMixin(PostprocessingRecoveryMixin):
 
     _settled_processing_session: Session | None = None
 
-    def complete_postprocessing(self) -> None:
+    def complete_postprocessing(self) -> bool:
         """Release a proven session marker, retaining ownership on failure."""
+        self._last_speaker_publication_completed = False
         self._check_terminal_commit()
         session = self._session
         released = session is not None and self.post_processing_pending
@@ -75,17 +76,20 @@ class PostprocessingMixin(PostprocessingRecoveryMixin):
             if released:
                 self._post_processing_pending = False
         marker_present = active_marker_present(session) if session else False
+        speaker_publication_completed = False
         if session is not None and not marker_present and document_store is not None:
             if released:
                 enrichment = getattr(runtime, "enrichment", None)
                 if enrichment is not None:
                     enrichment.after_release(session.session_dir.name, session=session)
             # Publication also runs on a post-release retry.
-            retry_live_speaker_publication(
+            speaker_publication_completed = retry_live_speaker_publication(
                 session.session_dir, document_store, selection_proof
             )
+        self._last_speaker_publication_completed = speaker_publication_completed
         if released and session is not None and not marker_present:
             write_after_release_signature(session.session_dir, document_store)
+        return speaker_publication_completed
 
     def begin_postprocessing(self, on_complete: Callable[..., object]) -> bool:
         """Start the native post-session pipeline on one owned worker."""
@@ -129,6 +133,7 @@ class PostprocessingMixin(PostprocessingRecoveryMixin):
                 processing_skipped = False
                 discarded = False
                 review_timed_out = False
+                speaker_publication_completed = False
                 admission = None
                 admission_error = None
                 job_for_run = job
@@ -325,7 +330,7 @@ class PostprocessingMixin(PostprocessingRecoveryMixin):
                             if self._import_hold_requested:
                                 raise NativePipelineControlRequestedError("hold")
                             self._settled_processing_session = session
-                    self.complete_postprocessing()
+                    speaker_publication_completed = self.complete_postprocessing()
                     # Release hooks also run user-visible work. A control
                     # requested during either hook must reach the same
                     # handler as one requested during gap fill.
@@ -345,6 +350,9 @@ class PostprocessingMixin(PostprocessingRecoveryMixin):
                     step_error = control
                     try:
                         self.finish_processing_control(control.action)
+                        speaker_publication_completed = bool(
+                            getattr(self, "_last_speaker_publication_completed", False)
+                        )
                         success = True
                         discarded = control.action == "discard" or self._discarded
                         processing_skipped = not discarded
@@ -363,6 +371,13 @@ class PostprocessingMixin(PostprocessingRecoveryMixin):
                         step_stopped = True
                         try:
                             self.finish_processing_control(control)
+                            speaker_publication_completed = bool(
+                                getattr(
+                                    self,
+                                    "_last_speaker_publication_completed",
+                                    False,
+                                )
+                            )
                             success = True
                             discarded = control == "discard" or self._discarded
                             processing_skipped = not discarded
@@ -401,6 +416,7 @@ class PostprocessingMixin(PostprocessingRecoveryMixin):
                             processing_skipped=processing_skipped,
                             discarded=discarded,
                             review_timed_out=review_timed_out,
+                            speaker_publication_completed=speaker_publication_completed,
                             # Read now: a stop-time rename moves session_dir.
                             recording_address=(
                                 None if discarded else session.session_dir.name

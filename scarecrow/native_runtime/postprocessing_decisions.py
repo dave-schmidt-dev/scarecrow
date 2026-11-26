@@ -70,6 +70,7 @@ class PostprocessingDecisionsMixin:
             discarded: bool = False,
             recording_address: str | None = None,
             review_timed_out: bool = False,
+            speaker_publication_completed: bool = False,
         ) -> None:
             try:
                 steps = getattr(self.capture, "processing_steps", None)
@@ -121,6 +122,21 @@ class PostprocessingDecisionsMixin:
                     )
                     if not discarded:
                         schedule_compaction_resume(self)
+                        if recording_address:
+                            from .automatic_reports import (
+                                maybe_schedule_automatic_report,
+                            )
+
+                            maybe_schedule_automatic_report(
+                                self,
+                                recording_address,
+                                processing_skipped=processing_skipped,
+                                summary_skipped=summary_skipped,
+                                speaker_publication_completed=speaker_publication_completed,
+                            )
+                        resume = getattr(self, "resume_deferred_archive_jobs", None)
+                        if callable(resume):
+                            resume()
             finally:
                 observer = getattr(self, "_saved_gap_repair_completion_observer", None)
                 notify = getattr(observer, "notify", None)

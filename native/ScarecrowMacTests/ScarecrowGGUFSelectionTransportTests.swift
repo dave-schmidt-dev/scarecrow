@@ -50,6 +50,21 @@ private final class ComponentWireBridge: ScarecrowBridgeServing, ScarecrowCompon
     static func receipt(sha: String = String(repeating: "a", count: 64)) -> [String: Any] {
         ["owner_id": "fixture-owner", "asset_sha256": sha, "runtime": "fixture", "synthetic": true]
     }
+    func replyInspection(_ index: Int, asset: [String: Any]) {
+        let call = calls[index]
+        let body: [String: Any] = ["request_id": call.id,
+            "generation": call.payload["generation"] as! Int,
+            "asset": asset, "load_verified": false]
+        call.continuation.resume(returning: .init(requestID: call.id, command: call.name,
+            ok: true, state: "idle", payloadData: try! JSONSerialization.data(withJSONObject: body)))
+    }
+    func reject(_ index: Int, code: String) {
+        let call = calls[index]
+        let body: [String: Any] = ["request_id": call.id,
+            "generation": call.payload["generation"] as! Int]
+        call.continuation.resume(returning: .init(requestID: call.id, command: call.name,
+            ok: false, state: "idle", payload: body, errorCode: code))
+    }
     func reply(_ index: Int, revision: Int = 0, wrongRequest: Bool = false, wrongGeneration: Bool = false,
                asset: [String: Any]? = nil, receipt: [String: Any]? = nil,
                invalidated: Bool = false, loadVerified: Bool = false,
@@ -420,6 +435,49 @@ final class ScarecrowGGUFSelectionTransportTests: XCTestCase {
             XCTAssertEqual(saved.loadVerified, verified)
             XCTAssertEqual(saved.receipt?.synthetic, verified ? true : nil)
         }
+    }
+
+    @MainActor
+    func testCandidateQualificationRunsBeforeReplacingSavedSelection() async throws {
+        let bridge = ComponentWireBridge()
+        let client = ScarecrowBridgeGGUFSelectionClient(bridge: bridge)
+        let model = ScarecrowModelsViewModel(client: ScarecrowComponentClient { _, _ in {} },
+            selectionClient: client, draftStorage: nil)
+        model.reloadSelection()
+        await drain()
+        bridge.reply(0, revision: 3, asset: ComponentWireBridge.asset())
+        await drain()
+        let previous = try XCTUnwrap(model.selectedGGUF)
+        let candidatePath = "/candidate/model.gguf"
+        let candidateSHA = String(repeating: "b", count: 64)
+        let candidateWire: [String: Any] = [
+            "path": candidatePath, "sha256": candidateSHA, "size": 256,
+            "metadata": ["architecture": "gemma4", "tensor_count": 2,
+                "name": "candidate", "license": NSNull(), "quantization": 2],
+        ]
+        model.ggufPath = candidatePath
+        model.inspectGGUF(path: candidatePath)
+        await drain()
+        XCTAssertEqual(bridge.calls[1].name, "component_inspect")
+        bridge.replyInspection(1, asset: candidateWire)
+        await drain()
+        XCTAssertEqual(model.inspectedGGUF?.path, candidatePath)
+        model.qualifyAndSaveGGUF()
+        await drain()
+
+        let qualification = try XCTUnwrap(bridge.calls.last)
+        XCTAssertEqual(qualification.name, "component_select")
+        XCTAssertEqual(qualification.payload["verify"] as? Bool, true)
+        XCTAssertEqual(qualification.payload["expected_revision"] as? Int, 3)
+        XCTAssertEqual(qualification.payload["path"] as? String, candidatePath)
+        XCTAssertEqual(qualification.payload["expected_sha256"] as? String, candidateSHA)
+
+        bridge.reject(2, code: "invalid_command")
+        await drain()
+        XCTAssertEqual(model.selectedGGUF, previous)
+        XCTAssertEqual(model.ggufPath, candidatePath)
+        XCTAssertFalse(model.selectionBusy)
+        XCTAssertTrue(model.selectionProgress.contains("no load receipt"))
     }
 
     @MainActor

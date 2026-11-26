@@ -6,6 +6,7 @@ import SwiftUI
 final class ScarecrowModelsViewModel: ObservableObject {
     typealias Cancel = ScarecrowComponentServing.Cancel
     typealias Schedule = @MainActor (TimeInterval, @escaping @MainActor () -> Void) -> Cancel
+    typealias FilePicker = @MainActor (@escaping @MainActor (URL?) -> Void) -> Void
     @Published var ggufPath: String {
         didSet { draftStorage?.set(ggufPath, forKey: "models.gguf.draft") }
     }
@@ -35,6 +36,9 @@ final class ScarecrowModelsViewModel: ObservableObject {
     private var reconnectCancel: Cancel?
     private let selectionDeadline: TimeInterval
     var canSelectGGUF: Bool { selectionClient != nil && !selectionBusy && selectionTicket == nil }
+    var canChooseGGUF: Bool { canSelectGGUF }
+    var canQualifyGGUF: Bool { canSelectGGUF && inspectedGGUF != nil
+        && inspectedGGUF?.path == ggufPath && selectedGGUF != nil }
     private let client: any ScarecrowComponentServing
     private var configured: [ScarecrowComponentRole: ScarecrowComponentIdentity]
     private let clock: () -> Date
@@ -335,5 +339,47 @@ final class ScarecrowModelsViewModel: ObservableObject {
             selectionProgress = String(error.localizedDescription.prefix(512))
         default: selectionProgress = "Invalid or stale selection response. Reload before retrying."
         }
+    }
+}
+
+extension ScarecrowModelsViewModel {
+    /// Choose and inspect a local GGUF candidate.
+    func chooseGGUF(using filePicker: FilePicker) {
+        guard canChooseGGUF else { return }
+        filePicker { [weak self] url in
+            guard let self, let url else { return }
+            self.ggufPath = url.path
+            self.inspectGGUF(path: url.path)
+        }
+    }
+
+    /// Verify a candidate before publishing it as the saved model reference.
+    func qualifyAndSaveGGUF() {
+        guard canQualifyGGUF, let service = selectionClient, let asset = inspectedGGUF,
+              let selection = selectedGGUF, let ticket = beginSelection() else { return }
+        selectionProgress = "Verifying candidate before saving"
+        let cancel = service.qualifyAndSave(asset: asset, expectedRevision: selection.revision,
+            progress: { [weak self] text in
+                guard let self, self.selectionTicket == ticket, self.selectionBusy else { return }
+                self.selectionProgress = String(text.prefix(512))
+            }) { [weak self] result in
+                guard let self, self.finishSelection(ticket) else { return }
+                switch result {
+                case .success(let saved) where saved.isValid && saved.loadVerified
+                    && saved.asset == asset && saved.revision >= selection.revision:
+                    self.selectedGGUF = saved
+                    self.selectionProgress = saved.receipt?.synthetic == true
+                        ? "Synthetic owner receipt" : "Processing owner receipt verified"
+                    if selection.asset != asset {
+                        self.undoAsset = selection.asset
+                        self.undoRevision = saved.revision
+                    }
+                case .failure(let error):
+                    self.selectionProgress = String(error.localizedDescription.prefix(512))
+                default:
+                    self.selectionProgress = "Candidate verification failed. The previous selection is unchanged."
+                }
+            }
+        retainSelectionCancel(cancel, ticket: ticket)
     }
 }

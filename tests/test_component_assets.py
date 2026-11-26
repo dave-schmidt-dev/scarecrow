@@ -235,6 +235,7 @@ def test_native_selection_regressions_execute(tmp_path):
         "native/ScarecrowMac/Models/ScarecrowParticipantMetadata.swift",
         "native/ScarecrowMac/Models/ScarecrowParticipantRows.swift",
         "native/ScarecrowMac/Models/ScarecrowMacAnnotations.swift",
+        "native/ScarecrowMac/Models/ScarecrowRecordingEffectiveSpeaker.swift",
         "native/ScarecrowMac/Models/ScarecrowRecordingDocumentTypes.swift",
         "native/ScarecrowMac/Models/ScarecrowRecordingEffectiveSpeaker.swift",
         "native/ScarecrowMac/Models/ScarecrowRecoveredIntervals.swift",
@@ -301,7 +302,7 @@ def test_native_selection_regressions_execute(tmp_path):
     source += """
 let suite = XCTestSuite(forTestCaseClass: ScarecrowComponentSelectionTests.self)
 suite.run()
-precondition(suite.testRun?.executionCount == 3)
+precondition(suite.testRun?.executionCount == 5)
 precondition(suite.testRun?.hasSucceeded == true)
 print("Synthetic Swift selection regressions executed")
 """

@@ -199,6 +199,8 @@ def test_canonical_voice_and_snapshot_commands_are_archive_operations():
     for name in (
         "recording_voice_read",
         "recording_voice_assign",
+        "recording_voice_preview",
+        "recording_voice_bulk_assign",
         "recording_snapshot",
         "recording_summary_select",
         "prior_context",
