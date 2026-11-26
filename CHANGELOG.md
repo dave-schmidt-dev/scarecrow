@@ -7,7 +7,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 
 ### Added
 
-- Manage participants and assign them to verified transcript lines on iPhone. Generate a draft from transcript excerpts with the on-device Apple Intelligence model. Both features store their results on the phone.
+- iOS 0.4.0 adds participant management and manual assignments to verified transcript lines. Generate a draft from transcript excerpts with the on-device Apple Intelligence model. Both features store their results on the phone.
 
 - Mac 0.8.0 and iOS 0.3.0 deliver paired recording results. Play a saved iPhone transcript line from the original WAV when its timestamp can be verified. The saved recording also shows the paired Mac’s summary and recording-local speaker labels as results become available.
 
