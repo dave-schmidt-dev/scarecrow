@@ -118,10 +118,12 @@ def finished(runtime, intent="regen"):
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
         status = runtime.archive_job_status(intent)
-        if status["state"] not in {"running", "admitted", "deferred"}:
+        with runtime._archive_jobs_lock:
+            reaped = runtime._archive_jobs[intent]["reaped"]
+        if status["state"] not in {"running", "admitted", "deferred"} and reaped:
             return status
         time.sleep(0.01)
-    raise AssertionError("summary regeneration owner did not finish")
+    raise AssertionError("summary regeneration owner did not finish and reap")
 
 
 def test_sealed_trigger_preserves_legacy_unknown_summary(tmp_path):
