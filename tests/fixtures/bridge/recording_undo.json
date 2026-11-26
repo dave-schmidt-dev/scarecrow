@@ -89,6 +89,8 @@
           "entries": [
             {
               "cluster_label": null,
+              "effective_speaker": "Alice",
+              "effective_speaker_resolved": true,
               "elapsed": 1.0,
               "entry_id": "line_0",
               "entry_type": "transcript",
@@ -107,6 +109,8 @@
             },
             {
               "cluster_label": null,
+              "effective_speaker": "Bob",
+              "effective_speaker_resolved": true,
               "elapsed": 4.0,
               "entry_id": "line_1",
               "entry_type": "transcript",
@@ -125,6 +129,8 @@
             },
             {
               "cluster_label": null,
+              "effective_speaker": "Alice",
+              "effective_speaker_resolved": true,
               "elapsed": 7.5,
               "entry_id": "line_2",
               "entry_type": "transcript",
@@ -143,6 +149,8 @@
             },
             {
               "cluster_label": null,
+              "effective_speaker": "Bob",
+              "effective_speaker_resolved": true,
               "elapsed": 11.0,
               "entry_id": "line_3",
               "entry_type": "transcript",
