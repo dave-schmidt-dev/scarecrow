@@ -237,7 +237,8 @@ final class ScarecrowRecordingReportTests: XCTestCase {
         let codes = ["archive_context_capacity", "archive_context_overflow", "archive_timeout",
                      "archive_output_invalid_json", "archive_output_truncated", "archive_model_load_failed",
                      "archive_resource_busy", "report_source_changed", "archive_job_rejected",
-                     "report_request_rejected", "something_new", nil]
+                     "report_request_rejected", "speaker_publication_unproven", "report_artifact_changed",
+                     "report_publication_corrupt", "something_new", nil]
         for code in codes {
             let message = ScarecrowRecordingReportViewModel.failureMessage(code)
             XCTAssertFalse(message.contains("_"), "\(code ?? "nil") -> \(message)")
@@ -245,6 +246,83 @@ final class ScarecrowRecordingReportTests: XCTestCase {
         }
         XCTAssertEqual(ScarecrowRecordingReportViewModel.failureMessage("archive_model_load_failed"),
                        "The local summary model is unavailable. Check Models, then retry.")
+        XCTAssertEqual(ScarecrowRecordingReportViewModel.failureMessage("speaker_publication_unproven"),
+                       "Speaker publication could not be verified. Retry after processing finishes.")
+        XCTAssertEqual(ScarecrowRecordingReportViewModel.failureMessage("report_artifact_changed"),
+                       "The saved report could not be verified. Regenerate to create it again.")
+    }
+
+    func testLoadStatusForCompletedReportAndNeedsRegeneration() async throws {
+        let f = try fixture()
+        var calls: [String] = []
+        let model = ScarecrowRecordingReportViewModel(root: f.root) { name, payload, id in
+            calls.append(name)
+            if name == "recording_report_status" {
+                var st = f.status(intent: "auto-report-session")
+                st["recording_id"] = "session"
+                st["needs_regeneration"] = true
+                return .init(requestID: id, command: name, ok: true, state: "stopped", payload: st)
+            }
+            let intent = payload["intent_id"] as! String
+            return .init(requestID: id, command: name, ok: true, state: "stopped", payload: f.status(intent: intent))
+        }
+        await model.loadStatus(row: f.row, document: f.document)
+        XCTAssertEqual(model.status, "Needs regeneration.")
+        XCTAssertEqual(model.primaryActionTitle, "Regenerate")
+        XCTAssertNotNil(model.artifact)
+
+        // Regenerate creates a new intent
+        model.generate(row: f.row, document: f.document)
+        try await settle(model)
+        XCTAssertEqual(calls, ["recording_report_status", "recording_report_submit"])
+        XCTAssertEqual(model.status, "Report ready.")
+    }
+
+    func testTemplateChoicesIncludeBuiltInAndCustomReportTemplates() throws {
+        let templates = try ScarecrowRecordingReportViewModel.decodeTemplates([
+            "schema_version": 1,
+            "templates": [
+                ["id": "meeting-report", "label": "Meeting Report"],
+                ["id": "one-on-one", "label": "One-on-one"],
+            ],
+        ])
+
+        XCTAssertEqual(templates.map(\.id), ["meeting-report", "one-on-one"])
+        XCTAssertEqual(templates.map(\.label), ["Meeting Report", "One-on-one"])
+    }
+
+    func testLoadStatusDeferredUnprovenSpeakerPublication() async throws {
+        let f = try fixture()
+        let model = ScarecrowRecordingReportViewModel(root: f.root) { name, _, id in
+            .init(requestID: id, command: name, ok: true, state: "stopped", payload: [
+                "schema_version": 1, "recording_id": "session", "intent_id": "auto-report-session",
+                "intent_digest": f.id, "kind": "report", "state": "deferred",
+                "error": "speaker_publication_unproven", "artifact": NSNull(),
+                "needs_regeneration": false
+            ])
+        }
+        await model.loadStatus(row: f.row, document: f.document)
+        XCTAssertEqual(model.status, "Recording has priority. Retry after processing finishes.")
+        XCTAssertEqual(model.errorMessage, "Speaker publication could not be verified. Retry after processing finishes.")
+        XCTAssertEqual(model.primaryActionTitle, "Retry")
+    }
+
+    func testLoadStatusWaitsForAutomaticReportThenExposesVerifiedMarkdown() async throws {
+        let f = try fixture()
+        var statusCalls = 0
+        let model = ScarecrowRecordingReportViewModel(root: f.root) { name, _, id in
+            statusCalls += 1
+            var status = f.status(intent: "automatic-intent", state: statusCalls == 1 ? "running" : "completed")
+            status["recording_id"] = "session"
+            return .init(requestID: id, command: name, ok: true, state: "stopped", payload: status)
+        }
+
+        await model.loadStatus(row: f.row, document: f.document)
+
+        XCTAssertEqual(statusCalls, 2)
+        XCTAssertEqual(model.status, "Report ready.")
+        XCTAssertNotNil(model.artifact)
+        XCTAssertEqual(model.artifact?.fileURL.lastPathComponent, "report.md")
     }
 
     func testRetryReloadsTemplatesAfterTemplateLoadFailure() async throws {

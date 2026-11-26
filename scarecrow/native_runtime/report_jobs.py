@@ -3,17 +3,29 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 
 from scarecrow.recording_document import DocumentConflictError, RecordingDocumentError
 from scarecrow.recording_export.render import canonical, sha256
 from scarecrow.recording_export.storage import _regular
-from scarecrow.report_templates.jobs import SYSTEM, freeze_template, validate_frozen
-from scarecrow.report_templates.schema import load_templates
+from scarecrow.report_templates.jobs import (
+    SYSTEM,
+    freeze_template,
+    validate_frozen,
+)
+from scarecrow.report_templates.schema import load_templates, template_digest
 from scarecrow.runtime_protocol import RuntimeErrorCode, RuntimeResponse
 from scarecrow.summarizer.requests import safe_id
 
 from .archive_requests import record_failure
+from .automatic_reports import (
+    _update_automatic_status,
+    maybe_schedule_automatic_report,  # noqa: F401 - runtime scheduling import path
+    report_status_for_recording,
+)
+
+log = logging.getLogger(__name__)
 
 REPORT_COMMANDS = frozenset(
     {
@@ -44,7 +56,14 @@ def _digest(value):
 
 def report_status(runtime, intent_id):
     """Read only a correlated execution receipt and its immutable report manifest."""
-    status = runtime.archive_job_status(safe_id(intent_id))
+    try:
+        status = runtime.archive_job_status(safe_id(intent_id))
+    except KeyError:
+        if isinstance(intent_id, str) and intent_id.startswith("auto-report-"):
+            return report_status_for_recording(
+                runtime, intent_id[len("auto-report-") :]
+            )
+        raise
     with runtime._archive_jobs_lock:
         job = runtime._archive_jobs[intent_id]
         frozen = json.loads(job["raw"])
@@ -55,7 +74,11 @@ def report_status(runtime, intent_id):
             key: status[key]
             for key in ("intent_id", "intent_digest", "kind", "state", "error")
         }
-        result.update(schema_version=1, artifact=None)
+        result.update(
+            schema_version=1,
+            recording_id=frozen["recording_id"],
+            artifact=None,
+        )
         if status["state"] == "completed":
             path = (
                 runtime._archive_directory(frozen["recording_id"], intent_id)
@@ -66,10 +89,16 @@ def report_status(runtime, intent_id):
                 execution = json.loads(_regular(parent, "result.json", 16384))
             finally:
                 os.close(parent)
+            if not isinstance(execution, dict):
+                raise ValueError("report_receipt_identity")
             receipt = execution.get("report")
             if (
                 not isinstance(receipt, dict)
-                or execution["intent_digest"] != status["intent_digest"]
+                or execution.get("intent_digest") != status["intent_digest"]
+                or execution.get("kind") != "report"
+                or execution.get("source_revision") != frozen["snapshot"]["revision"]
+                or execution.get("projection_digest")
+                != frozen["snapshot"]["projection_digest"]
                 or receipt.get("intent_digest") != status["intent_digest"]
             ):
                 raise ValueError("report_receipt_identity")
@@ -77,11 +106,20 @@ def report_status(runtime, intent_id):
             _digest(report_id)
             if (
                 receipt["relative_path"] != f"reports/{report_id}/report.md"
-                or receipt["intent_id"] != intent_id
-                or receipt["recording_id"] != frozen["recording_id"]
+                or execution.get("report") != receipt
             ):
                 raise ValueError("report_receipt_path")
             session = runtime.document_store.validate_address(frozen["recording_id"])
+            from scarecrow.report_templates.jobs import verify_and_reconcile_report
+
+            verified = verify_and_reconcile_report(
+                session,
+                report_id,
+                expected_frozen=frozen,
+                expected_intent_digest=status["intent_digest"],
+            )
+            if verified != receipt:
+                raise ValueError("report_receipt_identity")
             session_fd = os.open(session, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             root = bundle = None
             try:
@@ -106,6 +144,32 @@ def report_status(runtime, intent_id):
                     if fd is not None:
                         os.close(fd)
             result["artifact"] = receipt
+        needs_regeneration = False
+        try:
+            current_job = runtime._archive_job_binding(frozen["recording_id"], "report")
+            if canonical(current_job.to_payload()) != canonical(frozen["job"]):
+                needs_regeneration = True
+            templates = load_templates(runtime.document_store.recordings_root)
+            definition = frozen["template"]["definition"]
+            current_template = next(
+                (t for t in templates if t["id"] == definition["id"]), None
+            )
+            if current_template is None or template_digest(
+                current_template
+            ) != template_digest(definition):
+                needs_regeneration = True
+        except Exception:
+            needs_regeneration = True
+        result["needs_regeneration"] = needs_regeneration
+        if frozen.get("automatic") is True:
+            _update_automatic_status(
+                runtime,
+                frozen["recording_id"],
+                intent_id,
+                state=status["state"],
+                error=status["error"],
+                intent_digest=status["intent_digest"],
+            )
         return result
 
 
@@ -177,13 +241,24 @@ def dispatch_report_command(runtime, command):
             }
         elif name == "recording_report_submit":
             result = submit_report(runtime, p)
-        else:
+        elif name == "recording_report_cancel":
             _fields(p, {"intent_id": str})
-            if name == "recording_report_cancel":
-                # Check the typed intent before cancelling any unrelated job.
-                report_status(runtime, p["intent_id"])
-                runtime.cancel_archive_job(p["intent_id"])
+            report_status(runtime, p["intent_id"])
+            with runtime._archive_jobs_lock:
+                job = runtime._archive_jobs.get(p["intent_id"])
+                if job:
+                    job["user_cancelled"] = True
+            runtime.cancel_archive_job(p["intent_id"])
             result = report_status(runtime, p["intent_id"])
+        else:
+            if "intent_id" in p:
+                _fields(p, {"intent_id": str})
+                result = report_status(runtime, p["intent_id"])
+            elif "recording_id" in p:
+                _fields(p, {"recording_id": str})
+                result = report_status_for_recording(runtime, p["recording_id"])
+            else:
+                raise ValueError("invalid_report_status_request")
         if len(canonical(result)) > 65536:
             raise ValueError("report_response_capacity")
         return RuntimeResponse(

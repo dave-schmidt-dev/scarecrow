@@ -25,6 +25,21 @@ final class ModelsRenderSelection: ScarecrowGGUFSelectionServing {
         selection = .init(revision: selection.revision + 1, asset: asset, receipt: nil, invalidated: false)
         completion(.success(selection)); return {}
     }
+    func qualifyAndSave(asset: ScarecrowGGUFAsset, expectedRevision: Int,
+                        progress: @escaping @MainActor (String) -> Void,
+                        completion: @escaping Completion) -> Cancel {
+        guard expectedRevision == selection.revision else {
+            completion(.failure(NSError(domain: "stale", code: 1)))
+            return {}
+        }
+        saves += 1
+        let receipt = ScarecrowGGUFLoadReceipt(ownerID: "synthetic-owner",
+            assetSHA256: asset.sha256, runtime: "fixture", synthetic: true)
+        selection = .init(revision: selection.revision + 1, asset: asset,
+            receipt: receipt, invalidated: false)
+        completion(.success(selection))
+        return {}
+    }
     var clearFailure = false
     var clears = 0
     func clear(expectedRevision: Int, completion: @escaping Completion) -> Cancel {
@@ -100,7 +115,7 @@ final class ScarecrowModelsRenderTests: XCTestCase {
             let host = try render(model, width: width, name: "controls.\(width)")
             let buttons = descendants(host).compactMap { $0 as? ScarecrowModelsAction.Button }
             XCTAssertEqual(Set(buttons.compactMap { $0.identifier?.rawValue }),
-                Set(["refresh", "inspect", "save", "verify", "reload"].map { "models.gguf.\($0)" }))
+                Set(["refresh", "choose", "inspect", "save", "verify", "reload"].map { "models.gguf.\($0)" }))
             for button in buttons {
                 let rect = host.convert(button.bounds, from: button)
                 XCTAssertGreaterThanOrEqual(rect.minX, 0, button.title)
@@ -126,7 +141,7 @@ final class ScarecrowModelsRenderTests: XCTestCase {
             host.appearance = NSAppearance(named: .darkAqua)
             host.layoutSubtreeIfNeeded()
             try export(host, name: "settings-card.\(width)")
-            XCTAssertEqual(descendants(host).compactMap { $0 as? ScarecrowModelsAction.Button }.count, 5)
+            XCTAssertEqual(descendants(host).compactMap { $0 as? ScarecrowModelsAction.Button }.count, 6)
             for button in descendants(host).compactMap({ $0 as? ScarecrowModelsAction.Button }) {
                 let rect = host.convert(button.bounds, from: button)
                 XCTAssertGreaterThanOrEqual(rect.minX, 0)

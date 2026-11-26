@@ -21,6 +21,23 @@ final class ScarecrowRecordingDefaultsTests: XCTestCase {
         XCTAssertTrue(store.automaticTitles)
     }
 
+    func testAutomaticReportSettingsPersistTemplateChoice() throws {
+        let (defaults, suite) = try makeDefaults()
+        defer { ScarecrowTestSuite.remove(defaults, suite: suite) }
+        let store = ScarecrowRecordingDefaults(defaults: defaults)
+
+        XCTAssertFalse(store.automaticReports)
+        XCTAssertEqual(store.automaticReportTemplate, "meeting-report")
+        store.saveAutomaticReportTemplate("one-on-one")
+        store.saveAutomaticReports(true)
+
+        let restored = ScarecrowRecordingDefaults(defaults: defaults)
+        XCTAssertTrue(restored.automaticReports)
+        XCTAssertEqual(restored.automaticReportTemplate, "one-on-one")
+        restored.saveAutomaticReports(false)
+        XCTAssertEqual(ScarecrowRecordingDefaults(defaults: defaults).automaticReportTemplate, "one-on-one")
+    }
+
     func testMicSpeakerPreferenceIsCanonicalMicOnlyAndEmptyClearsIt() throws {
         let (defaults, suite) = try makeDefaults()
         defer { ScarecrowTestSuite.remove(defaults, suite: suite) }
@@ -257,6 +274,35 @@ final class ScarecrowRecordingDefaultsRetryTests: XCTestCase {
             bridge.commands.filter { $0.name == "speaker" }.last?.payload["text"],
             #"mic:"Manual Choice" sys:"Room Guest""#,
             "An explicit mic row still overrides the saved default")
+    }
+
+    func testStartSendsAutomaticReportTemplateAsOptIn() async throws {
+        let suite = "ScarecrowAutomaticReportStart.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { ScarecrowTestSuite.remove(defaults, suite: suite) }
+        let store = ScarecrowRecordingDefaults(defaults: defaults)
+        store.saveAutomaticReports(true)
+        store.saveAutomaticReportTemplate("one-on-one")
+
+        let bridge = FakeBridge()
+        let model = ScarecrowLocalRecorderViewModel(
+            bridge: bridge,
+            microphonePermission: FakeMicrophonePermission(granted: true),
+            recordingDefaults: defaults)
+        bridge.emitConnection(.connected)
+        bridge.beforeCommandReturns = { command in
+            if command == "start" {
+                bridge.emit(.init(name: "meter", state: .recording, text: nil, source: nil,
+                                  micLevel: 0.1, systemLevel: 0.1, elapsed: 1, decision: nil))
+            }
+        }
+
+        model.start()
+        await waitUntil { bridge.commands.contains { $0.name == "start" } && !model.isStarting }
+
+        let start = try XCTUnwrap(bridge.commands.last(where: { $0.name == "start" }))
+        XCTAssertEqual(start.payload["automatic_report"], "true")
+        XCTAssertEqual(start.payload["automatic_report_template"], "one-on-one")
     }
 
     func testStartCapturesMicIdentityOnceEvenIfSettingChangesDuringCapture() async throws {

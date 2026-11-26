@@ -502,6 +502,9 @@ class ArchiveOperationsMixin:
                 held = job.pop("permit", None)
                 if held is not None:
                     held.release()
+        resume = getattr(self, "resume_deferred_archive_jobs", None)
+        if callable(resume):
+            resume()
 
 
 @contextlib.contextmanager

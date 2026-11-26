@@ -539,6 +539,20 @@ class RecordingDocumentStore(RecordingMutationsMixin):
         """Persist a guarded human decision in bounded history."""
         return assign_voice(self, recording_id, **kwargs)
 
+    def recording_voice_preview(self, recording_id: str, **kwargs) -> dict:
+        """Preview whole-line speaker assignment candidates."""
+        from .recording_speaker_bulk import preview_bulk_speaker_assignment
+
+        return preview_bulk_speaker_assignment(self, recording_id, **kwargs)
+
+    def recording_voice_bulk_assign(
+        self, recording_id: str, **kwargs
+    ) -> MutationReceipt:
+        """Persist atomic recording-wide speaker assignment for selected entries."""
+        from .recording_speaker_bulk import bulk_assign_speakers
+
+        return bulk_assign_speakers(self, recording_id, **kwargs)
+
     def save_speaker_splits(self, recording_id: str, **kwargs) -> MutationReceipt:
         """Save guarded Unicode source ranges and mixed-cluster exclusions."""
         from .recording_speaker_splits import save_speaker_splits

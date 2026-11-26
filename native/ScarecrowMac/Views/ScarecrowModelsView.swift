@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import SwiftUI
+import UniformTypeIdentifiers
 import ScarecrowShared
 
 /// Models controls remain visible while readiness evidence scrolls independently.
@@ -39,6 +40,19 @@ struct ScarecrowModelsView: View {
                             Text("License metadata: \(asset.license ?? "Unknown")")
                             Text("Verified size: \(asset.sizeBytes) bytes")
                             Text(asset.path).textSelection(.enabled)
+                            if model.inspectedGGUF == asset, model.selectedGGUF?.asset != asset {
+                                Text("Candidate not saved. Verify it before replacing the current selection.")
+                                    .foregroundStyle(Color.scarecrowTextSecondary)
+                            }
+                            if let selection = model.selectedGGUF, selection.asset == asset {
+                                Text(selection.loadVerified
+                                     ? "Verified for local processing."
+                                     : "Saved reference; load compatibility is unknown.")
+                                    .foregroundStyle(selection.loadVerified ? Color.scarecrowTextPrimary : Color.scarecrowTextSecondary)
+                                Text("New jobs use this selection. Running jobs keep their current model.")
+                                    .scarecrowFont(ScarecrowFont.caption)
+                                    .foregroundStyle(Color.scarecrowTextSecondary)
+                            }
                         }
                     }
                     ForEach(model.rows) { row in
@@ -93,18 +107,27 @@ struct ScarecrowModelsView: View {
             .disabled(!enabled)
     }
 
+    private func chooseModelFile() {
+        model.chooseGGUF { completion in
+            ScarecrowModelsFilePicker.present(nil, completion: completion)
+        }
+    }
+
     private var ggufSelection: some View {
         VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
             Text("Summarizer reference").scarecrowFont(ScarecrowFont.section)
                 .accessibilityAddTraits(.isHeader)
-            ScarecrowModelsPathInput(path: $model.ggufPath).frame(height: 24 * textScale)
+            HStack(spacing: ScarecrowDesign.Spacing.s) {
+                ScarecrowModelsPathInput(path: $model.ggufPath).frame(height: 24 * textScale)
+                action("Choose…", "choose", enabled: model.canChooseGGUF, perform: chooseModelFile)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
             HStack(spacing: ScarecrowDesign.Spacing.s) {
                 action("Inspect", "inspect", enabled: model.canSelectGGUF && model.ggufPath.hasPrefix("/")) {
                     model.inspectGGUF(path: model.ggufPath)
                 }
-                action("Save reference", "save", enabled: model.canSelectGGUF && model.inspectedGGUF != nil
-                       && model.inspectedGGUF?.path == model.ggufPath && model.selectedGGUF != nil,
-                       perform: model.saveGGUF)
+                action("Verify & Save", "save", enabled: model.canQualifyGGUF,
+                       perform: model.qualifyAndSaveGGUF)
             }
             Text(model.selectionProgress)
                 .fixedSize(horizontal: false, vertical: true)
@@ -226,5 +249,30 @@ struct ScarecrowModelsAction: NSViewRepresentable {
         button.setAccessibilityIdentifier(identifier); button.setAccessibilityLabel(title)
         button.keyEquivalent = key; button.keyEquivalentModifierMask = []
         button.isEnabled = enabled; button.perform = perform; button.needsDisplay = true
+    }
+}
+@MainActor
+enum ScarecrowModelsFilePicker {
+    typealias Selection = (@MainActor (@escaping @MainActor (URL?) -> Void) -> Void)?
+
+    static func present(_ selection: Selection, completion: @escaping @MainActor (URL?) -> Void) {
+        if let selection {
+            selection(completion)
+            return
+        }
+        let panel = NSOpenPanel()
+        panel.title = "Choose GGUF Model"
+        panel.prompt = "Choose"
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [UTType(filenameExtension: "gguf") ?? .data]
+        panel.begin { result in
+            guard result == .OK, let url = panel.url else {
+                Task { @MainActor in completion(nil) }
+                return
+            }
+            Task { @MainActor in completion(url) }
+        }
     }
 }

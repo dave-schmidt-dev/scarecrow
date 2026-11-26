@@ -203,6 +203,10 @@ protocol ScarecrowGGUFSelectionServing {
                  completion: @escaping @MainActor (Result<ScarecrowGGUFAsset, Error>) -> Void) -> Cancel
     func save(asset: ScarecrowGGUFAsset, expectedRevision: Int,
               completion: @escaping Completion) -> Cancel
+    /// Verify a candidate through the processing owner before atomically saving it.
+    func qualifyAndSave(asset: ScarecrowGGUFAsset, expectedRevision: Int,
+                        progress: @escaping @MainActor (String) -> Void,
+                        completion: @escaping Completion) -> Cancel
     func clear(expectedRevision: Int, completion: @escaping Completion) -> Cancel
     /// Must dispatch on the injected processing owner, report progress, and persist its receipt.
     func verify(selection: ScarecrowGGUFSelection,
@@ -212,6 +216,14 @@ protocol ScarecrowGGUFSelectionServing {
 
 
 extension ScarecrowGGUFSelectionServing {
+    func qualifyAndSave(asset: ScarecrowGGUFAsset, expectedRevision: Int,
+                        progress: @escaping @MainActor (String) -> Void,
+                        completion: @escaping Completion) -> Cancel {
+        completion(.failure(NSError(domain: "ScarecrowComponent", code: 2,
+            userInfo: [NSLocalizedDescriptionKey: "Candidate verification before save is unavailable"])))
+        return {}
+    }
+
     func clear(expectedRevision: Int, completion: @escaping Completion) -> Cancel {
         completion(.failure(NSError(domain: "ScarecrowComponent", code: 1,
             userInfo: [NSLocalizedDescriptionKey: "Clearing references is unavailable"])))

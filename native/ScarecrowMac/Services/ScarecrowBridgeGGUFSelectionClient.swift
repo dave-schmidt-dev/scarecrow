@@ -121,6 +121,13 @@ final class ScarecrowBridgeGGUFSelectionClient: ScarecrowGGUFSelectionServing {
         select(asset: asset, revision: expectedRevision, verify: false, completion: completion)
     }
 
+    func qualifyAndSave(asset: ScarecrowGGUFAsset, expectedRevision: Int,
+                        progress: @escaping @MainActor (String) -> Void,
+                        completion: @escaping Completion) -> Cancel {
+        progress("Verifying candidate with the processing owner before saving")
+        return select(asset: asset, revision: expectedRevision, verify: true, completion: completion)
+    }
+
     func clear(expectedRevision: Int, completion: @escaping Completion) -> Cancel {
         guard expectedRevision >= 0, expectedRevision < 9_007_199_254_740_992 else {
             completion(.failure(ScarecrowBridgeClientError.invalidFrame)); return {}

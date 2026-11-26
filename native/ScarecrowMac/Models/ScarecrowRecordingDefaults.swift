@@ -24,6 +24,8 @@ public struct ScarecrowRecordingDefaults {
     public static let micSpeakerDefaultIdentityKey = "ScarecrowDefaultMicSpeakerIdentity"
     public static let meetingTypeKey = "ScarecrowDefaultMeetingType"
     public static let automaticTitlesKey = "ScarecrowAutomaticRecordingTitles"
+    public static let automaticReportsKey = "ScarecrowAutomaticRecordingReports"
+    public static let automaticReportTemplateKey = "ScarecrowAutomaticRecordingReportTemplate"
 
     public enum StoreError: LocalizedError, Equatable {
         case unavailable
@@ -106,6 +108,27 @@ public struct ScarecrowRecordingDefaults {
         return defaults.object(forKey: Self.automaticTitlesKey) == nil || defaults.bool(forKey: Self.automaticTitlesKey)
     }
     public func saveAutomaticTitles(_ enabled: Bool) { defaults?.set(enabled, forKey: Self.automaticTitlesKey) }
+
+    public var automaticReports: Bool {
+        guard let defaults else { return false }
+        return defaults.bool(forKey: Self.automaticReportsKey)
+    }
+    public func saveAutomaticReports(_ enabled: Bool) { defaults?.set(enabled, forKey: Self.automaticReportsKey) }
+
+    public var automaticReportTemplate: String {
+        guard let value = defaults?.string(forKey: Self.automaticReportTemplateKey), !value.isEmpty else {
+            return "meeting-report"
+        }
+        return value
+    }
+    public func saveAutomaticReportTemplate(_ templateID: String) {
+        let trimmed = templateID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            defaults?.removeObject(forKey: Self.automaticReportTemplateKey)
+            return
+        }
+        defaults?.set(trimmed, forKey: Self.automaticReportTemplateKey)
+    }
 
     /// Saves the canonical, mic-only roster. Empty or blank input removes the preference.
     public func saveMicSpeakers(_ names: [String]) throws {

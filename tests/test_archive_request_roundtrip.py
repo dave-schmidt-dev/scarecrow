@@ -451,6 +451,124 @@ def test_real_archive_input_limit_near_and_over(tmp_path):
         runtime.shutdown()
 
 
+def test_start_payload_wire_automatic_report_defaults_and_opt_in():
+    """Wire roundtrip tests for START payload automatic report fields."""
+    import json
+
+    # Explicit opt-in and template
+    payload = json.loads(
+        json.dumps(
+            {
+                "automatic_report": True,
+                "automatic_report_template": "meeting-report",
+            }
+        )
+    )
+    cmd = RuntimeCommand.from_message(
+        {"command": "start", "request_id": "req-1", "payload": payload}
+    )
+    assert cmd.payload["automatic_report"] is True
+    assert type(cmd.payload["automatic_report"]) is bool
+
+    # Legacy start payload with neither field
+    empty_payload = {}
+    cmd_empty = RuntimeCommand(CommandName.START, "req-2", empty_payload)
+    assert "automatic_report" not in cmd_empty.payload
+
+    # Invalid types rejected
+    bad_payload = {"automatic_report": "yes"}
+    try:
+        RuntimeCommand(CommandName.START, "req-3", bad_payload)
+        raise AssertionError("should have rejected invalid automatic_report type")
+    except ValueError:
+        pass
+
+    bad_template = {
+        "automatic_report": True,
+        "automatic_report_template": "",
+    }
+    try:
+        RuntimeCommand(CommandName.START, "req-4", bad_template)
+        raise AssertionError("should have rejected empty automatic_report_template")
+    except ValueError:
+        pass
+
+
+def test_start_receiver_persists_only_valid_automatic_report_opt_in(tmp_path):
+    import json
+    from types import SimpleNamespace
+
+    from scarecrow.capture_executor.monitoring import MonitoringMixin
+    from scarecrow.session import Session
+
+    class Receiver(MonitoringMixin):
+        def _default_cfg(self):
+            return SimpleNamespace(DEFAULT_RECORDINGS_DIR=tmp_path)
+
+        def _session_factory(self, **kwargs):
+            return kwargs
+
+    receiver = Receiver()
+    accepted = receiver._make_session(
+        {
+            "recordings_dir": str(tmp_path),
+            "automatic_report": True,
+            "automatic_report_template": "meeting-report",
+        }
+    )
+    assert accepted["automatic_report"] is True
+    assert accepted["automatic_report_template"] == "meeting-report"
+
+    try:
+        receiver._make_session({"recordings_dir": str(tmp_path), "automatic_report": 1})
+        raise AssertionError("non-boolean Start opt-in was accepted")
+    except ValueError as exc:
+        assert "automatic_report must be a boolean" in str(exc)
+
+    session = Session(
+        base_dir=tmp_path,
+        name="auto-report-receiver",
+        automatic_report=True,
+        automatic_report_template="meeting-report",
+    )
+    try:
+        start = json.loads(
+            (session.session_dir / "transcript.jsonl").read_text().splitlines()[0]
+        )
+        assert start["automatic_report"] is True
+        assert start["automatic_report_template"] == "meeting-report"
+    finally:
+        session.finalize()
+
+
+def test_recording_report_status_wire_roundtrip(tmp_path):
+    """Wire roundtrip tests for recording_report_status query by recording_id."""
+    runtime, _, session = fixture(tmp_path)
+    try:
+        # Status query with recording_id
+        cmd = RuntimeCommand(
+            name=CommandName.RECORDING_REPORT_STATUS,
+            request_id="status-req-1",
+            payload={"recording_id": session.name},
+        )
+        response = runtime.dispatch(cmd)
+        assert response.ok
+        assert response.payload["recording_id"] == session.name
+        assert response.payload["schema_version"] == 1
+        assert response.payload["kind"] == "report"
+
+        # Missing both intent_id and recording_id rejected
+        bad_cmd = RuntimeCommand(
+            name=CommandName.RECORDING_REPORT_STATUS,
+            request_id="status-req-2",
+            payload={},
+        )
+        bad_response = runtime.dispatch(bad_cmd)
+        assert not bad_response.ok
+    finally:
+        runtime.shutdown()
+
+
 def _roundtrip_runtime(recordings_root: Path):
     """Build a synthetic selected-model runtime for one native bridge command."""
     model_path = recordings_root / ".archive-roundtrip.gguf"

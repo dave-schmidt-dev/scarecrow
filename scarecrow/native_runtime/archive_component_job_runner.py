@@ -14,6 +14,7 @@ from scarecrow.summarizer.backends import SummaryJob
 from scarecrow.summarizer.requests import canonical, digest, safe_id
 
 from . import archive_requests as requests
+from .automatic_reports import persist_current_automatic_report_status
 from .summary_admission import atomic_json
 
 
@@ -54,6 +55,7 @@ class ArchiveComponentJobRunnerMixin:
                 job["state"] = "deferred"
                 return self.archive_job_status(intent_id)
             job["cancel"].clear()
+            was_preempted = job.pop("preempted", None)
             job.update(state="running", error=None)
             self._archive_active_intent = intent_id
             # Reuse the existing model/settings admission slot. Component
@@ -62,6 +64,8 @@ class ArchiveComponentJobRunnerMixin:
             self._archive_model_lease_owned = True
             if not begin(lambda: self._run_archive_job(intent_id)):
                 job["state"] = "deferred"
+                if was_preempted:
+                    job["preempted"] = True
                 self._archive_active_intent = None
                 self._component_settings_busy = False
                 self._archive_model_lease_owned = False
@@ -156,10 +160,16 @@ class ArchiveComponentJobRunnerMixin:
                 exc, "archive_job_rejected", "run", frozen["kind"], intent_id
             )
             with self._archive_jobs_lock:
-                job.update(
-                    state="cancelled" if job["cancel"].is_set() else "failed",
-                    error=code,
-                )
+                if job.get("user_cancelled"):
+                    job.update(state="cancelled", error=code)
+                elif frozen.get("automatic") is True and (
+                    self._archive_start_pending or job.get("preempted")
+                ):
+                    job.update(state="deferred", error=None)
+                elif job["cancel"].is_set():
+                    job.update(state="cancelled", error=code)
+                else:
+                    job.update(state="failed", error=code)
         finally:
             if child is None:
                 child = job.get("child")
@@ -181,6 +191,9 @@ class ArchiveComponentJobRunnerMixin:
                     self._archive_active_intent = None
                 if not reaped:
                     job.update(state="failed", error="archive_resource_busy")
+            if frozen.get("automatic") is True:
+                with contextlib.suppress(Exception):
+                    persist_current_automatic_report_status(self, intent_id)
             self.emit_status("Archived " + frozen["kind"] + ": " + job["state"])
             if reaped:
                 worker = threading.current_thread()
@@ -257,12 +270,33 @@ class ArchiveComponentJobRunnerMixin:
         if type(timeout_seconds) not in (int, float) or timeout_seconds <= 0:
             raise ValueError("invalid archive drain timeout")
         deadline = time.monotonic() + timeout_seconds
+        automatic_deferred = []
         with self._archive_jobs_lock:
             self._archive_start_pending = True
-            for job in self._archive_jobs.values():
+            for intent_id, job in self._archive_jobs.items():
+                frozen = json.loads(job["raw"])
                 job["cancel"].set()
                 if job["state"] in {"admitted", "deferred"}:
-                    job["state"] = "cancelled"
+                    if (
+                        frozen.get("kind") == "report"
+                        and frozen.get("automatic") is True
+                        and not job.get("user_cancelled")
+                    ):
+                        job["preempted"] = True
+                        job["state"] = "deferred"
+                        automatic_deferred.append(intent_id)
+                    else:
+                        # Preserve the pre-existing cancellation for pending jobs.
+                        # Running jobs become deferred in their worker's unwind.
+                        job["state"] = "cancelled"
+                elif (
+                    job["state"] == "running"
+                    and frozen.get("kind") == "report"
+                    and frozen.get("automatic") is True
+                    and not job.get("user_cancelled")
+                ):
+                    # Only opted-in reports survive a capture preemption.
+                    job["preempted"] = True
             child = self._archive_model_child
         drain_imports = getattr(self, "drain_audio_import_jobs_for_start", None)
         if callable(drain_imports):
@@ -274,6 +308,9 @@ class ArchiveComponentJobRunnerMixin:
             raise RuntimeCommandError(
                 RuntimeErrorCode.BUSY, "Archive resources are busy; try Record again"
             )
+        for intent_id in automatic_deferred:
+            with contextlib.suppress(Exception):
+                persist_current_automatic_report_status(self, intent_id)
         with self._archive_jobs_lock:
             if self._archive_model_child is child:
                 self._archive_model_child = None
@@ -296,3 +333,61 @@ class ArchiveComponentJobRunnerMixin:
                 ):
                     self._component_settings_busy = False
                     self._archive_model_lease_owned = False
+
+    def resume_deferred_archive_jobs(self):
+        """Resume deferred archive jobs when lane availability returns."""
+        if not self._archive_lane_available():
+            return
+        with self._archive_jobs_lock:
+            deferred_ids = [
+                intent_id
+                for intent_id, job in self._archive_jobs.items()
+                if job.get("state") == "deferred"
+                and json.loads(job["raw"]).get("automatic") is True
+                and not job.get("user_cancelled")
+            ]
+        for intent_id in deferred_ids:
+            if not self._archive_lane_available():
+                break
+            with self._archive_jobs_lock:
+                job = self._archive_jobs.get(intent_id)
+                frozen = json.loads(job["raw"]) if job is not None else {}
+            if frozen.get("automatic") is True:
+                from .automatic_reports import (
+                    _read_automatic_status,
+                    _speaker_publication_is_current,
+                    _update_automatic_status,
+                )
+
+                try:
+                    status = (
+                        _read_automatic_status(
+                            self._archive_directory(frozen["recording_id"], intent_id)
+                        )
+                        or {}
+                    )
+                except Exception:
+                    continue
+                if not _speaker_publication_is_current(
+                    self, frozen["recording_id"], status
+                ):
+                    continue
+                with self._archive_jobs_lock:
+                    job = self._archive_jobs.get(intent_id)
+                    if job is None or job.get("state") != "deferred":
+                        continue
+                    job.update(state="admitted", error=None)
+                with contextlib.suppress(Exception):
+                    _update_automatic_status(
+                        self,
+                        frozen["recording_id"],
+                        intent_id,
+                        state="admitted",
+                        error=None,
+                    )
+            with contextlib.suppress(Exception):
+                self.start_archive_job(intent_id)
+        if self._archive_lane_available():
+            from .automatic_report_recovery import recover_automatic_reports_on_startup
+
+            recover_automatic_reports_on_startup(self)

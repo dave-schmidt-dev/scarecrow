@@ -423,6 +423,66 @@ def test_inspect_rejects_mutation_fields_and_invalid_paths(runtime, extra):
     assert runtime._components_thread is None
 
 
+@pytest.mark.parametrize("owner_fails", [False, True])
+def test_candidate_owner_verification_precedes_atomic_selection_save(
+    runtime, tmp_path, owner_fails
+):
+    from scarecrow.components.assets import LoadReceipt, inspect_asset
+    from scarecrow.components.settings_store import SettingsStore
+    from tests.test_component_assets import gguf_bytes
+
+    old_path = tmp_path / "working.gguf"
+    candidate_path = tmp_path / "candidate.gguf"
+    old_path.write_bytes(gguf_bytes())
+    candidate_path.write_bytes(gguf_bytes(architecture="llama"))
+    store = SettingsStore(project_root=tmp_path, state_root=tmp_path / ".state")
+    old_asset = inspect_asset(old_path)
+    previous = store.save(
+        old_asset,
+        expected_revision=0,
+        receipt=LoadReceipt(
+            "previous-owner", old_asset.sha256, "previous-runtime", True
+        ),
+    )
+    assert previous.load_verified
+
+    class ProcessingOwner:
+        owner_id = "synthetic-owner"
+
+        def verify(self, asset, progress):
+            assert store.snapshot() == previous
+            if owner_fails:
+                raise ValueError("synthetic owner rejected candidate")
+            return LoadReceipt(self.owner_id, asset.sha256, "synthetic-runtime", True)
+
+    runtime.component_settings_store = store
+    runtime.component_processing_owner = ProcessingOwner()
+    runtime._component_selection = previous
+    candidate = inspect_asset(candidate_path)
+
+    response = runtime.dispatch(
+        command(
+            "component_select",
+            path=str(candidate_path),
+            expected_revision=previous.revision,
+            expected_sha256=candidate.sha256,
+            verify=True,
+        )
+    )
+
+    if owner_fails:
+        assert not response.ok
+        assert store.snapshot() == previous
+        assert runtime.component_selection_snapshot() == previous
+    else:
+        assert response.ok
+        saved = store.snapshot()
+        assert saved.asset == candidate
+        assert saved.revision == previous.revision + 1
+        assert saved.load_verified
+        assert saved.receipt.asset_sha256 == candidate.sha256
+
+
 def test_select_expected_identity_mismatch_is_stale_and_never_saved(runtime, tmp_path):
     from scarecrow.components.settings_store import SettingsStore
     from tests.test_component_assets import gguf_bytes

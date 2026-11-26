@@ -21,6 +21,10 @@ final class FakeBridge: ScarecrowBridgeServing {
     var reconfiguredDirectories: [String] = []
     var commandError: Error?
     var commandErrors: [String: Error] = [:]
+    var reportTemplateRows: [[String: Any]] = [
+        ["id": "meeting-report", "label": "Meeting Report"],
+        ["id": "one-on-one", "label": "One-on-one"],
+    ]
     var beforeCommandReturns: ((String) -> Void)?
     var delaysCommands = false
     var delaysDecisions = false
@@ -71,6 +75,19 @@ final class FakeBridge: ScarecrowBridgeServing {
         if let error = commandErrors[command] { throw error }
         if let commandError { throw commandError }
     }
+
+    func sendDocumentCommand(
+        name: String, payload: [String: Any], requestID: String
+    ) async throws -> ScarecrowRecordingDocumentResponse {
+        guard name == "recording_report_templates" else {
+            throw ScarecrowBridgeClientError.unsupportedDocuments
+        }
+        return .init(requestID: requestID, command: name, ok: true, state: "stopped", payload: [
+            "schema_version": 1,
+            "templates": reportTemplateRows,
+        ])
+    }
+
     func resumeCommand() {
         let continuation = commandContinuation
         commandContinuation = nil

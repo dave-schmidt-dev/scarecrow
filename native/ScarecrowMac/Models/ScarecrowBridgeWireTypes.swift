@@ -224,7 +224,7 @@ public enum ScarecrowBridgeFrameParser {
         "recording_edit",
         "recording_undo",
         "recording_search",
-     "recording_voice_read", "recording_voice_assign",
+     "recording_voice_read", "recording_voice_assign", "recording_voice_preview", "recording_voice_bulk_assign",
         "recording_snapshot", "recording_summary_select",
         "phone_result_snapshot",
         "recording_summary_admit", "recording_summary_regenerate",
@@ -299,6 +299,12 @@ public enum ScarecrowBridgeFrameParser {
                 throw ScarecrowBridgeClientError.invalidFrame
             }
             typedPayload["mic_speaker_defaults"] = names
+        }
+        if name == "start", let automaticReport = payload["automatic_report"] {
+            guard automaticReport == "true" || automaticReport == "false" else {
+                throw ScarecrowBridgeClientError.invalidFrame
+            }
+            typedPayload["automatic_report"] = automaticReport == "true"
         }
         if name == "start", let encodedSeries = payload["prior_context_series"] {
             typedPayload["prior_context_series"] = try seriesStartPayload(encodedSeries)

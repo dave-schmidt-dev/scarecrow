@@ -212,6 +212,10 @@ extension ScarecrowLocalRecorderViewModel {
             ) {
                 startCommandPayload["mic_speaker_default_identity"] = micIdentity
             }
+            if recordingDefaultsStore.automaticReports {
+                startCommandPayload["automatic_report"] = "true"
+                startCommandPayload["automatic_report_template"] = recordingDefaultsStore.automaticReportTemplate
+            }
             let previousRecordingMeetingType = recordingMeetingType
             if let meetingType {
                 recordingMeetingType = meetingType

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import re
 import time
 from collections.abc import Mapping
 from pathlib import Path
@@ -527,6 +528,25 @@ class MonitoringMixin:
         if mic_speaker_default_identity is not None:
             session_kwargs["mic_speaker_default_identity"] = (
                 mic_speaker_default_identity
+            )
+        automatic_report = payload.get("automatic_report", False)
+        if type(automatic_report) is not bool:
+            raise ValueError("automatic_report must be a boolean")
+        if automatic_report:
+            session_kwargs["automatic_report"] = True
+            tmpl = payload.get("automatic_report_template")
+            if tmpl is not None:
+                if (
+                    not isinstance(tmpl, str)
+                    or re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", tmpl) is None
+                ):
+                    raise ValueError(
+                        "automatic_report_template must be a valid template id"
+                    )
+                session_kwargs["automatic_report_template"] = tmpl
+        elif "automatic_report_template" in payload:
+            raise ValueError(
+                "automatic_report_template requires automatic_report opt-in"
             )
         if series_settings is None:
             return self._session_factory(**session_kwargs)

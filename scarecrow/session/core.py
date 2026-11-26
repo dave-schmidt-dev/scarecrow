@@ -8,6 +8,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import re
 import threading
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -18,7 +19,10 @@ from scarecrow.mic_speaker_defaults import (
     normalize_mic_speaker_default_identity,
     normalize_mic_speaker_defaults,
 )
-from scarecrow.session_layout import create_state_dir, record_hidden_layout_client
+from scarecrow.session_layout import (
+    create_state_dir,
+    record_hidden_layout_client,
+)
 
 from . import audio_layout
 from .active_marker import (
@@ -46,8 +50,21 @@ class Session(SessionMarkerMixin, RenameMixin):
         mic_speaker_defaults: list[str] | None = None,
         mic_speaker_default_identity: str | None = None,
         prior_context_series: dict | None = None,
+        automatic_report: bool = False,
+        automatic_report_template: str | None = None,
         hidden_layout: bool = False,
     ) -> None:
+        if type(automatic_report) is not bool:
+            raise ValueError("automatic_report must be a boolean")
+        if automatic_report_template is not None and (
+            not isinstance(automatic_report_template, str)
+            or re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", automatic_report_template) is None
+        ):
+            raise ValueError("automatic_report_template must be a valid template id")
+        if automatic_report_template is not None and not automatic_report:
+            raise ValueError(
+                "automatic_report_template requires automatic_report opt-in"
+            )
         if prior_context_series is not None:
             from scarecrow.prior_context.series import validate_start_settings
 
@@ -124,8 +141,13 @@ class Session(SessionMarkerMixin, RenameMixin):
                 with contextlib.suppress(OSError):
                     session_dir.rmdir()
                 raise
-            record_hidden_layout_client(base_dir)
         self._session_dir = session_dir
+        self._automatic_report_indexed = False
+        self._automatic_report_template = (
+            (automatic_report_template or "meeting-report")
+            if automatic_report
+            else None
+        )
 
         self._transcript_file = None
         # Every canonical session mutation shares this lock.  In particular,
@@ -151,7 +173,42 @@ class Session(SessionMarkerMixin, RenameMixin):
             start_event["mic_speaker_default_identity"] = normalized_mic_identity
         if prior_context_series is not None:
             start_event["prior_context_series"] = prior_context_series
-        self.append_event(start_event)
+        if automatic_report:
+            start_event["automatic_report"] = True
+            start_event["automatic_report_template"] = self._automatic_report_template
+        start_written = self.append_event(start_event)
+        if hidden_layout:
+            record_hidden_layout_client(base_dir)
+        if automatic_report:
+            from scarecrow.automatic_report_index import (
+                register_pending_automatic_report,
+            )
+
+            try:
+                if not start_written:
+                    raise OSError("automatic report Start metadata was not written")
+                register_pending_automatic_report(
+                    base_dir, self._session_dir.name, self._automatic_report_template
+                )
+                self._automatic_report_indexed = True
+            except Exception as exc:
+                log.warning(
+                    "Automatic report recovery index unavailable for %s: %s",
+                    self._session_dir.name,
+                    exc,
+                    exc_info=True,
+                )
+                from scarecrow.automatic_report_index import (
+                    persist_automatic_report_start_index_failure,
+                )
+
+                with contextlib.suppress(Exception):
+                    persist_automatic_report_start_index_failure(
+                        self._session_dir,
+                        self._session_dir.name,
+                        self._automatic_report_template,
+                        error="automatic_report_index_unavailable",
+                    )
         with contextlib.suppress(OSError):
             marker = {
                 "pid": os.getpid(),
@@ -226,6 +283,33 @@ class Session(SessionMarkerMixin, RenameMixin):
     def rename(self, name):
         self._guard_archive_rename()
         return super().rename(name)
+
+    def _move_session_dir(self, new_dir: Path) -> None:
+        """Keep the global auto-report index resolvable across directory moves."""
+        old_dir = self._session_dir
+        indexed = getattr(self, "_automatic_report_indexed", False)
+        if indexed:
+            from scarecrow.automatic_report_index import (
+                prepare_pending_automatic_report_rename,
+            )
+
+            prepare_pending_automatic_report_rename(
+                old_dir.parent, old_dir.name, new_dir.name
+            )
+        super()._move_session_dir(new_dir)
+        if indexed:
+            from scarecrow.automatic_report_index import (
+                remove_pending_automatic_report,
+            )
+
+            try:
+                remove_pending_automatic_report(old_dir.parent, old_dir.name)
+            except Exception:
+                log.warning(
+                    "Could not remove old automatic-report index address %s",
+                    old_dir.name,
+                    exc_info=True,
+                )
 
     def finalize_rename(self):
         self._guard_archive_rename()

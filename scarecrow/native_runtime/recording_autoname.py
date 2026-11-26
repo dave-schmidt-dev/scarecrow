@@ -28,11 +28,15 @@ def archive_title_result(frozen, text):
     }
 
 
-def title_admission(kind, template, user_initiated, requested_guard):
+def title_admission(
+    kind, template, user_initiated, requested_guard, *, automatic=False
+):
     """Validate typed titles without tightening legacy optional archive guards."""
     expected_source_sha256, expected_projection_digest = requested_guard
+    if type(automatic) is not bool or (automatic and kind != "report"):
+        raise ValueError("invalid_automatic_archive_request")
     if kind not in {"report", "title"} or (
-        kind == "report" and user_initiated is not True
+        kind == "report" and user_initiated is not True and not automatic
     ):
         raise ValueError("explicit_report_request_required")
     if kind == "title" and isinstance(template, dict) and "title_contract" in template:

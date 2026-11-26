@@ -213,12 +213,29 @@ def retry_live_speaker_publication(session: Path, store, proof) -> bool:
         require_release_proof=True,
     )
     if not completed:
+        _persist_automatic_report_speaker_status(Path(session), store, False)
         return False
     try:
+        if not _persist_automatic_report_speaker_status(Path(session), store, True):
+            return False
         persist_selected_summary_release_proof(Path(session), None)
     except (OSError, TypeError, ValueError):
-        log.warning("could not consume completed speaker release receipt")
+        log.warning("could not persist completed speaker publication status")
+        return False
     return True
+
+
+def _persist_automatic_report_speaker_status(
+    session: Path, store, completed: bool
+) -> bool:
+    """Update an opted-in report's durable speaker-publication gate, if present."""
+    try:
+        from .native_runtime.automatic_reports import persist_auto_speaker_publication
+
+        return persist_auto_speaker_publication(session, store, completed)
+    except Exception:
+        log.warning("could not persist automatic report speaker status", exc_info=True)
+        return False
 
 
 def active_marker_present(session) -> bool:

@@ -264,6 +264,9 @@ struct ScarecrowRecordingDetailView: View {
                 ScarecrowRecordingReportSheet(model: model, row: row, document: document)
             }
         }
+        .sheet(isPresented: $detail.isBulkSpeakerActive) {
+            ScarecrowRecordingBulkSpeakerSheet(detail: detail)
+        }
         .confirmationDialog(
             "Reprocess this legacy recording?",
             isPresented: Binding(
@@ -352,18 +355,28 @@ struct ScarecrowRecordingDetailView: View {
 
     private var actions: some View {
         ViewThatFits(in: .horizontal) {
-            HStack { reloadAction; historyAction; copyTranscriptAction; exportAction; reportAction; undoAction }
+            HStack { reloadAction; historyAction; bulkAssignAction; copyTranscriptAction; exportAction; reportAction; undoAction }
             VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
-                HStack { reloadAction; historyAction; copyTranscriptAction }
+                HStack { reloadAction; historyAction; bulkAssignAction; copyTranscriptAction }
                 HStack { exportAction; reportAction; undoAction }
             }
             VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
                 HStack { reloadAction; historyAction }
-                HStack { copyTranscriptAction; exportAction }
+                HStack { bulkAssignAction; copyTranscriptAction; exportAction }
                 HStack { reportAction; undoAction }
             }
         }
         .buttonStyle(ScarecrowMacActionButtonStyle())
+    }
+
+    @ViewBuilder private var bulkAssignAction: some View {
+        if detail.canBulkAssignSpeakers {
+            Button("Assign speaker…") {
+                Task { await detail.openBulkSpeakerAssignment() }
+            }
+            .disabled(detail.isLoading || detail.isSaving)
+            .accessibilityIdentifier("scarecrow.recording.bulkSpeakerAssignment")
+        }
     }
 
     private var reloadAction: some View {

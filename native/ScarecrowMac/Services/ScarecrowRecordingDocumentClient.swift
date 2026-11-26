@@ -237,6 +237,82 @@ public final class ScarecrowRecordingDocumentClient {
         return receipt
     }
 
+    /// Preview matching whole-line entries for bulk speaker assignment.
+    public func previewBulkSpeakerAssignment(sessionID: String, expectedRevision: Int? = nil,
+                                            expectedSourceSHA256: String? = nil,
+                                            expectedProjectionDigest: String? = nil,
+                                            speaker: String? = nil,
+                                            cursor: Int = 0,
+                                            pageSize: Int = 50) async throws -> [String: Any] {
+        var payload: [String: Any] = ["recording_id": sessionID, "cursor": cursor, "page_size": pageSize]
+        if let expectedRevision { payload["expected_revision"] = expectedRevision }
+        if let expectedSourceSHA256 { payload["expected_source_sha256"] = expectedSourceSHA256 }
+        if let expectedProjectionDigest { payload["expected_projection_digest"] = expectedProjectionDigest }
+        if let speaker { payload["speaker"] = speaker }
+        let requestID = UUID().uuidString
+        let response = try await bridge.sendDocumentCommand(name: "recording_voice_preview",
+            payload: payload, requestID: requestID)
+        guard response.requestID == requestID, response.command == "recording_voice_preview" else {
+            throw ScarecrowBridgeClientError.invalidFrame
+        }
+        guard response.ok else {
+            throw ScarecrowBridgeClientError.commandFailed(response.error ?? "Bulk speaker preview failed", code: response.errorCode)
+        }
+        return response.payloadDictionary
+    }
+
+    /// Commit recording-wide speaker assignment for explicitly selected entries.
+    public func bulkAssignSpeakers(sessionID: String, name: String, items: [[String: String]],
+                                   expectedRevision: Int, expectedSourceSHA256: String,
+                                   expectedProjectionDigest: String,
+                                   mutationID: String = UUID().uuidString) async throws -> ScarecrowRecordingMutationReceipt {
+        let selectedItems = items.sorted {
+            ($0["entry_id"] as? String ?? "") < ($1["entry_id"] as? String ?? "")
+        }
+        guard selectedItems.count == items.count,
+              selectedItems.allSatisfy({
+                  $0["entry_id"] != nil && $0["expected_digest"] != nil
+              }) else {
+            throw ScarecrowBridgeClientError.invalidFrame
+        }
+        let sortedIDs = selectedItems.compactMap { $0["entry_id"] as? String }
+        let expectedIntent = try ScarecrowRecordingIntent.digest([
+            "action": "bulk_assign_speakers",
+            "recording_id": sessionID,
+            "name": name.trimmingCharacters(in: .whitespacesAndNewlines),
+            "entry_ids": sortedIDs,
+            "selected_items": selectedItems,
+            "expected_revision": expectedRevision,
+            "expected_source_sha256": expectedSourceSHA256,
+            "expected_projection_digest": expectedProjectionDigest,
+        ])
+        let payload: [String: Any] = [
+            "recording_id": sessionID,
+            "name": name,
+            "entry_ids": selectedItems,
+            "expected_revision": expectedRevision,
+            "expected_source_sha256": expectedSourceSHA256,
+            "expected_projection_digest": expectedProjectionDigest,
+            "mutation_id": mutationID,
+        ]
+        let requestID = UUID().uuidString
+        let response = try await bridge.sendDocumentCommand(name: "recording_voice_bulk_assign",
+            payload: payload, requestID: requestID)
+        guard response.requestID == requestID, response.command == "recording_voice_bulk_assign" else {
+            throw ScarecrowBridgeClientError.invalidFrame
+        }
+        guard response.ok else {
+            throw ScarecrowBridgeClientError.commandFailed(response.error ?? "Bulk speaker assignment failed", code: response.errorCode)
+        }
+        guard let receipt = ScarecrowRecordingMutationReceipt.fromPayload(response.payloadDictionary),
+              receipt.mutationID == mutationID, receipt.sessionID == sessionID,
+              receipt.ok, receipt.revision == expectedRevision + 1,
+              receipt.sourceSHA256 == expectedSourceSHA256, receipt.requestDigest == expectedIntent else {
+            throw ScarecrowBridgeClientError.invalidFrame
+        }
+        return receipt
+    }
+
     /// Select a verified immutable bundle; originals remain untouched.
     public func selectSummaryVersion(sessionID: String, versionID: String,
                                      expectedRevision: Int, expectedSourceSHA256: String,

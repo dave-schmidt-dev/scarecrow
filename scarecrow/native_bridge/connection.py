@@ -565,6 +565,7 @@ class ConnectionMixin:
                 CommandName.RECORDING_EDIT.value,
                 CommandName.RECORDING_UNDO.value,
                 CommandName.RECORDING_VOICE_ASSIGN.value,
+                CommandName.RECORDING_VOICE_BULK_ASSIGN.value,
                 CommandName.RECORDING_SUMMARY_SELECT.value,
                 CommandName.RECORDING_SUMMARY_ADMIT.value,
             }:
