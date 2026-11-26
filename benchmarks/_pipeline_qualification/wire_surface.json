@@ -226,9 +226,9 @@
             "exchanges": [
               {
                 "reply": {
-                  "decoded_sha256": "e72a5aadf370466eeba5f25b9276504de8e0251a594be279b49481b1ea18d04f",
-                  "encoded_bytes": 2906,
-                  "encoded_sha256": "bb2f1954bc811e44a48b77f5097a58796ff52015bd5bc24bf34805256c0cd013"
+                  "decoded_sha256": "f41bb4496a532d600961a09c4877d80bd73ed01a3a842f0e26bec3f24a235ec0",
+                  "encoded_bytes": 3150,
+                  "encoded_sha256": "a8bebdb63e09d10532dd691babe101b88450118d1ee72b5d6313a89d0f6fc958"
                 },
                 "request": {
                   "decoded_sha256": "3e56b4ef50b26e6453a475a08c26d1044603ae964d4c3cb7edfe3c90349fc0dc",
@@ -293,9 +293,9 @@
               },
               {
                 "reply": {
-                  "decoded_sha256": "6b964a936024fb670ab7c121b0bdc25f171c52744f7e9298339a0fd4359a0e6a",
-                  "encoded_bytes": 4748,
-                  "encoded_sha256": "8c2c06882f8a23219d01ce70c95272ffd9673f7645857f3f7d7adb73627f7e22"
+                  "decoded_sha256": "4bc6f97dc5a203a868525abc05ffb8e194a930e0c9ce060d9c285f301066e82a",
+                  "encoded_bytes": 4932,
+                  "encoded_sha256": "9d0facd358058696fa0b36a3985f65cd40fae700ad82056cbc9f238da48148ea"
                 },
                 "request": {
                   "decoded_sha256": "fad90644492d86c7396cafef86de13ab5bce093a18d25387e71e46e9d9b834b5",
@@ -374,9 +374,9 @@
               },
               {
                 "reply": {
-                  "decoded_sha256": "28bf2b7b2e7fc004ed7e1301172663349de895949f63ee0220eafe95efad2e45",
-                  "encoded_bytes": 3665,
-                  "encoded_sha256": "cb424b9f5a8cd4738a4eb3f6cb724509cefcd33f4533733fea09f1b2cdd0a402"
+                  "decoded_sha256": "ba1b03bb7ea471114d0649086c1fdb91d08630bfb59f4a06f2722982880babdf",
+                  "encoded_bytes": 3909,
+                  "encoded_sha256": "b9e68d662760c8937ab2cf4ec2e59db8a2925a29ece8d493280056924afb967c"
                 },
                 "request": {
                   "decoded_sha256": "b45e6104c4a7c7155fea2dd771606459c8e4c6122c888a3cdb2bce9d074e6dae",
