@@ -102,6 +102,9 @@ case "$1" in
     done < "$state"
     ;;
   -u)
+    if [[ -f "$2/Contents/MacOS/build-marker" && -n "${FAKE_LS_MARKERS:-}" ]]; then
+      cat "$2/Contents/MacOS/build-marker" >> "$FAKE_LS_MARKERS"
+    fi
     if [[ "${FAKE_LS_KEEP_DUPLICATE:-0}" == 1 ]]; then
       exit 1
     fi

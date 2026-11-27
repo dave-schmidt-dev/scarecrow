@@ -384,6 +384,8 @@ def test_installer_happy_path_replaces_prunes_and_registers_once(
     )
     env = _installer_env(tmp_path, applications, ls_state)
     env.pop("SCARECROW_MAC_APP_QUARANTINE_DIR")
+    marker_log = tmp_path / "unregistered-markers"
+    env["FAKE_LS_MARKERS"] = str(marker_log)
 
     result = subprocess.run(
         [str(INSTALLER), "--candidate", str(candidate), "--replace"],
@@ -394,6 +396,7 @@ def test_installer_happy_path_replaces_prunes_and_registers_once(
     )
 
     assert result.returncode == 0, result.stderr
+    assert marker_log.is_file() and "old-target" in marker_log.read_text()
     assert (target / "Contents/MacOS/build-marker").read_text() == "candidate", (
         result.stderr
     )

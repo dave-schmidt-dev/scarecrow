@@ -222,7 +222,10 @@ cleanup() {
       scarecrow_restore_bundle_metadata "$backup" >/dev/null 2>&1 || true
     fi
     [[ ! -e "$target" ]] || scarecrow_move_bundle_to_quarantine "$target" "$quarantine_dir" >/dev/null 2>&1 || true
-    mv "$backup" "$target" 2>/dev/null || true
+    if mv "$backup" "$target"; then
+      "$(scarecrow_lsregister)" -f "$target" >/dev/null 2>&1 ||
+        status 'install.warning could not re-register restored app'
+    fi
   elif [[ "$target_installed" -eq 1 && "$install_complete" -eq 0 && -e "$target" ]]; then
     scarecrow_move_bundle_to_quarantine "$target" "$quarantine_dir" >/dev/null 2>&1 || true
   fi
@@ -244,6 +247,9 @@ codesign --verify --deep --strict "$staging" >/dev/null 2>&1 || {
 }
 
 if [[ -e "$target" ]]; then
+  # LaunchServices tracks a moved bundle. Unregister while its original
+  # path and signed metadata still identify it, before creating the backup.
+  "$(scarecrow_lsregister)" -u "$target" >/dev/null 2>&1 || true
   mv "$target" "$backup"
 fi
 mv "$staging" "$target"
