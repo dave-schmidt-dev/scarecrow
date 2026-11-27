@@ -1,5 +1,6 @@
 """Pause latency on the plain mic, measured in samples at each VAD poll."""
 
+import logging
 import math
 from pathlib import Path
 
@@ -100,3 +101,83 @@ def test_continuous_audio_first_drains_at_cap(mic, dbfs):
         if index < cap_poll:
             assert audio is None, f"Premature drain at poll {index}"
     np.testing.assert_array_equal(audio, np.concatenate(chunks))
+
+
+@pytest.mark.parametrize(
+    ("method", "expected_reason"),
+    [
+        ("drain_to_silence", "silence"),
+        ("drain_to_silence_with_spans", "silence"),
+        ("drain_to_silence", "time_limit"),
+        ("drain_to_silence_with_spans", "time_limit"),
+    ],
+)
+def test_debug_drain_logs_reason_threshold_and_callback_timing(
+    method, expected_reason, caplog, monkeypatch
+):
+    now_ns = 20_000_000_000
+    monkeypatch.setattr("scarecrow.audio_util.time.monotonic_ns", lambda: now_ns)
+    cfg = Config()
+    source_rate = cfg.SAMPLE_RATE * 2
+    recorder = AudioRecorder(Path("unused.wav"), sample_rate=source_rate, cfg=cfg)
+    recorder._recording = True
+    caplog.set_level(logging.DEBUG, logger="scarecrow.recorder")
+
+    energies = [0.0] + (
+        [0.1] * 3 + [0.0] * 6 if expected_reason == "silence" else [0.1] * 9
+    )
+    callback_base_ns = now_ns - 1_500_000_000
+    for index, energy in enumerate(energies):
+        samples = np.full((source_rate // 20, 1), int(energy * 32768), dtype=np.int16)
+        recorder._buffer.append(
+            samples,
+            energy,
+            callback_entry_ns=callback_base_ns + index * 50_000_000,
+        )
+
+    result = getattr(recorder, method)(
+        silence_threshold=0.05,
+        min_silence_ms=100,
+        max_buffer_seconds=0.25,
+    )
+
+    assert result is not None
+    message = next(
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "scarecrow.recorder"
+        and record.getMessage().startswith("mic_silence_drain ")
+    )
+    assert f"reason={expected_reason}" in message
+    assert "threshold=0.050000" in message
+    assert "speech_to_batch_s=1.450" in message
+
+
+@pytest.mark.parametrize("method", ["drain_to_silence", "drain_to_silence_with_spans"])
+def test_debug_drain_reports_unknown_timing_without_callback_stamp(method, caplog):
+    cfg = Config()
+    source_rate = cfg.SAMPLE_RATE * 2
+    recorder = AudioRecorder(Path("unused.wav"), sample_rate=source_rate, cfg=cfg)
+    recorder._recording = True
+    caplog.set_level(logging.DEBUG, logger="scarecrow.recorder")
+
+    for _ in range(10):
+        samples = np.full((source_rate // 20, 1), 3277, dtype=np.int16)
+        recorder._buffer.append(samples, 0.1, callback_entry_ns=None)
+
+    result = getattr(recorder, method)(
+        silence_threshold=0.05,
+        min_silence_ms=100,
+        max_buffer_seconds=0.25,
+    )
+
+    assert result is not None
+    messages = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "scarecrow.recorder"
+        and record.getMessage().startswith("mic_silence_drain ")
+    ]
+    assert len(messages) == 1
+    assert "reason=time_limit" in messages[0]
+    assert "speech_to_batch_s=unknown" in messages[0]

@@ -18,8 +18,10 @@ relying on callers to remember which dtype convention applies.
 
 from __future__ import annotations
 
+import logging
 import math
 import threading
+import time
 from collections import deque
 from itertools import pairwise
 
@@ -190,10 +192,18 @@ class ChunkBuffer:
     the same) pass threshold values explicitly to ``drain_to_silence``.
     """
 
-    def __init__(self, src_sr: int, dst_sr: int, *, input_format: str) -> None:
+    def __init__(
+        self,
+        src_sr: int,
+        dst_sr: int,
+        *,
+        input_format: str,
+        drain_logger: logging.Logger | None = None,
+    ) -> None:
         self._src_sr = src_sr
         self._dst_sr = dst_sr
         self._input_format = input_format
+        self._drain_logger = drain_logger
         self._chunks: list[np.ndarray] = []
         self._energies: list[float] = []
         self._spans: list[SourceSpan] = []
@@ -439,6 +449,8 @@ class ChunkBuffer:
     ) -> tuple[np.ndarray, list[float]] | SourceDrain | None:
         if min_buffer_seconds is None:
             min_buffer_seconds = _DEFAULT_MIN_BUFFER_SECONDS
+        logger = self._drain_logger
+        debug_drain = logger is not None and logger.isEnabledFor(logging.DEBUG)
 
         with self._lock:
             if not self._chunks:
@@ -473,6 +485,7 @@ class ChunkBuffer:
                 else:
                     consecutive_silent = 0
 
+            callback_stamps = self._callback_entry_ns
             if silence_end is not None:
                 if silence_end == 0:
                     # The silence run reaches the start of the buffer.
@@ -486,6 +499,7 @@ class ChunkBuffer:
                     return None
                 # Drain through the silence (include silent chunks so
                 # we don't clip words that fade into the silence gap)
+                winning_reason = "silence"
                 drain_end = min(silence_end + consecutive_silent, n_chunks)
                 chunks = self._chunks[:drain_end]
                 energies = list(self._energies[:drain_end])
@@ -496,18 +510,40 @@ class ChunkBuffer:
                 self._callback_entry_ns = self._callback_entry_ns[drain_end:]
             elif total_seconds >= max_buffer_seconds:
                 # Hard drain — continuous speech exceeded max
+                winning_reason = "time_limit"
                 chunks = self._chunks.copy()
                 energies = list(self._energies)
                 spans = list(self._spans)
                 self._chunks.clear()
                 self._energies.clear()
                 self._spans.clear()
-                self._callback_entry_ns.clear()
+                self._callback_entry_ns = []
             else:
                 # Not enough silence yet, keep accumulating
                 return None
 
         audio = self._finalize(chunks)
+        if debug_drain and logger is not None:
+            speech_stamp = next(
+                (
+                    stamp
+                    for energy, stamp in zip(energies, callback_stamps, strict=False)
+                    if energy >= silence_threshold
+                ),
+                None,
+            )
+            elapsed_ns = (
+                time.monotonic_ns() - speech_stamp if speech_stamp is not None else -1
+            )
+            speech_to_batch = (
+                f"{elapsed_ns / 1_000_000_000:.3f}" if elapsed_ns > 0 else "unknown"
+            )
+            logger.debug(
+                "mic_silence_drain reason=%s threshold=%.6f speech_to_batch_s=%s",
+                winning_reason,
+                silence_threshold,
+                speech_to_batch,
+            )
         return (
             source_drain(audio, energies, spans, self._src_sr, self._dst_sr)
             if metadata
