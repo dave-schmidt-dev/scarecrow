@@ -100,8 +100,9 @@ Scarecrow should own the complete workflow as one product:
 1. People: deleting a profile and forgetting stored voice evidence remain planned.
 2. References: source recording, timestamp, exact duration, segment-only
    playback, removal and clear distinction from legacy cluster references.
-3. Enrollment: corrected Scarecrow speech and labeled MacWhisper imports,
-   including source preservation, quality checks and overlap exclusions.
+3. Enrollment: use corrected Scarecrow speech with source preservation, quality
+   checks and overlap exclusions. Historical MacWhisper material remains a
+   maintenance reference. The planned product tools focus on managing speakers.
 4. Validation: separate test clips, conflicting-reference warnings and a
    before/after preview before applying a library change.
 5. Coverage: actual reference evidence and gaps, without treating a storage
