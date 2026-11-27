@@ -13,6 +13,8 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 
 ### Added
 
+- Plain-microphone debug logs show why a speech batch ended and how long it waited.
+
 - Mac Settings > Voices adds alias search, preferred speaker names, merge preview and undo, and per-person control of future suggestions.
 - Mac 0.9.0 adds recording-wide speaker assignment with a preview and one-step undo, opt-in local Markdown meeting reports, and a file picker for verifying a local summarizer model.
 

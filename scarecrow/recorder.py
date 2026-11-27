@@ -71,7 +71,10 @@ class AudioRecorder(
         # AEC-cleaned path (float32 @16k) shares it verbatim with this
         # class's raw int16 path instead of duplicating the silence scan.
         self._buffer = ChunkBuffer(
-            self._sample_rate, self._stt_sample_rate, input_format="int16"
+            self._sample_rate,
+            self._stt_sample_rate,
+            input_format="int16",
+            drain_logger=logging.getLogger(__name__),
         )
         # End-frame positions bound the history even with variable callback sizes.
         self._floor_history: deque[tuple[int, float]] = deque()
