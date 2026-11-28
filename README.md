@@ -1453,6 +1453,12 @@ scripts/build_install_mac_app.sh
 It runs the version and recording checks before the build, so an active
 recording or untied versions fail in seconds rather than after compiling.
 
+**Keep `/Applications` current.** `/Applications/ScarecrowMac.app` is the only copy to launch or bind to; the OpenLogi action ring opens it by that path. To use a change, reinstall with `scripts/build_install_mac_app.sh`. Never copy a build there by hand. Xcode, worktree and side-worker builds leave extra `ScarecrowMac.app` copies in `~/Library/Developer/Xcode/DerivedData` and `build/`, and LaunchServices may open one of those instead. After a delivery:
+
+1. Delete DerivedData folders whose `info.plist` `WorkspacePath` no longer exists (removed worktrees and side-worker clones). Keep the canonical checkout's own cache.
+2. Unregister (`lsregister -u <path>`) and delete any other `ScarecrowMac.app` copy outside `/Applications`, including the Debug product in the kept cache.
+3. Check: `mdfind "kMDItemCFBundleIdentifier == 'com.zerodelta.scarecrow.mac'"` lists only `/Applications/ScarecrowMac.app`.
+
 #### Native logging and device diagnostics
 
 `ScarecrowShared/ScarecrowLog.swift` is the log both clients use. Each app calls
