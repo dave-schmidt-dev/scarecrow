@@ -172,16 +172,21 @@ struct ScarecrowVoicesView: View {
 struct ScarecrowVoicesSettingsHost: View {
     @StateObject private var model: ScarecrowVoicesViewModel
     @StateObject private var peopleModel: ScarecrowPeopleViewModel
+    @StateObject private var managementModel: ScarecrowVoiceManagementViewModel
     private let voicesAvailable: Bool
     private let peopleAvailable: Bool
+    private let managementAvailable: Bool
 
     init(bridge: any ScarecrowBridgeServing, capabilities: Set<String>, realWireReceipt: String? = nil) {
         voicesAvailable = capabilities.contains(ScarecrowMacSettingsSibling.voices.requiredCapability)
         peopleAvailable = ScarecrowPeopleCapability.isAvailable(in: capabilities)
+        managementAvailable = ScarecrowVoiceReferenceManagementCapability.isAvailable(in: capabilities)
         let client = ScarecrowVoiceClient(transport: bridge)
         _model = StateObject(wrappedValue: ScarecrowVoicesViewModel(
             client: client, realWireReceipt: realWireReceipt))
         _peopleModel = StateObject(wrappedValue: ScarecrowPeopleViewModel(client: client))
+        _managementModel = StateObject(wrappedValue: ScarecrowVoiceManagementViewModel(
+            client: client, realWireReceipt: realWireReceipt))
     }
 
     var body: some View {
@@ -195,7 +200,10 @@ struct ScarecrowVoicesSettingsHost: View {
                         Divider()
                     }
                     if peopleAvailable {
-                        ScarecrowPeopleSectionView(model: peopleModel)
+                        ScarecrowPeopleSectionView(
+                            model: peopleModel,
+                            managementModel: managementAvailable ? managementModel : nil
+                        )
                     }
                 }
             } else {

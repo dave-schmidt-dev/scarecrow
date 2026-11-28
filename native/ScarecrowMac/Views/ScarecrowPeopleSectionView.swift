@@ -5,9 +5,12 @@ import ScarecrowShared
 /// embedded in Mac Settings > Voices.
 public struct ScarecrowPeopleSectionView: View {
     @ObservedObject var model: ScarecrowPeopleViewModel
+    var managementModel: ScarecrowVoiceManagementViewModel?
+    @State private var selectedDetailPerson: ScarecrowPerson?
 
-    public init(model: ScarecrowPeopleViewModel) {
+    public init(model: ScarecrowPeopleViewModel, managementModel: ScarecrowVoiceManagementViewModel? = nil) {
         self.model = model
+        self.managementModel = managementModel
     }
 
     public var body: some View {
@@ -17,10 +20,56 @@ public struct ScarecrowPeopleSectionView: View {
             peopleList
             mergeControls
             previewSection
+            if let mgmt = managementModel {
+                deletedPeopleSection(mgmt)
+            }
             statusNotices
+        }
+        .sheet(item: $selectedDetailPerson) { person in
+            if let mgmt = managementModel {
+                ScarecrowPersonDetailView(model: mgmt, person: person) {
+                    selectedDetailPerson = nil
+                    Task {
+                        await model.refresh()
+                        await mgmt.refreshDeletedPeople()
+                    }
+                }
+            }
+        }
+        .confirmationDialog(
+            "Permanently Forget Deleted Profile?",
+            isPresented: Binding(
+                get: { managementModel?.deletedForgetPreview != nil },
+                set: { if !$0 { managementModel?.cancelDeletedForgetPreview() } }
+            )
+        ) {
+            if let mgmt = managementModel,
+               let personID = mgmt.deletedForgetTargetPersonID {
+                Button("Permanently Forget", role: .destructive) {
+                    Task { _ = await mgmt.confirmDeletedForget(personID: personID) }
+                }
+                .accessibilityIdentifier(ScarecrowVoiceManagementID.deletedForgetConfirm(personID))
+            }
+            Button("Cancel", role: .cancel) {
+                managementModel?.cancelDeletedForgetPreview()
+            }
+            .accessibilityIdentifier(ScarecrowVoiceManagementID.deletedForgetCancel)
+        } message: {
+            if let mgmt = managementModel,
+               let preview = mgmt.deletedForgetPreview,
+               let personID = mgmt.deletedForgetTargetPersonID {
+                let name = mgmt.deletedPeople.first(where: { $0.personID == personID })?.displayName ?? "this profile"
+                let count = preview.affectedReferences
+                Text(
+                    "This permanently erases \(name) and \(count) voice reference\(count == 1 ? "" : "s"). It cannot be undone."
+                )
+            }
         }
         .task {
             await model.refresh()
+            if let mgmt = managementModel {
+                await mgmt.refreshDeletedPeople()
+            }
         }
     }
 
@@ -136,6 +185,14 @@ public struct ScarecrowPeopleSectionView: View {
 
                 Spacer()
 
+                if managementModel != nil {
+                    Button("Manage References…") {
+                        selectedDetailPerson = person
+                    }
+                    .buttonStyle(ScarecrowMacActionButtonStyle())
+                    .accessibilityIdentifier(ScarecrowVoiceManagementID.personDetail(person.personID))
+                }
+
                 if model.selectedSourcePersonID == person.personID {
                     Text("Source for merge")
                         .scarecrowFont(.caption)
@@ -216,6 +273,48 @@ public struct ScarecrowPeopleSectionView: View {
                     .scarecrowFont(.caption)
                     .foregroundStyle(Color.scarecrowTextSecondary)
                     .accessibilityIdentifier("scarecrow.people.appliedNotice")
+            }
+        }
+    }
+
+    private func deletedPeopleSection(_ mgmt: ScarecrowVoiceManagementViewModel) -> some View {
+        Group {
+            if !mgmt.deletedPeople.isEmpty {
+                VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
+                    Text("Recoverable Deleted Profiles")
+                        .scarecrowFont(ScarecrowFont.label)
+                        .foregroundStyle(Color.scarecrowTextSecondary)
+                    ForEach(mgmt.deletedPeople) { del in
+                        HStack(spacing: ScarecrowDesign.Spacing.s) {
+                            Text(del.displayName)
+                                .scarecrowFont(.body)
+                                .foregroundStyle(Color.scarecrowTextSecondary)
+                            Text("(\(del.personID))")
+                                .scarecrowFont(.caption)
+                                .foregroundStyle(Color.scarecrowTextMuted)
+                            Spacer()
+                            Button("Undo Delete") {
+                                Task {
+                                    _ = await mgmt.undoDeletedPerson(personID: del.personID)
+                                    await model.refresh()
+                                }
+                            }
+                            .buttonStyle(ScarecrowMacActionButtonStyle())
+                            .accessibilityIdentifier(ScarecrowVoiceManagementID.deletedUndoButton(del.personID))
+
+                            Button("Permanently Forget…", role: .destructive) {
+                                Task {
+                                    await mgmt.requestDeletedForgetPreview(personID: del.personID)
+                                }
+                            }
+                            .buttonStyle(ScarecrowMacActionButtonStyle(emphasis: .destructive))
+                            .accessibilityIdentifier(ScarecrowVoiceManagementID.deletedForgetButton(del.personID))
+                        }
+                        .padding(ScarecrowDesign.Spacing.xs)
+                        .background(Color.scarecrowSurface, in: RoundedRectangle(cornerRadius: 4))
+                        .accessibilityIdentifier(ScarecrowVoiceManagementID.deletedPersonRow(del.personID))
+                    }
+                }
             }
         }
     }

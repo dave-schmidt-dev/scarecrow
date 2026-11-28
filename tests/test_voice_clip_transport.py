@@ -316,6 +316,32 @@ def test_production_unavailable_and_shutdown_owner_cleanup(tmp_path):
         runtime.shutdown()
 
 
+def test_runtime_reuses_one_reference_lifecycle_and_evidence_service(tmp_path):
+    runtime, _payload, _span, _calls = fixture_runtime(tmp_path)
+    try:
+        lifecycle = runtime._get_reference_lifecycle()
+        evidence = runtime._get_managed_voice_evidence()
+        assert runtime._get_reference_lifecycle() is lifecycle
+        assert runtime._get_managed_voice_evidence() is evidence
+        assert evidence.lifecycle is lifecycle
+        assert lifecycle._evidence is evidence
+    finally:
+        runtime.shutdown()
+
+
+@pytest.mark.parametrize("field", ["person_id", "reference_id"])
+def test_reference_open_rejects_invalid_utf8_identity(tmp_path, field):
+    runtime, _payload, _span, calls = fixture_runtime(tmp_path)
+    try:
+        intent = {"person_id": "person", "reference_id": "reference"}
+        intent[field] = "\ud800"
+        result = response(send(runtime, CommandName.VOICE_CLIP_OPEN, intent))
+        assert result.error_code == RuntimeErrorCode.DOCUMENT_VALIDATION
+        assert not calls
+    finally:
+        runtime.shutdown()
+
+
 def test_connection_owners_cursors_and_cancel_are_isolated(tmp_path):
     runtime, payload, _, _ = fixture_runtime(tmp_path)
     left, right = runtime.create_voice_clip_owner(), runtime.create_voice_clip_owner()
@@ -508,4 +534,159 @@ def test_reused_request_id_is_fenced_by_connection_and_generation(tmp_path):
     finally:
         runtime.release_voice_clip_owner(left)
         runtime.release_voice_clip_owner(right)
+        runtime.shutdown()
+
+
+def test_saved_reference_open_resolves_current_exact_passage_and_pages_it(tmp_path):
+    from scarecrow.managed_voice_evidence import ManagedVoiceEvidence
+    from tests._managed_voice_evidence_fixture import seed_voice_evidence_recording
+
+    calls = []
+    runtime = RuntimeCoordinator(
+        recordings_root=tmp_path,
+        voice_clip_test_provider=lambda *_args: calls.append("legacy-provider"),
+    )
+    _store, _seed_evidence, person_id, recording_id, entry_id = (
+        seed_voice_evidence_recording(tmp_path, recording_id="clip-evidence")
+    )
+    evidence = ManagedVoiceEvidence(runtime.document_store)
+    document = runtime.document_store.load_document(recording_id)
+    binding = evidence.bind_passage(
+        recording_id,
+        entry_id,
+        person_id,
+        expected_revision=document.revision,
+        confirmed=True,
+    )
+    assert binding["bound"]
+    resolved = evidence.resolve(recording_id, entry_id)
+    reference_id = "synthetic-reference"
+
+    class SavedReference:
+        current = True
+
+        def has_person(self, candidate):
+            return candidate == person_id
+
+        def locator_binding(self, candidate_person, candidate_reference):
+            if candidate_person == person_id and candidate_reference == reference_id:
+                return resolved.locator
+            return None
+
+        def reference_owns_locator(
+            self, candidate_person, candidate_reference, locator
+        ):
+            return (
+                self.current
+                and candidate_person == person_id
+                and candidate_reference == reference_id
+                and locator == resolved.locator
+            )
+
+        def locator(self, candidate_person, candidate_reference):
+            if self.reference_owns_locator(
+                candidate_person, candidate_reference, resolved.locator
+            ):
+                return resolved.locator
+            return None
+
+    saved_reference = SavedReference()
+    runtime._voice_reference_lifecycle = saved_reference
+    runtime._managed_voice_evidence = evidence
+    try:
+        opened = response(
+            send(
+                runtime,
+                CommandName.VOICE_CLIP_OPEN,
+                {"person_id": person_id, "reference_id": reference_id},
+                "reference-open",
+            )
+        )
+        assert opened.ok
+        assert opened.payload["person_id"] == person_id
+        assert opened.payload["reference_id"] == reference_id
+        manifest_value = dict(opened.payload["manifest"])
+        manifest = PageManifest(
+            PCMMetadata(**manifest_value.pop("pcm")), **manifest_value
+        )
+        assert manifest.snapshot_digest == resolved.evidence_digest
+        assert manifest.source_digest == resolved.source_audio_sha256
+        assert len(manifest.request_digest) == 64
+        assembler = PCMPageAssembler(manifest)
+        cursor, offset = opened.payload["cursor"], 0
+        while offset < manifest.pcm.total_bytes:
+            page_response = response(
+                send(
+                    runtime,
+                    CommandName.VOICE_CLIP_PAGE,
+                    {
+                        "clip_request_id": "reference-open",
+                        "offset": offset,
+                        "cursor": cursor,
+                    },
+                    f"reference-page-{offset}",
+                )
+            )
+            assert page_response.ok
+            value = dict(page_response.payload)
+            value.pop("complete")
+            value.pop("clip_request_id")
+            value["data"] = base64.b64decode(value["data"], validate=True)
+            page = PCMPage(**value)
+            assert len(page.data) <= 65536
+            assembler.accept(page)
+            offset += len(page.data)
+            cursor = page.next_cursor
+        assert assembler.finish() == resolved.canonical_pcm
+        assert calls == []
+
+        response(
+            send(
+                runtime,
+                CommandName.VOICE_CLIP_CANCEL,
+                {"clip_request_id": "reference-open"},
+                "reference-cancel",
+            )
+        )
+
+        replacement = response(
+            send(
+                runtime,
+                CommandName.VOICE_CLIP_OPEN,
+                {"person_id": person_id, "reference_id": reference_id},
+                "reference-replacement",
+            )
+        )
+        assert replacement.ok
+        saved_reference.current = False
+        removed_page = response(
+            send(
+                runtime,
+                CommandName.VOICE_CLIP_PAGE,
+                {
+                    "clip_request_id": "reference-replacement",
+                    "offset": 0,
+                    "cursor": replacement.payload["cursor"],
+                },
+                "reference-removed-page",
+            )
+        )
+        assert removed_page.error_code == RuntimeErrorCode.STALE
+        assert runtime._default_voice_clip_owner._producer is None
+        saved_reference.current = True
+
+        audio_path = tmp_path / recording_id / "audio_sys.wav"
+        audio_path.write_bytes(audio_path.read_bytes() + b"changed")
+        stale = response(
+            send(
+                runtime,
+                CommandName.VOICE_CLIP_OPEN,
+                {"person_id": person_id, "reference_id": reference_id},
+                "reference-stale",
+            )
+        )
+        assert not stale.ok
+        assert runtime._default_voice_clip_owner._producer is None
+        assert calls == []
+    finally:
         runtime.shutdown()

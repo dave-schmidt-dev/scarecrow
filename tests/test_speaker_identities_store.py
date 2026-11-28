@@ -457,6 +457,31 @@ def test_intervening_suggestions_toggle_invalidates_undo(tmp_path):
         store.undo_merge(p1, undo_revision, confirmed=True)
 
 
+def test_intervening_alias_change_reports_why_undo_is_unavailable(tmp_path):
+    _seed_library(tmp_path, {"Jack": ["sid_j1"], "John": ["sid_j2"]})
+    store = SpeakerIdentityStore(tmp_path)
+    p1 = store.create_person(
+        preferred_name="Jack",
+        aliases=["Jackie"],
+        members=[{"source": "known_speakers", "member_id": "Jack"}],
+    )
+    p2 = store.create_person(
+        preferred_name="John",
+        members=[{"source": "known_speakers", "member_id": "John"}],
+    )
+
+    preview = store.merge_preview(p1, p2)
+    store.merge_confirm(p1, p2, preview["preview_digest"], confirmed=True)
+    undo_revision = store.revision
+
+    # The cleaned alias is a real change to the merged identity.
+    store.edit_person(p1, aliases=["Captain"])
+    assert store.catalog()["undo"]["available"] is False
+
+    with pytest.raises(UndoInvalidatedError, match="aliases changed since merge"):
+        store.undo_merge(p1, undo_revision, confirmed=True)
+
+
 def test_cr9_admission_to_grouped_profile(tmp_path):
     _seed_library(tmp_path, {"Kate": ["sid_k1"], "Kate_Alt": ["sid_k2"]})
     store = SpeakerIdentityStore(tmp_path)

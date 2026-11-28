@@ -88,11 +88,14 @@ public struct ScarecrowVoiceOpenPayload: Codable, Equatable, Sendable {
     public let cursor: String
     public let offset: Int
     public let expiresInSeconds: Double
+    public let personID: String?
+    public let referenceID: String?
 
     enum CodingKeys: String, CodingKey {
         case clipRequestID = "clip_request_id", manifest
         case manifestID = "manifest_id", cursor, offset
         case expiresInSeconds = "expires_in_seconds"
+        case personID = "person_id", referenceID = "reference_id"
     }
 }
 

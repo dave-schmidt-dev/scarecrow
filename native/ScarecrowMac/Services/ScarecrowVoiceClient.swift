@@ -54,6 +54,8 @@ public final class ScarecrowVoiceClient {
     private let deadline: TimeInterval
     let makeRequestID: () -> String
     private var confirmsInFlight: [String: Task<ScarecrowVoiceAdmission, Error>] = [:]
+    private var clipCleanupTask: Task<Void, Never>?
+    private var clipCleanupGeneration = 0
 
     public init(transport: any ScarecrowBridgeServing, requestDeadline: TimeInterval = 10,
                 makeRequestID: @escaping () -> String = { UUID().uuidString }) {
@@ -64,10 +66,9 @@ public final class ScarecrowVoiceClient {
 
     public func load(recordingID: String, entryID: String, expectedRevision: Int,
                      expectedSourceSHA256: String, snapshotDigest: String) async throws -> ScarecrowVerifiedClip {
+        let clipID = try await beginClipRequest()
         confirmAvailable = false
         verifiedClip = nil
-        let clipID = makeRequestID()
-        activeClipRequestID = clipID
         do {
             let open: ScarecrowVoiceOpenPayload = try await request(
                 ScarecrowVoiceWire.openCommand, id: clipID,
@@ -75,27 +76,166 @@ public final class ScarecrowVoiceClient {
                     recordingID: recordingID, entryID: entryID, expectedRevision: expectedRevision,
                     expectedSourceSHA256: expectedSourceSHA256, snapshotDigest: snapshotDigest))
             let clip = try await pull(open, clipID: clipID, snapshotDigest: snapshotDigest)
+            guard activeClipRequestID == clipID else {
+                throw ScarecrowVoiceClipError.cancelled
+            }
             verifiedClip = clip
-            confirmAvailable = true
+            guard await sendCancel(clipID) else {
+                throw ScarecrowVoiceClipError.unavailable("voice clip transport could not be released")
+            }
+            guard activeClipRequestID == clipID else {
+                throw ScarecrowVoiceClipError.cancelled
+            }
             activeClipRequestID = nil
+            confirmAvailable = true
             return clip
         } catch {
-            confirmAvailable = false
-            verifiedClip = nil
             let stillActive = activeClipRequestID == clipID
+            if stillActive {
+                confirmAvailable = false
+                verifiedClip = nil
+                activeClipRequestID = nil
+                await enqueueCancel(clipID).value
+            }
+            throw (error is CancellationError) ? ScarecrowVoiceClipError.cancelled : error
+        }
+    }
+
+    /// Reference-bound clip loader: sends person_id and reference_id, verifying full PCM page proof.
+    public func loadReferenceClip(personID: String, referenceID: String) async throws -> ScarecrowVerifiedClip {
+        try await loadReferenceResponse(
+            personID: personID,
+            referenceID: referenceID,
+            requireManagedEcho: false
+        ).clip
+    }
+
+    /// Returns a verified reference clip and a permit tied to the server's full manifest.
+    public func loadManagedReferenceClip(
+        personID: String,
+        referenceID: String
+    ) async throws -> ScarecrowManagedVerifiedClip {
+        let response = try await loadReferenceResponse(
+            personID: personID,
+            referenceID: referenceID,
+            requireManagedEcho: true
+        )
+        let manifest = response.open.manifest
+        let permit = ScarecrowManagedClipPermit(
+            personID: personID,
+            referenceID: referenceID,
+            clipRequestID: response.clip.clipRequestID,
+            manifestID: response.open.manifestID,
+            sourceDigest: manifest.sourceDigest,
+            snapshotDigest: manifest.snapshotDigest,
+            requestDigest: manifest.requestDigest,
+            pcmDigest: response.clip.sha256
+        )
+        guard permit.authorizes(
+            response.clip,
+            personID: personID,
+            referenceID: referenceID
+        ) else {
+            throw ScarecrowVoiceClipError.pageRejected("managed reference proof is invalid")
+        }
+        guard activeClipRequestID == nil, verifiedClip == response.clip else {
+            throw ScarecrowVoiceClipError.cancelled
+        }
+        return ScarecrowManagedVerifiedClip(clip: response.clip, permit: permit)
+    }
+
+    private func loadReferenceResponse(
+        personID: String,
+        referenceID: String,
+        requireManagedEcho: Bool
+    ) async throws -> (clip: ScarecrowVerifiedClip, open: ScarecrowVoiceOpenPayload) {
+        let clipID = try await beginClipRequest()
+        confirmAvailable = false
+        verifiedClip = nil
+        do {
+            let open: ScarecrowVoiceOpenPayload = try await request(
+                ScarecrowVoiceWire.openCommand, id: clipID,
+                payload: ScarecrowVoiceWire.referenceOpenPayload(personID: personID, referenceID: referenceID))
+            if requireManagedEcho {
+                guard open.personID == personID, open.referenceID == referenceID else {
+                    throw ScarecrowVoiceClipError.pageRejected("reference response does not match request")
+                }
+            }
+            let clip = try await pull(open, clipID: clipID, snapshotDigest: open.manifest.snapshotDigest)
+            guard activeClipRequestID == clipID else {
+                throw ScarecrowVoiceClipError.cancelled
+            }
+            verifiedClip = clip
+            guard await sendCancel(clipID) else {
+                throw ScarecrowVoiceClipError.unavailable("voice clip transport could not be released")
+            }
+            guard activeClipRequestID == clipID else {
+                throw ScarecrowVoiceClipError.cancelled
+            }
             activeClipRequestID = nil
-            if stillActive { await sendCancel(clipID) }
+            confirmAvailable = true
+            return (clip, open)
+        } catch {
+            let stillActive = activeClipRequestID == clipID
+            if stillActive {
+                confirmAvailable = false
+                verifiedClip = nil
+                activeClipRequestID = nil
+                await enqueueCancel(clipID).value
+            }
             throw (error is CancellationError) ? ScarecrowVoiceClipError.cancelled : error
         }
     }
 
     /// Best-effort backend cancel of the active clip; the local state is cleared first.
     public func cancel() async {
-        guard let id = activeClipRequestID else { return }
+        if let id = clearActiveClip() {
+            await enqueueCancel(id).value
+        }
+    }
+
+    /// Immediately invalidates the current clip so a late page cannot be played.
+    @discardableResult
+    public func cancelActiveClip() -> String? {
+        let id = clearActiveClip()
+        if let id {
+            _ = enqueueCancel(id)
+        }
+        return id
+    }
+
+    private func beginClipRequest() async throws -> String {
+        while let cleanup = clipCleanupTask {
+            await cleanup.value
+        }
+        guard activeClipRequestID == nil else {
+            throw ScarecrowVoiceClipError.unavailable("another voice clip request is still active")
+        }
+        let id = makeRequestID()
+        activeClipRequestID = id
+        return id
+    }
+
+    private func enqueueCancel(_ clipID: String) -> Task<Void, Never> {
+        clipCleanupGeneration &+= 1
+        let generation = clipCleanupGeneration
+        let previous = clipCleanupTask
+        let task = Task { @MainActor [weak self] in
+            await previous?.value
+            await self?.sendCancel(clipID)
+            guard let self, self.clipCleanupGeneration == generation else { return }
+            self.clipCleanupTask = nil
+        }
+        clipCleanupTask = task
+        return task
+    }
+
+    private func clearActiveClip() -> String? {
+        let id = activeClipRequestID
         activeClipRequestID = nil
         confirmAvailable = false
         verifiedClip = nil
-        await sendCancel(id)
+        return id
     }
 
     // MARK: - Isolated inference jobs and pending references
@@ -150,10 +290,15 @@ public final class ScarecrowVoiceClient {
         return try await task.value
     }
 
-    private func sendCancel(_ clipID: String) async {
-        let _: ScarecrowVoiceCancelPayload? = try? await request(
-            ScarecrowVoiceWire.cancelCommand, id: makeRequestID(),
-            payload: ScarecrowVoiceWire.cancelPayload(clipRequestID: clipID))
+    private func sendCancel(_ clipID: String) async -> Bool {
+        guard let response: ScarecrowVoiceCancelPayload = try? await request(
+            ScarecrowVoiceWire.cancelCommand,
+            id: makeRequestID(),
+            payload: ScarecrowVoiceWire.cancelPayload(clipRequestID: clipID)
+        ) else {
+            return false
+        }
+        return response.clipRequestID == clipID && response.cancelled
     }
 
     private func pull(_ open: ScarecrowVoiceOpenPayload, clipID: String,
@@ -241,8 +386,13 @@ public final class ScarecrowVoiceClient {
         return data
     }
 
-    func request<T: Decodable>(_ name: String, id: String, payload: [String: Any]) async throws -> T {
-        let response = try await send(name, id: id, payload: payload)
+    func request<T: Decodable>(
+        _ name: String,
+        id: String,
+        payload: [String: Any],
+        timeout: TimeInterval? = nil
+    ) async throws -> T {
+        let response = try await send(name, id: id, payload: payload, timeout: timeout)
         guard response.requestID == id, response.command == name else {
             throw ScarecrowVoiceClipError.pageRejected("response does not match request")
         }
@@ -257,11 +407,21 @@ public final class ScarecrowVoiceClient {
     }
 
     /// One bounded request: the deadline cancels the in-flight transport call.
-    private func send(_ name: String, id: String, payload: [String: Any]) async throws -> ScarecrowRecordingDocumentResponse {
+    private func send(
+        _ name: String,
+        id: String,
+        payload: [String: Any],
+        timeout: TimeInterval? = nil
+    ) async throws -> ScarecrowRecordingDocumentResponse {
         let transport = self.transport
-        let deadline = self.deadline
+        let deadline = min(600, max(0.01, timeout ?? self.deadline))
         let work = Task { @MainActor in
-            try await transport.sendDocumentCommand(name: name, payload: payload, requestID: id)
+            try await transport.sendDocumentCommand(
+                name: name,
+                payload: payload,
+                requestID: id,
+                timeout: deadline
+            )
         }
         let timedOut = TimedOutFlag()
         let timer = Task { @MainActor in

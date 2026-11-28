@@ -38,6 +38,7 @@ from scarecrow.voice_inference_supervisor import (
 )
 from scarecrow.voice_reference_store import ReferenceError, VoiceReferenceStore
 
+from .managed_voice import manage_managed_voice
 from .people_management import PEOPLE_ACTIONS, manage_people
 from .voice_management import MANAGE_ACTIONS, manage_reference
 from .voices import SyntheticSourceSpan, _artifact_digest, _sha
@@ -80,6 +81,9 @@ class RuntimeVoiceInferenceMixin:
         with self._vi_lock:
             sup, self._vi_supervisor = self._vi_supervisor, None
             self._vi_sources.clear()
+        enrollment = getattr(self, "_managed_voice_enrollment", None)
+        if enrollment is not None:
+            enrollment.invalidate()
         if sup is not None:
             sup.stop()
 
@@ -181,6 +185,12 @@ class RuntimeVoiceInferenceMixin:
     def _vi_reference(self, command) -> dict:
         payload = command.payload
         action = payload.get("action")
+        if isinstance(action, str) and action.startswith("managed_"):
+            if not self._vi_voices_enabled:
+                raise RuntimeCommandError(
+                    RuntimeErrorCode.UNAVAILABLE, "Voices is disabled"
+                )
+            return manage_managed_voice(self, payload)
         if isinstance(action, str) and action in PEOPLE_ACTIONS:
             return manage_people(
                 self.document_store.recordings_root,
@@ -286,7 +296,7 @@ class RuntimeVoiceInferenceMixin:
     def dispatch_voice_inference_operation(
         self, command, *, deadline=None, on_complete=None
     ) -> OperationHandle:
-        """Submit runs off-loop (source IO); every other command answers inline."""
+        """Keep source and library I/O off the capture command reader."""
         now = time.monotonic()
         token = OperationToken(
             command.request_id, 0, OperationKind.COMMAND, now, now + 30.0
@@ -321,7 +331,16 @@ class RuntimeVoiceInferenceMixin:
 
                     log.exception("voice inference completion callback failed")
 
-        if command.name is not CommandName.VOICE_INFERENCE_SUBMIT:
+        action = command.payload.get("action")
+        managed_request = (
+            command.name is CommandName.RECORDING_VOICE_REFERENCE
+            and isinstance(action, str)
+            and action.startswith("managed_")
+        )
+        if (
+            command.name is not CommandName.VOICE_INFERENCE_SUBMIT
+            and not managed_request
+        ):
             finish(self._vi_response(command))
             return OperationHandle(token, future)
         try:

@@ -7,6 +7,7 @@ import threading
 from collections import OrderedDict
 from collections.abc import Sequence
 from dataclasses import dataclass
+from functools import wraps
 from pathlib import Path
 
 from .speaker_identities import get_identity_store
@@ -14,6 +15,21 @@ from .speaker_identities import get_identity_store
 _CATALOG_CACHE_LIMIT = 16
 _catalog_cache_lock = threading.RLock()
 _catalog_cache: OrderedDict[Path, tuple[tuple, dict]] = OrderedDict()
+
+
+def _guard_catalog(method):
+    """Keep cache lookup and refresh inside the lifecycle recovery gate."""
+
+    @wraps(method)
+    def wrapper(recordings_root, *args, **kwargs):
+        if recordings_root is None:
+            return method(recordings_root, *args, **kwargs)
+        from scarecrow.voice_reference_lifecycle_storage import store_guard
+
+        with store_guard(recordings_root):
+            return method(recordings_root, *args, **kwargs)
+
+    return wrapper
 
 
 @dataclass(frozen=True)
@@ -28,6 +44,7 @@ class ProjectedMatch:
     source: str = "known_speakers"
 
 
+@_guard_catalog
 def load_identity_catalog(recordings_root: Path | str | None) -> dict:
     """Reuse a fresh catalog until a library or identity file changes."""
     if recordings_root is None:

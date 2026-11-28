@@ -162,7 +162,7 @@ uv run --with textual python scripts/live_caption_prototype.py
 
 ### 2.0 output compatibility
 
-CLI/package **4.1.0** (tag `v4.1.0`, released 2026-11-20) identifies the repository release. The current Mac app version is **0.9.0**. iOS is
+CLI/package **4.1.0** (tag `v4.1.0`, released 2026-11-20) identifies the repository release. The current Mac app version is **0.10.0**. iOS is
 **0.4.1** and its native build number is **5**. Canonical Mac install builds
 reserve monotonically increasing integer build numbers (`CURRENT_PROJECT_VERSION`,
 consuming the number on each build attempt) with persistent state in `.build/mac_build_number`. Install from the canonical
@@ -438,10 +438,9 @@ A recording can be linked to earlier recordings it continues (the same people, t
 
 ### Voice fingerprint library (recurring callers)
 
-See [Voice reference management](docs/voice-reference-management.md) for the
-current enrollment procedure, duration/provenance distinctions, validation limits
-and planned native management tools. External labeling tools do not automatically
-synchronize with Scarecrow; adding reference embeddings does not train the model.
+Open **Settings > Voices > People** to review the references for a saved speaker.
+For corrected-speech enrollment, playback, removal, and the limits of held-out
+validation, see [Voice reference management](docs/voice-reference-management.md).
 
 Scarecrow can build a persistent library of voice samples so a confirmed speaker in session N is auto-suggested by name in session N+1's review prompt. The library is entirely optional: if the file is absent, live behavior is unchanged.
 

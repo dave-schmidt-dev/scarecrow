@@ -6,6 +6,7 @@ This is library-only infrastructure. No canonical assignment producer is assumed
 from __future__ import annotations
 
 import copy
+import functools
 import math
 from dataclasses import asdict, dataclass
 from uuid import NAMESPACE_URL, uuid4, uuid5
@@ -14,7 +15,12 @@ import numpy as np
 
 from scarecrow.recording_document_projection import reference_quarantined
 
-from .primitives import EMBEDDING_DIM, SampleMeta, _normalize
+from .primitives import (
+    EMBEDDING_DIM,
+    EMBEDDING_MODEL_ID,
+    SampleMeta,
+    _normalize,
+)
 
 COMPATIBILITY_FIELDS = (
     "model_id",
@@ -114,6 +120,33 @@ def qualified(reference: dict) -> bool:
     )
 
 
+def _fresh_library_read(method):
+    """Refresh preloaded v2 objects after a guarded lifecycle change."""
+
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        from scarecrow.voice_reference_lifecycle_storage import store_guard
+
+        from .persistence import read_library_data
+
+        with store_guard(self._path.parent):
+            current = read_library_data(self._path)
+            if current == self._loaded_data:
+                target = self
+            else:
+                from .core import SpeakerLibrary
+
+                target = SpeakerLibrary._load_unlocked(
+                    self._path,
+                    current_model=getattr(
+                        self, "_current_model_id", EMBEDDING_MODEL_ID
+                    ),
+                )
+            return method(target, *args, **kwargs)
+
+    return wrapper
+
+
 class IdentityMixin:
     """Identity operations over the sole library's schema-2 storage."""
 
@@ -127,6 +160,7 @@ class IdentityMixin:
         if self._schema_version != 2:
             raise ValueError("explicit schema-2 migration required")
 
+    @_fresh_library_read
     def resolve_identity(self, name_or_id: str) -> str:
         """Resolve a stable ID or unique current name, with explicit ambiguity."""
         self._require_v2()
@@ -174,6 +208,7 @@ class IdentityMixin:
             identity["name_history"].append(name)
         return key
 
+    @_fresh_library_read
     def reference(self, reference_id: str) -> dict:
         """Return a detached evidence record; edits cannot change frozen fields."""
         self._require_v2()
@@ -281,6 +316,7 @@ class IdentityMixin:
         self._references[rid] = ref
         return rid
 
+    @_fresh_library_read
     def match_references(
         self,
         embedding: np.ndarray,

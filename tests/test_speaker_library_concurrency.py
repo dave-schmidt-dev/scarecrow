@@ -21,6 +21,7 @@ import threading
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 from scarecrow.speaker_library import (
     DEFAULT_T_HIGH,
@@ -31,6 +32,7 @@ from scarecrow.speaker_library import (
     SampleMeta,
     SpeakerLibrary,
 )
+from scarecrow.speaker_library.persistence import LibraryUnavailableError
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -59,19 +61,8 @@ def _meta(session: str) -> SampleMeta:
 # ---------------------------------------------------------------------------
 
 
-def test_naive_load_mutate_save_loses_a_sample(tmp_path: Path) -> None:
-    """Characterizes the exact bug ``commit()`` fixes.
-
-    Two callers each do the OLD pattern -- ``load()`` early, mutate the
-    in-memory copy, ``save()`` late -- against the SAME starting snapshot.
-    The second ``save()`` clobbers the first admission because it was never
-    told about it.
-
-    Production callers no longer use this pattern (see Task 3.1 caller
-    refactors); this test exists purely to pin the failure mode so the
-    regression is documented and so ``test_concurrent_commit_*`` below has a
-    contrasting baseline to prove it actually fixes something.
-    """
+def test_stale_save_preserves_the_first_admission(tmp_path: Path) -> None:
+    """A caller that loaded before another save cannot replace its sample."""
     lib_path = tmp_path / "known_speakers.json"
     SpeakerLibrary.load(lib_path).save()  # materialize an empty library file
 
@@ -86,17 +77,11 @@ def test_naive_load_mutate_save_loses_a_sample(tmp_path: Path) -> None:
 
     result_b = committer_b.admit("Alice", _vec(2), _meta("session-b"))
     assert result_b.ok
-    committer_b.save()  # last writer wins -- clobbers committer_a's sample
+    with pytest.raises(LibraryUnavailableError, match="stale v1 snapshot"):
+        committer_b.save()
 
     final = SpeakerLibrary.load(lib_path)
-    sample_ids = {s["sample_id"] for s in final._speakers.get("Alice", [])}
-
-    assert sample_ids == {result_b.sample_id}, (
-        "expected the naive load-mutate-save pattern to lose committer_a's "
-        f"sample (got {sample_ids!r}) -- if this assertion fails, the "
-        "fixture no longer reproduces the bug commit() was written to fix"
-    )
-    assert result_a.sample_id not in sample_ids
+    assert {s["sample_id"] for s in final._speakers["Alice"]} == {result_a.sample_id}
 
 
 def test_concurrent_commit_both_admissions_survive(tmp_path: Path) -> None:
@@ -508,19 +493,8 @@ def test_rebuild_does_not_lose_concurrent_admit(tmp_path: Path, monkeypatch) -> 
     )
 
 
-def test_rebuild_naive_loses_concurrent_admit(tmp_path: Path) -> None:
-    """Control: characterizes the exact bug the rebuild lock span fixes.
-
-    A "naive" rebuild -- scan, build a fresh in-memory library, ``save()`` --
-    with NO locking around the span. A concurrent ``commit()`` for a
-    different speaker lands in the gap between the naive rebuild's (implicit)
-    scan and its final unconditional overwrite, and is silently discarded.
-
-    Mirrors ``test_naive_load_mutate_save_loses_a_sample``'s style: a
-    deterministic, non-threaded reproduction of the failure mode, so
-    ``test_rebuild_does_not_lose_concurrent_admit`` has a contrasting
-    baseline proving the lock span actually fixes something.
-    """
+def test_unlocked_rebuild_preserves_concurrent_admission(tmp_path: Path) -> None:
+    """A library built from scratch cannot replace a newly committed sample."""
     lib_path = tmp_path / "known_speakers.json"
     SpeakerLibrary.load(lib_path).save()
 
@@ -543,13 +517,11 @@ def test_rebuild_naive_loses_concurrent_admit(tmp_path: Path) -> None:
     )
     assert concurrent_result.ok
 
-    # The naive rebuild's unconditional, unlocked save() clobbers it.
-    naive_new_library.save()
+    with pytest.raises(LibraryUnavailableError, match="stale v1 snapshot"):
+        naive_new_library.save()
 
     final = SpeakerLibrary.load(lib_path)
-    assert "Alice" in final._speakers
-    assert "Bob" not in final._speakers, (
-        "expected the naive unlocked rebuild to clobber the concurrent "
-        "admission -- if this assertion fails, the fixture no longer "
-        "reproduces the bug the rebuild lock span was written to fix"
-    )
+    assert "Alice" not in final._speakers
+    assert {s["sample_id"] for s in final._speakers["Bob"]} == {
+        concurrent_result.sample_id
+    }

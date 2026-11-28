@@ -506,3 +506,70 @@ class TestManagementVerbs:
             f"Expected {_CURRENT_MODEL!r}, got {data['embedding_model']!r}"
         )
         assert "Dave" in data["speakers"]
+
+    @pytest.mark.parametrize("layout", ["merged", "duplicate_names"])
+    def test_rebuild_refuses_ambiguous_grouped_ownership_without_replacing_library(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture, layout: str
+    ) -> None:
+        """Ownership ambiguity stops the replacement before any file write."""
+        import scarecrow.speaker_bootstrap as sb
+        from scarecrow.speaker_identities import get_identity_store
+
+        library_path = tmp_path / "known_speakers.json"
+        _seed_library(tmp_path, {"Alice": 1, "Bob": 1})
+        identities = get_identity_store(tmp_path)
+        if layout == "merged":
+            identities.create_person(
+                "Combined",
+                members=[
+                    {"member_id": "Alice"},
+                    {"member_id": "Bob"},
+                ],
+            )
+        else:
+            identities.create_person("Combined", members=[{"member_id": "Alice"}])
+            identities.create_person("Combined", members=[{"member_id": "Bob"}])
+
+        before = library_path.read_bytes()
+        session = tmp_path / "2026-05-05_10-00-00"
+        session.mkdir()
+        _write_rebuild_fixture(session, "Combined", n_clusters=1, duration_s=10.0)
+
+        code = sb._cmd_rebuild(["--recordings-dir", str(tmp_path)])
+
+        assert code == 1
+        assert "ownership" in capsys.readouterr().err.lower()
+        assert library_path.read_bytes() == before
+
+    def test_rebuild_after_forget_does_not_restore_historical_labels(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture
+    ) -> None:
+        """Private lifecycle history prevents rebuild from reviving old labels."""
+        import scarecrow.speaker_bootstrap as sb
+        from scarecrow.speaker_identities import get_identity_store
+        from scarecrow.voice_reference_lifecycle import ReferenceLifecycle
+
+        library_path = tmp_path / "known_speakers.json"
+        _seed_library(tmp_path, {"Forgotten": 1})
+        person_id = get_identity_store(tmp_path).create_person(
+            "Forgotten", members=[{"member_id": "Forgotten"}]
+        )
+        lifecycle = ReferenceLifecycle(tmp_path)
+        preview = lifecycle.preview(person_id, "forget")
+        lifecycle.apply(
+            person_id,
+            "forget",
+            preview["preview_digest"],
+            confirmed=True,
+        )
+        after_forget = library_path.read_bytes()
+
+        session = tmp_path / "2026-05-06_10-00-00"
+        session.mkdir()
+        _write_rebuild_fixture(session, "Forgotten", n_clusters=1, duration_s=10.0)
+
+        code = sb._cmd_rebuild(["--recordings-dir", str(tmp_path)])
+
+        assert code == 1
+        assert "managed voice-reference history" in capsys.readouterr().err.lower()
+        assert library_path.read_bytes() == after_forget

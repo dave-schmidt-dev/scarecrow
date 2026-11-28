@@ -13,10 +13,20 @@ from scarecrow.speaker_library import (
     _library_lock,
 )
 from scarecrow.speaker_library.persistence import LibraryUnavailableError
+from scarecrow.voice_reference_lifecycle_storage import read_state, store_guard
 
 from . import calibration_collect
 from .sidecars import _load_diar_sidecar
 from .usage import _USAGE
+
+_OWNERSHIP_REFUSALS = frozenset(
+    {
+        "ambiguous_person_name",
+        "ambiguous_grouped_member",
+        "no_eligible_person_member",
+        "unknown_person_member",
+    }
+)
 
 # ---------------------------------------------------------------------------
 # _cmd_rebuild
@@ -28,8 +38,9 @@ def _cmd_rebuild(argv: list[str]) -> int:
 
     Regenerates the voice fingerprint library from on-disk labeled embeddings
     (``speakers_segments.json`` + embeddings sidecars, with flat
-    ``speakers.json`` fallback per CR-2).  Used after a model-mismatch
-    invalidation or as a defensive way to reproduce the library from scratch.
+    ``speakers.json`` fallback per CR-2). Used for legacy maintenance after a
+    model-mismatch invalidation. It refuses after managed voice-reference
+    history so deleted or forgotten samples cannot be restored from old labels.
 
     Args:
         argv: Arguments after ``rebuild``.
@@ -71,6 +82,25 @@ def _cmd_rebuild(argv: list[str]) -> int:
     lock_cm = contextlib.nullcontext() if dry_run else _library_lock(library_path)
 
     with lock_cm:
+        # A source-side rebuild could re-import intentionally removed or
+        # forgotten samples, or discard exact samples with no legacy sidecar.
+        # Revision history remains after Forget as a small suppression marker.
+        with store_guard(recordings_dir):
+            lifecycle_state = read_state(recordings_dir)
+        if (
+            lifecycle_state["revision"] > 0
+            or lifecycle_state["references"]
+            or lifecycle_state["deleted_people"]
+            or lifecycle_state["undo"]
+        ):
+            print(
+                "  Rebuild refused: managed voice-reference history exists. "
+                "A legacy rebuild could restore removed samples or drop exact "
+                "references; manage them in People settings instead.",
+                file=sys.stderr,
+            )
+            return 1
+
         existing = SpeakerLibrary.load(library_path, current_model=EMBEDDING_MODEL_ID)
         if not existing.available:
             print(
@@ -124,6 +154,10 @@ def _cmd_rebuild(argv: list[str]) -> int:
             speakers={},
             model_matches=True,
         )
+        # Rebuild is the explicit full-source replacement path. Bind that
+        # replacement to the snapshot read before the provenance scan so an
+        # unrelated/external file replacement during the scan is still refused.
+        new_library._loaded_data = existing._loaded_data
 
         n_candidates = len(labeled)
         n_admitted = 0
@@ -163,6 +197,14 @@ def _cmd_rebuild(argv: list[str]) -> int:
             result = new_library.admit(sample.name, sample.embedding, meta)
             if result.ok:
                 n_admitted += 1
+            elif result.reason in _OWNERSHIP_REFUSALS:
+                print(
+                    "  Rebuild refused: a labeled speaker has ambiguous or "
+                    "stale saved-person ownership. Resolve its member mapping "
+                    "in People settings before rebuilding.",
+                    file=sys.stderr,
+                )
+                return 1
             else:
                 n_rejected += 1
 

@@ -65,6 +65,12 @@ confirmed labels in older recordings remain attached to their sources. Undo afte
 relaunch must restore the original people without overwriting intervening edits.
 The runtime journey is covered in `tests/test_saved_people_release_journey.py`.
 
+A corrected passage can become a managed voice reference only when the user
+links it to a saved person and the runtime verifies its recording, channel and
+exact audio span. Validation uses separately identified held-out recordings.
+Removing or forgetting library evidence preserves the original recording and
+its confirmed transcript labels. Recoverable evidence stays outside matching.
+
 Automatic mid-line splits require at least 3 seconds of PCM and valid, finite,
 in-range, ordered, non-overlapping STT word spans. Invalid geometry abstains.
 Human assignments and split/unsplit decisions retain precedence. Turns at or

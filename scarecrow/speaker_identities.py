@@ -48,7 +48,9 @@ def _locked(method):
 
     @functools.wraps(method)
     def wrapper(self: SpeakerIdentityStore, *args, **kwargs):
-        with self._thread_lock:
+        from scarecrow.voice_reference_lifecycle_storage import store_guard
+
+        with store_guard(self.recordings_root, create=True), self._thread_lock:
             if self._depth > 0:
                 return method(self, *args, **kwargs)
             self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -71,7 +73,9 @@ def _read_locked(method):
 
     @functools.wraps(method)
     def wrapper(self: SpeakerIdentityStore, *args, **kwargs):
-        with self._thread_lock:
+        from scarecrow.voice_reference_lifecycle_storage import store_guard
+
+        with store_guard(self.recordings_root), self._thread_lock:
             if self._depth == 0:
                 self._load()
             return method(self, *args, **kwargs)
@@ -98,9 +102,10 @@ def _source_transaction_locked(method):
     @functools.wraps(method)
     def wrapper(self: SpeakerIdentityStore, *args, **kwargs):
         from scarecrow.speaker_library.primitives import _library_lock
+        from scarecrow.voice_reference_lifecycle_storage import store_guard
 
         root = self.recordings_root
-        with ExitStack() as locks:
+        with store_guard(root, create=True), ExitStack() as locks:
             locks.enter_context(_library_lock(root / "known_speakers.json"))
             locks.enter_context(_exclusive_lock(root / "voice_references.json.lock"))
             return identity_locked(self, *args, **kwargs)
@@ -119,7 +124,10 @@ class SpeakerIdentityStore:
         self._revision = 0
         self._people: dict[str, Person] = {}
         self._undo: dict | None = None
-        self._load()
+        from scarecrow.voice_reference_lifecycle_storage import store_guard
+
+        with store_guard(self.recordings_root):
+            self._load()
 
     def _load(self) -> None:
         self._people = {}
@@ -504,6 +512,14 @@ class SpeakerIdentityStore:
                 self._undo["invalidated"] = (
                     "preferred name changed since merge; undo invalidated"
                 )
+            elif (
+                aliases is not None
+                and Person._clean_aliases(aliases, person.preferred_name)
+                != person.aliases
+            ):
+                self._undo["invalidated"] = (
+                    "aliases changed since merge; undo invalidated"
+                )
 
         if preferred_name is not None:
             new_name = validate_bounded_text(preferred_name, "preferred_name")
@@ -648,7 +664,9 @@ class SpeakerIdentityStore:
         if undo_revision != merged_revision:
             raise StaleRevisionError("undo token does not match the merge")
         if not self._undo_is_eligible():
-            raise UndoInvalidatedError("identity data changed since merge")
+            raise UndoInvalidatedError(
+                self._undo.get("invalidated") or "identity data changed since merge"
+            )
 
         orig_1 = Person.from_dict(self._undo["original_person_1"])
         orig_2 = Person.from_dict(self._undo["original_person_2"])

@@ -10,6 +10,37 @@ from tests._voice_inference_support import make_pcm, make_pin
 OPERATION_DEADLINE_S = 0.25
 
 
+def test_managed_preview_keeps_command_reader_available(tmp_path, monkeypatch):
+    from scarecrow.native_runtime import RuntimeCoordinator
+    from scarecrow.runtime_protocol import CommandName, RuntimeCommand
+
+    runtime = RuntimeCoordinator(recordings_root=tmp_path)
+    entered, release = threading.Event(), threading.Event()
+
+    def wait_for_audio(command):
+        entered.set()
+        assert release.wait(3)
+        return {"can_apply": False}
+
+    monkeypatch.setattr(runtime, "_vi_reference", wait_for_audio)
+    try:
+        handle = runtime.dispatch_operation(
+            RuntimeCommand(
+                CommandName.RECORDING_VOICE_REFERENCE,
+                "preview",
+                {"action": "managed_enrollment_preview"},
+            )
+        )
+        assert entered.wait(1)
+        assert not handle.done
+        assert _send(runtime, "voice_inference_status", {}).ok
+        release.set()
+        assert handle.wait(2).response.ok
+    finally:
+        release.set()
+        runtime.shutdown()
+
+
 def test_status_cancel_and_stop_respond_during_slow_worker(monkeypatch):
     monkeypatch.setenv("HF_HUB_OFFLINE", "0")
     sup = VoiceInferenceSupervisor(make_pin(delay_s=20), job_deadline_s=30)

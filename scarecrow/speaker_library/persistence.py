@@ -196,6 +196,18 @@ class PersistenceMixin:
         Returns:
             Populated :class:`SpeakerLibrary` instance.
         """
+        from scarecrow.voice_reference_lifecycle_storage import store_guard
+
+        with store_guard(path.parent):
+            return cls._load_unlocked(path, current_model=current_model)
+
+    @classmethod
+    def _load_unlocked(
+        cls,
+        path: Path,
+        current_model: str = EMBEDDING_MODEL_ID,
+    ) -> SpeakerLibrary:
+        """Load only while the lifecycle coordinator already guards the read."""
         library = cls(
             path=path,
             embedding_model=current_model,
@@ -204,6 +216,7 @@ class PersistenceMixin:
             speakers={},
             model_matches=True,
         )
+        library._current_model_id = current_model
         try:
             data = read_library_data(path)
         except LibraryUnavailableError as exc:
@@ -286,6 +299,8 @@ class PersistenceMixin:
         existing = self._validated_target()
         if existing is not None and existing["version"] != 1:
             raise LibraryUnavailableError("v1 writer cannot replace schema 2")
+        if existing != self._loaded_data:
+            raise LibraryUnavailableError("stale v1 snapshot; use commit")
         data: dict = {
             "version": SCHEMA_VERSION,
             "embedding_model": self._embedding_model,
@@ -294,6 +309,7 @@ class PersistenceMixin:
         }
         validate_library_data(data)
         if existing == data:
+            self._loaded_data = copy.deepcopy(data)
             return
         serialized = json.dumps(data, indent=2, allow_nan=False)
         if len(serialized.encode("utf-8")) > MAX_LIBRARY_BYTES:
@@ -314,6 +330,7 @@ class PersistenceMixin:
         atomic_write_bytes(
             self._path, serialized.encode("utf-8"), mode=0o600, publish=recheck
         )
+        self._loaded_data = copy.deepcopy(data)
         log.debug(
             "SpeakerLibrary: saved %d speaker(s) to %s", len(self._speakers), self._path
         )

@@ -180,12 +180,13 @@ def _library_lock(library_path: Path) -> Iterator[None]:
     Yields:
         Nothing -- used purely for its ``with`` block scoping.
     """
-    lock_path = library_path.parent / (library_path.name + ".lock")
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    from scarecrow.voice_reference_lifecycle_storage import store_guard
 
-    with open(lock_path, "a+") as lock_fh:
-        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+    lock_path = library_path.parent / (library_path.name + ".lock")
+    with store_guard(library_path.parent, create=True):  # noqa: SIM117
+        with open(lock_path, "a+") as lock_fh:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)

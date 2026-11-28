@@ -90,7 +90,9 @@ def _locked(method):
 
     @functools.wraps(method)
     def wrapper(self, *args, **kwargs):
-        with self._thread_lock:
+        from scarecrow.voice_reference_lifecycle_storage import store_guard
+
+        with store_guard(self.path.parent, create=True), self._thread_lock:
             if self._depth:  # re-entrant call from another locked method
                 return method(self, *args, **kwargs)
             self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -107,6 +109,26 @@ def _locked(method):
     return wrapper
 
 
+def _read_locked(method):
+    """Read a current snapshot under the lifecycle recovery gate."""
+
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        from scarecrow.voice_reference_lifecycle_storage import store_guard
+
+        with store_guard(self.path.parent), self._thread_lock:
+            if self._depth:
+                return method(self, *args, **kwargs)
+            self._load()
+            self._depth += 1
+            try:
+                return method(self, *args, **kwargs)
+            finally:
+                self._depth -= 1
+
+    return wrapper
+
+
 class VoiceReferenceStore:
     """JSON-backed store; every mutation is an atomic whole-file replace."""
 
@@ -114,7 +136,10 @@ class VoiceReferenceStore:
         self.path = Path(path)
         self._thread_lock = threading.RLock()
         self._depth = 0
-        self._load()
+        from scarecrow.voice_reference_lifecycle_storage import store_guard
+
+        with store_guard(self.path.parent):
+            self._load()
 
     def _load(self) -> None:
         self._data = self._empty()
@@ -144,6 +169,7 @@ class VoiceReferenceStore:
         )
 
     # -- names and pending references -------------------------------------
+    @_read_locked
     def names(self) -> dict[str, str]:
         """Return label -> display name."""
         return dict(self._data["names"])
@@ -190,11 +216,13 @@ class VoiceReferenceStore:
         self._save()
         return Admission("pending", "created", True, True)
 
+    @_read_locked
     def reference(self, label: str) -> dict | None:
         """Return a copy of the stored reference record."""
         ref = self._data["references"].get(label)
         return json.loads(json.dumps(ref)) if ref else None
 
+    @_read_locked
     def summary(self) -> dict[str, dict]:
         """Label -> name/state/provenance, without vectors."""
         return {
@@ -206,6 +234,7 @@ class VoiceReferenceStore:
             for label, ref in self._data["references"].items()
         }
 
+    @_read_locked
     def pending_count(self, label: str | None = None) -> int:
         """Number of pending references (optionally for one label)."""
         return sum(
@@ -237,6 +266,7 @@ class VoiceReferenceStore:
         stored["calibration_receipt"] = expected.calibration_receipt
         self._save()
 
+    @_read_locked
     def matchable(self, query: ExcerptProvenance) -> dict[str, tuple[float, ...]]:
         """Active references on the query's exact route and calibration receipt."""
         if not query.calibration_receipt:
@@ -253,6 +283,7 @@ class VoiceReferenceStore:
                 out[label] = tuple(ref["vector"])
         return out
 
+    @_read_locked
     def suggest_projected(self, query: ExcerptEmbedding) -> list[ProjectedMatch]:
         """Qualified suggestions projected onto enabled stable local people."""
         q = query.vector
@@ -289,16 +320,19 @@ class VoiceReferenceStore:
             catalog=catalog,
         )
 
+    @_read_locked
     def suggest(self, query: ExcerptEmbedding) -> list[tuple[str, float]]:
         """Cosine suggestions from qualified references, grouped by enabled people."""
         return [(match.name, match.score) for match in self.suggest_projected(query)]
 
     # -- management: identity, preference, removal, import -----------------
     @property
+    @_read_locked
     def revision(self) -> int:
         """Monotonic count of persisted mutations."""
         return self._data.get("revision", 0)
 
+    @_read_locked
     def remember_on(self) -> bool:
         """Remember preference; ON until the owner explicitly turns it OFF."""
         return self._data.get("prefs", {}).get("remember_on", True) is True
@@ -311,6 +345,7 @@ class VoiceReferenceStore:
         self._data.setdefault("prefs", {})["remember_on"] = value
         self._save()
 
+    @_read_locked
     def colors(self) -> dict[str, str]:
         """Label -> identity color (``#rrggbb``)."""
         return dict(self._data.get("colors", {}))
@@ -380,10 +415,12 @@ class VoiceReferenceStore:
         }
         self._save()
 
+    @_read_locked
     def removed(self) -> dict[str, dict]:
         """Removal tombstones (label -> metadata)."""
         return json.loads(json.dumps(self._data.get("removed", {})))
 
+    @_read_locked
     def import_preview(self, entries: list[dict]) -> dict:
         """Read-only plan for importing historical names (never references)."""
         if not isinstance(entries, list) or not 0 < len(entries) <= _MAX_IMPORT:

@@ -13,6 +13,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 
 ### Added
 
+- Mac 0.10.0 adds per-person voice reference management in Settings > Voices.
 - Plain-microphone debug logs show why a speech batch ended and how long it waited.
 
 - Mac Settings > Voices adds alias search, preferred speaker names, merge preview and undo, and per-person control of future suggestions.

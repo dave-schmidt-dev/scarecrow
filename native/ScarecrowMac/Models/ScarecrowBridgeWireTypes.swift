@@ -176,6 +176,7 @@ public protocol ScarecrowBridgeServing: AnyObject {
     func speakerRecall() async throws
     func subscribeDocumentEvents(_ handler: @escaping @Sendable (ScarecrowRecordingDocumentResponse) -> Void) -> ScarecrowBridgeCancellable
     func sendDocumentCommand(name: String, payload: [String: Any], requestID: String) async throws -> ScarecrowRecordingDocumentResponse
+    func sendDocumentCommand(name: String, payload: [String: Any], requestID: String, timeout: TimeInterval) async throws -> ScarecrowRecordingDocumentResponse
     func subscribeEnrichmentEvents(_ handler: @escaping @MainActor (ScarecrowEnrichmentTransportEvent) -> Void) -> ScarecrowBridgeCancellable
 }
 
@@ -201,6 +202,10 @@ public extension ScarecrowBridgeServing {
 
     func sendDocumentCommand(name: String, payload: [String: Any], requestID: String = UUID().uuidString) async throws -> ScarecrowRecordingDocumentResponse {
         throw ScarecrowBridgeClientError.unsupportedDocuments
+    }
+
+    func sendDocumentCommand(name: String, payload: [String: Any], requestID: String, timeout: TimeInterval) async throws -> ScarecrowRecordingDocumentResponse {
+        try await sendDocumentCommand(name: name, payload: payload, requestID: requestID)
     }
 }
 

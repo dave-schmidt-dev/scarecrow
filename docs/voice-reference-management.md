@@ -2,7 +2,7 @@
 
 Mac Settings > Voices includes People for managing preferred names and aliases,
 previewing and undoing profile merges, and controlling future suggestions.
-The remaining reference-management work is listed below.
+Select a person to review the evidence behind future suggestions.
 
 ## What is active
 
@@ -19,8 +19,9 @@ can also increase wrong-person matches, so count alone is not a quality measure.
 The per-person storage ceiling is 64 references. This is a resource bound, not an
 enrollment target. Legacy admission evicts the most redundant older reference
 only at that ceiling. Schema-2 exact-reference admission refuses when full.
-Writers must use `SpeakerLibrary.commit` to reload, mutate and atomically save
-under the library lock. Do not replace a newer library with a stale snapshot.
+Legacy library edits use `SpeakerLibrary.commit` to reload and save under the
+library lock. Managed edits use `ReferenceLifecycle` to coordinate the library,
+identity records and private recovery data. Both reject stale replacements.
 An older running backend must be refreshed before publishing a library that
 exceeds its previous five-reference limit.
 
@@ -55,7 +56,7 @@ notes that LM models can perform better on longer audio, for example over three
 seconds. It does not prescribe reference count or total enrollment duration.
 The earlier five- and ten-reference recommendations have no validated basis.
 
-## Current local enrollment procedure
+## Local maintenance imports
 
 MacWhisper labels and Scarecrow corrections can identify source excerpts. They
 do not automatically synchronize with the library. The imports performed so
@@ -93,21 +94,27 @@ in local ignored records. Do not publish voiceprints or sensitive call details
 in source documentation. Label Studio corrections remain useful evaluation
 data. No further manual labeling is required unless an ambiguity needs review.
 
-## Planned native management tools
+## Manage references in Mac Settings
 
-Scarecrow should own the complete workflow as one product:
+Open **Settings > Voices > People** and select the saved person. Check the
+individual references and their source information. An exact reference can play
+its verified segment when the original audio is available. A legacy cluster
+can show its recorded duration even when no exact clip can be played.
 
-1. People: deleting a profile and forgetting stored voice evidence remain planned.
-2. References: source recording, timestamp, exact duration, segment-only
-   playback, removal and clear distinction from legacy cluster references.
-3. Enrollment: use corrected Scarecrow speech with source preservation, quality
-   checks and overlap exclusions. Historical MacWhisper material remains a
-   maintenance reference. The planned product tools focus on managing speakers.
-4. Validation: separate test clips, conflicting-reference warnings and a
-   before/after preview before applying a library change.
-5. Coverage: actual reference evidence and gaps, without treating a storage
-   ceiling or collection target as proof of recognition quality.
+To add a reference, choose a corrected passage and confirm its saved speaker.
+Select separate recordings with corrected examples of that person and another
+speaker for validation. Compare the correct suggestions, wrong-person
+suggestions and rejections before and after the proposed addition. The preview
+explains conflicts and missing evidence. Older references retain the model
+name and vector size. Their exact checkpoint cannot be verified. The counts
+describe the selected test recordings. Apply only the preview you reviewed.
 
-Changes need canonical library ownership, reversible operations, provenance,
-automated coverage and an owner walkthrough. The local `TASKS.md` entry
-“Integrated voiceprint management” tracks this work for the next release.
+Preview the affected references before removing one or deleting a person.
+Undo restores recoverable evidence after reopening the app. Permanent forgetting
+discards that recovery data. These actions preserve the source recording and its
+historical transcript labels. Copies in independently maintained backups have
+their own retention policy.
+
+After a managed edit, the legacy `scarecrow speakers rebuild` command refuses
+to replace the library from diarization sidecars. Those sidecars can still
+contain a forgotten assignment and can lack the exact excerpts added in Settings.

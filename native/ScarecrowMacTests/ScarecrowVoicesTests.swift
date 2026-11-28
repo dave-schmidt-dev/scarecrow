@@ -26,6 +26,7 @@ final class VoicesBridge: ScarecrowBridgeServing {
     private var renameRelease: CheckedContinuation<Void, Never>?
     /// Serve a page shorter than the manifest says, so the clip can never verify.
     var truncatePages = false
+    private var activeClipRequestID: String?
     /// Answer import actions with a foreign schema to prove the client checks it.
     var importSchemaOverride: String?
     let pcm = Data((0..<160).flatMap { i in withUnsafeBytes(of: Float(i) / 160) { Array($0) } })
@@ -53,8 +54,17 @@ final class VoicesBridge: ScarecrowBridgeServing {
             .init(requestID: requestID, command: name, ok: false, state: "idle", errorCode: code, error: message)
         }
         if name == ScarecrowVoiceWire.openCommand, failOpen { return fail("document_validation", "pcm incomplete") }
-        if name == ScarecrowVoiceWire.openCommand { return ok(name, requestID, openBody(requestID, payload)) }
+        if name == ScarecrowVoiceWire.openCommand {
+            activeClipRequestID = requestID
+            return ok(name, requestID, openBody(requestID, payload))
+        }
         if name == ScarecrowVoiceWire.pageCommand { return ok(name, requestID, pageBody(payload)) }
+        if name == ScarecrowVoiceWire.cancelCommand {
+            let clipRequestID = payload["clip_request_id"] as? String ?? ""
+            let cancelled = activeClipRequestID == clipRequestID
+            if cancelled { activeClipRequestID = nil }
+            return ok(name, requestID, ["clip_request_id": clipRequestID, "cancelled": cancelled])
+        }
         guard name == ScarecrowVoiceWire.referenceCommand else { return fail("unavailable", "unsupported") }
         let action = payload["action"] as? String ?? ""
         let label = payload["label"] as? String ?? ""

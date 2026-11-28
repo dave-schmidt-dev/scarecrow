@@ -61,11 +61,14 @@ if result and os.environ.get("FAKE_DEFAULTS_LOG"):
         stream.write(json.dumps({"event": "xcodebuild-test"}) + "\\n")
 if result:
     pathlib.Path(result).mkdir(parents=True)
-    pathlib.Path(os.environ["FAKE_XCODE_RESULT_MARKER"]).write_text(
+    marker = pathlib.Path(os.environ["FAKE_XCODE_RESULT_MARKER"])
+    pending_marker = marker.with_suffix(f".{os.getpid()}.tmp")
+    pending_marker.write_text(
         json.dumps(
             {"result": result, "products": str(products) if products else None}
         )
     )
+    pending_marker.replace(marker)
 if os.environ.get("FAKE_XCODE_HOLD") == "1" and result:
     active = pathlib.Path(os.environ["FAKE_XCODE_ACTIVE"])
     try:

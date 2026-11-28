@@ -171,13 +171,40 @@ class SpeakerLibrary(PersistenceMixin, IdentityMixin, MatchMixin):
     def match(
         self, embedding: np.ndarray, *, corrected_origins: list[dict] | None = None
     ) -> list[Match]:
-        """Suppress identity suggestions for unavailable data, with a warning."""
-        if not self.available:
-            log.warning("SpeakerLibrary.match unavailable: %s", self.unavailable_reason)
-            return []
-        if self._schema_version == 2:
-            return []  # Legacy callers lack the tuple/config qualification contract.
-        return super().match(embedding, corrected_origins=corrected_origins)
+        """Match against a freshly recovered snapshot, including old instances."""
+        from scarecrow.voice_reference_lifecycle_storage import store_guard
+
+        from .persistence import read_library_data
+
+        with store_guard(self._path.parent):
+            target = self._fresh_for_read(read_library_data)
+            if not target.available:
+                log.warning(
+                    "SpeakerLibrary.match unavailable: %s", target.unavailable_reason
+                )
+                return []
+            if target._schema_version == 2:
+                # Legacy callers lack the tuple/config qualification contract.
+                return []
+            return MatchMixin.match(
+                target, embedding, corrected_origins=corrected_origins
+            )
+
+    def _fresh_for_read(self, read_library_data) -> SpeakerLibrary:
+        """Use unsaved state only while its persisted base is still current."""
+        try:
+            current = read_library_data(self._path)
+        except LibraryUnavailableError:
+            return SpeakerLibrary._load_unlocked(
+                self._path,
+                current_model=getattr(self, "_current_model_id", EMBEDDING_MODEL_ID),
+            )
+        if current == self._loaded_data:
+            return self
+        return SpeakerLibrary._load_unlocked(
+            self._path,
+            current_model=getattr(self, "_current_model_id", EMBEDDING_MODEL_ID),
+        )
 
     def admit(
         self,
@@ -278,6 +305,34 @@ class SpeakerLibrary(PersistenceMixin, IdentityMixin, MatchMixin):
             ref = legacy_reference(key, sample)
             self._references[ref["reference_id"]] = ref
             self._drop_orphan_references()
+        return result
+
+    def stats(self) -> dict:
+        """Return counters from the latest recovered library snapshot."""
+        from scarecrow.voice_reference_lifecycle_storage import store_guard
+
+        from .persistence import read_library_data
+
+        with store_guard(self._path.parent):
+            return self._fresh_for_read(read_library_data)._stats_unlocked()
+
+    def _stats_unlocked(self) -> dict:
+        """Summarize this already-fresh snapshot without reacquiring the gate."""
+        samples_per_speaker = {
+            name: len(samples) for name, samples in self._speakers.items()
+        }
+        result = {
+            "available": self.available,
+            "unavailable_reason": self.unavailable_reason,
+            "total_speakers": len(self._speakers),
+            "total_samples": sum(samples_per_speaker.values()),
+            "samples_per_speaker": samples_per_speaker,
+            "embedding_model": self._embedding_model,
+            "thresholds": {"T_high": self._t_high, "T_low": self._t_low},
+        }
+        if self._schema_version == 2:
+            result["schema_version"] = 2
+            result["identities"] = copy.deepcopy(self._identities)
         return result
 
     @property
@@ -381,35 +436,3 @@ class SpeakerLibrary(PersistenceMixin, IdentityMixin, MatchMixin):
         count = len(samples)
         log.debug("SpeakerLibrary.prune: removed %d sample(s) for %r", count, name)
         return count
-
-    # ------------------------------------------------------------------
-    # Stats
-    # ------------------------------------------------------------------
-
-    def stats(self) -> dict:
-        """Return a summary dict for the ``speakers list`` command.
-
-        Returns:
-            Dict with keys:
-            - ``total_speakers`` (int)
-            - ``total_samples`` (int)
-            - ``samples_per_speaker`` (dict[str, int])
-            - ``embedding_model`` (str)
-            - ``thresholds`` (dict with ``T_high`` and ``T_low``)
-        """
-        samples_per_speaker = {
-            name: len(samples) for name, samples in self._speakers.items()
-        }
-        result = {
-            "available": self.available,
-            "unavailable_reason": self.unavailable_reason,
-            "total_speakers": len(self._speakers),
-            "total_samples": sum(samples_per_speaker.values()),
-            "samples_per_speaker": samples_per_speaker,
-            "embedding_model": self._embedding_model,
-            "thresholds": {"T_high": self._t_high, "T_low": self._t_low},
-        }
-        if self._schema_version == 2:
-            result["schema_version"] = 2
-            result["identities"] = copy.deepcopy(self._identities)
-        return result

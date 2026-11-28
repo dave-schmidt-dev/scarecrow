@@ -75,7 +75,101 @@ public enum ScarecrowVoicePlayback {
     }
 }
 
-/// Plays a verified clip. Without a 32.0 real-wire receipt it is unavailable and never starts an engine.
+/// Proof that a managed reference clip came from one fully verified open/page response.
+///
+/// Only the voice client constructs permits. The stored binding ties playback to the
+/// selected person, reference, returned manifest and verified PCM buffer.
+public struct ScarecrowManagedClipPermit: Equatable, Sendable {
+    public let personID: String
+    public let referenceID: String
+    public let clipRequestID: String
+    public let manifestID: String
+    public let sourceDigest: String
+    public let snapshotDigest: String
+    public let requestDigest: String
+    public let pcmDigest: String
+    private let proofDigest: String
+
+    init(
+        personID: String,
+        referenceID: String,
+        clipRequestID: String,
+        manifestID: String,
+        sourceDigest: String,
+        snapshotDigest: String,
+        requestDigest: String,
+        pcmDigest: String
+    ) {
+        self.personID = personID
+        self.referenceID = referenceID
+        self.clipRequestID = clipRequestID
+        self.manifestID = manifestID
+        self.sourceDigest = sourceDigest
+        self.snapshotDigest = snapshotDigest
+        self.requestDigest = requestDigest
+        self.pcmDigest = pcmDigest
+        self.proofDigest = Self.digest(
+            personID: personID,
+            referenceID: referenceID,
+            clipRequestID: clipRequestID,
+            manifestID: manifestID,
+            sourceDigest: sourceDigest,
+            snapshotDigest: snapshotDigest,
+            requestDigest: requestDigest,
+            pcmDigest: pcmDigest
+        )
+    }
+
+    func authorizes(_ clip: ScarecrowVerifiedClip, personID: String, referenceID: String) -> Bool {
+        self.personID == personID
+            && self.referenceID == referenceID
+            && self.clipRequestID == clip.clipRequestID
+            && self.pcmDigest == clip.sha256
+            && ScarecrowHex.isLowercaseSHA256(manifestID)
+            && ScarecrowHex.isLowercaseSHA256(sourceDigest)
+            && ScarecrowHex.isLowercaseSHA256(snapshotDigest)
+            && ScarecrowHex.isLowercaseSHA256(requestDigest)
+            && Self.digest(
+                personID: self.personID,
+                referenceID: self.referenceID,
+                clipRequestID: self.clipRequestID,
+                manifestID: self.manifestID,
+                sourceDigest: self.sourceDigest,
+                snapshotDigest: self.snapshotDigest,
+                requestDigest: self.requestDigest,
+                pcmDigest: self.pcmDigest
+            ) == proofDigest
+    }
+
+    private static func digest(
+        personID: String,
+        referenceID: String,
+        clipRequestID: String,
+        manifestID: String,
+        sourceDigest: String,
+        snapshotDigest: String,
+        requestDigest: String,
+        pcmDigest: String
+    ) -> String {
+        let material = [
+            personID, referenceID, clipRequestID, manifestID,
+            sourceDigest, snapshotDigest, requestDigest, pcmDigest
+        ].map { "\($0.utf8.count):\($0)" }.joined()
+        return ScarecrowVerifiedClip.digest(Data(material.utf8))
+    }
+}
+
+public struct ScarecrowManagedVerifiedClip: Sendable {
+    public let clip: ScarecrowVerifiedClip
+    public let permit: ScarecrowManagedClipPermit
+
+    init(clip: ScarecrowVerifiedClip, permit: ScarecrowManagedClipPermit) {
+        self.clip = clip
+        self.permit = permit
+    }
+}
+
+/// Plays legacy clips only with the real-wire receipt. Managed clips use their client-issued proof.
 @MainActor
 public final class ScarecrowVoicePlayer {
     private let realWireReceipt: String?
@@ -88,6 +182,26 @@ public final class ScarecrowVoicePlayer {
         guard let receipt = realWireReceipt, ScarecrowVoicePlayback.isRealWireReceipt(receipt) else {
             return .unavailable(ScarecrowVoicePlayback.missingReceipt)
         }
+        return start(clip)
+    }
+
+    /// Plays only a managed clip that carries the client-issued open/page proof.
+    public func playManaged(
+        _ managedClip: ScarecrowManagedVerifiedClip,
+        personID: String,
+        referenceID: String
+    ) -> ScarecrowVoicePlaybackResult {
+        guard managedClip.permit.authorizes(
+            managedClip.clip,
+            personID: personID,
+            referenceID: referenceID
+        ) else {
+            return .unavailable("managed-clip-proof-mismatch")
+        }
+        return start(managedClip.clip)
+    }
+
+    private func start(_ clip: ScarecrowVerifiedClip) -> ScarecrowVoicePlaybackResult {
         stop()
         guard let buffer = try? ScarecrowVoicePlayback.makeBuffer(from: clip) else {
             return .unavailable("pcm-buffer-unavailable")

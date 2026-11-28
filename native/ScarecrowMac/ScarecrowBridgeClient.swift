@@ -379,6 +379,20 @@ public final class ScarecrowBridgeClient: ScarecrowBridgeServing, ScarecrowCompo
         payload: [String: Any],
         requestID: String = UUID().uuidString
     ) async throws -> ScarecrowRecordingDocumentResponse {
+        try await sendDocumentCommand(
+            name: name,
+            payload: payload,
+            requestID: requestID,
+            timeout: max(responseTimeout, 10.0)
+        )
+    }
+
+    public func sendDocumentCommand(
+        name: String,
+        payload: [String: Any],
+        requestID: String,
+        timeout: TimeInterval
+    ) async throws -> ScarecrowRecordingDocumentResponse {
         guard let transport else { throw ScarecrowBridgeClientError.unavailable("Local recorder is disconnected.") }
         if name == "recording_enrichment", !negotiatedCapabilities.contains("recording_enrichment_v1") {
             throw ScarecrowBridgeClientError.commandFailed("This recorder does not support references.", code: "unsupported_capability")
@@ -401,10 +415,14 @@ public final class ScarecrowBridgeClient: ScarecrowBridgeServing, ScarecrowCompo
         return try await documentAwaiter.wait(
             requestID: requestID,
             command: name,
-            timeout: max(responseTimeout, 10.0)
+            timeout: Self.boundedDocumentResponseTimeout(timeout)
         ) {
             try transport.write(frame)
         }
+    }
+
+    static func boundedDocumentResponseTimeout(_ timeout: TimeInterval) -> TimeInterval {
+        min(600, max(0.01, timeout))
     }
 
     public func subscribeComponentConnectionStates(
