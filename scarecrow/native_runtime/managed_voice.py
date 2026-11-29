@@ -15,6 +15,7 @@ _FIELDS = {
         "confirmed",
     },
     "managed_references": {"person_id"},
+    "managed_person_evidence": {"person_id"},
     "managed_deleted_people": set(),
     "managed_change_preview": {"person_id", "operation", "reference_id"},
     "managed_change_apply": {
@@ -144,6 +145,8 @@ def manage_managed_voice(runtime, payload: dict) -> dict:
         return result
     if action == "managed_references":
         return lifecycle.references(_text(payload, "person_id"))
+    if action == "managed_person_evidence":
+        return evidence.person_evidence(_text(payload, "person_id"))
     if action == "managed_deleted_people":
         return {
             "schema": "managed_deleted_people_v1",

@@ -13,6 +13,7 @@ final class VoicesBridge: ScarecrowBridgeServing {
     var rememberOn = true
     var names: [String: String] = ["S1": "Ada", "S2": "Bo", "S3": "Cy"]
     var colors: [String: String] = [:]
+    var peopleRows: [[String: Any]]?
     var references: [String: [String: Any]] = [
         "S1": ["name": "Ada", "state": "pending", "provenance": ["calibration_receipt": ""]],
         "S2": ["name": "Bo", "state": "active", "provenance": ["calibration_receipt": "r"]],
@@ -72,6 +73,9 @@ final class VoicesBridge: ScarecrowBridgeServing {
         if action != "library", !enabled { return fail("unavailable", "Voices is disabled") }
         switch action {
         case "set_remember": rememberOn = payload["remember_on"] as? Bool ?? rememberOn
+        case "people_list":
+            guard let peopleRows else { return fail("unavailable", "people list not configured") }
+            return ok(name, requestID, ["schema": "people_list_v1", "revision": 1, "people": peopleRows])
         case "rename":
             if holdRename {
                 renameStarted = true
@@ -190,6 +194,21 @@ final class ScarecrowVoicesTests: XCTestCase {
         XCTAssertEqual(text["S2"], ScarecrowVoicesViewModel.activeNotice)
         XCTAssertEqual(text["S3"], ScarecrowVoicesViewModel.nameOnlyNotice)
         XCTAssertEqual(model.tentativeRows.map(\.label), ["S1"])
+    }
+
+    func testVoiceScreenUsesHumanStatusAndColorNames() async throws {
+        let (_, model) = await make()
+        let rows = Dictionary(uniqueKeysWithValues: model.rows.map { ($0.label, $0) })
+        XCTAssertEqual(ScarecrowVoicesView.statusText(for: try XCTUnwrap(rows["S1"])),
+                       "Waiting for review before matching")
+        XCTAssertEqual(ScarecrowVoicesView.statusText(for: try XCTUnwrap(rows["S2"])),
+                       "Ready for voice matching")
+        XCTAssertEqual(ScarecrowVoicesView.statusText(for: try XCTUnwrap(rows["S3"])),
+                       "Name only · no voice sample saved")
+
+        let names = ScarecrowMacSettings.identityColors.map(ScarecrowVoicesView.colorName(for:))
+        XCTAssertEqual(names, ["Gold", "Blue", "Green", "Orange", "Coral", "Light gold"])
+        XCTAssertEqual(ScarecrowVoicesView.colorName(for: nil), "Gray")
     }
 
     func testRenameAndColorChangeOnlyTheSelectedIdentity() async {

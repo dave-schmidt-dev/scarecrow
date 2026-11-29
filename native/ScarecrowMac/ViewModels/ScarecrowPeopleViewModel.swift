@@ -4,7 +4,6 @@ import ScarecrowShared
 /// Accessibility identifiers for People section in Settings > Voices
 public enum ScarecrowPeopleID {
     public static let search = "scarecrow.people.search"
-    public static let mergePreviewButton = "scarecrow.people.merge.preview"
     public static let mergeConfirmButton = "scarecrow.people.merge.confirm"
     public static let mergeCancelButton = "scarecrow.people.merge.cancel"
     public static func undoButton(_ id: String) -> String { "scarecrow.people.\(id).undo" }
@@ -12,7 +11,10 @@ public enum ScarecrowPeopleID {
     public static func preferredName(_ id: String) -> String { "scarecrow.people.\(id).name" }
     public static func aliases(_ id: String) -> String { "scarecrow.people.\(id).aliases" }
     public static func suggestionsToggle(_ id: String) -> String { "scarecrow.people.\(id).suggestions" }
-    public static func selectMerge(_ id: String) -> String { "scarecrow.people.\(id).selectMerge" }
+    public static func mergeDestination(_ id: String) -> String { "scarecrow.people.\(id).mergeDestination" }
+    public static func mergePreviewButton(_ id: String) -> String { "scarecrow.people.\(id).mergePreview" }
+    public static func mergePreviewCard(_ id: String) -> String { "scarecrow.people.\(id).merge.previewCard" }
+    public static func unsavedNotice(_ id: String) -> String { "scarecrow.people.\(id).unsaved" }
     public static func save(_ id: String) -> String { "scarecrow.people.\(id).save" }
 }
 
@@ -70,11 +72,33 @@ public final class ScarecrowPeopleViewModel: ObservableObject {
     }
 
     public func hasDraft(for person: ScarecrowPerson) -> Bool {
-        nameDrafts[person.personID] != nil || aliasDrafts[person.personID] != nil
+        let nameChanged = nameDrafts[person.personID].map {
+            $0.trimmingCharacters(in: .whitespacesAndNewlines).precomposedStringWithCanonicalMapping != person.preferredName
+        } ?? false
+        let aliasesChanged = aliasDrafts[person.personID].map { rawAliases in
+            rawAliases.split(separator: ",")
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).precomposedStringWithCanonicalMapping }
+                .filter { !$0.isEmpty } != person.aliases
+        } ?? false
+        return nameChanged || aliasesChanged
     }
 
     public func canUndo(for person: ScarecrowPerson) -> Bool {
         person.canUndo && person.undoRevision != nil
+    }
+
+    /// Sets the row's person as the merge source and the chosen person as its destination.
+    public func chooseMergeDestination(sourcePersonID: String, targetPersonID: String) {
+        guard sourcePersonID != targetPersonID,
+              people.contains(where: { $0.personID == sourcePersonID }),
+              people.contains(where: { $0.personID == targetPersonID }) else {
+            notice = "Choose another person as the merge destination."
+            return
+        }
+        selectedSourcePersonID = sourcePersonID
+        selectedTargetPersonID = targetPersonID
+        mergePreview = nil
+        notice = nil
     }
 
     // MARK: - API Actions

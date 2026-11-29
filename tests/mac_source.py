@@ -34,6 +34,7 @@ ORDER = (
     "Views/ScarecrowMacContentView.swift",
     "Views/ScarecrowMacContentView+Capture.swift",
     "Views/ScarecrowMacContentView+Screens.swift",
+    "Views/ScarecrowMacContentView+Settings.swift",
     "Views/ScarecrowMacContentView+Layout.swift",
     "Views/ScarecrowMacContentView+Transcript.swift",
     "Views/ScarecrowMacContentView+Review.swift",

@@ -113,7 +113,7 @@ extension ScarecrowLocalRecorderViewModel {
                 return .init("CHECK AUDIO", Self.routingPendingNotice, "slider.horizontal.3")
             }
             if microphonePermissionState == .denied {
-                return .init("NEEDS ACTION", "Microphone access is off.", "mic.slash")
+                return .microphoneDenied
             }
             // A recorder without capture preferences can never report routing, so Start stays on.
             if !supportsCapturePreferences {

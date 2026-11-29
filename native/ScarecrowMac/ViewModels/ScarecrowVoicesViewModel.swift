@@ -46,9 +46,9 @@ public enum ScarecrowVoicesID {
 public final class ScarecrowVoicesViewModel: ObservableObject {
     public static let removalNotice = "Removal affects future suggestions only. Names and past recordings stay unchanged."
     public static let disabledNotice = "Voices is disabled. Your voice library is unchanged."
-    public static let activeNotice = "Active reference · calibrated"
-    public static let unqualifiedNotice = "Unqualified reference · not used for matching"
-    public static let nameOnlyNotice = "Name only · no voice reference"
+    public static let activeNotice = "Used for matching · verified"
+    public static let unqualifiedNotice = "Kept for history · not used for matching"
+    public static let nameOnlyNotice = "Name saved · no voice reference"
     public static let noClipReason = "reference-audio-unloaded"
     public static let incompleteReason = "Audio is incomplete, so this cannot be confirmed yet."
 

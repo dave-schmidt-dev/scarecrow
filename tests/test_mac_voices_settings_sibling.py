@@ -27,9 +27,9 @@ def test_ios_sources_do_not_reference_voices_settings():
 def test_sibling_lives_in_new_mac_settings_types_and_screen_composes_it():
     types = (NATIVE / "ScarecrowMac/Models/ScarecrowMacSettingsTypes.swift").read_text()
     assert "enum ScarecrowMacSettingsSibling" in types and "case voices" in types
-    screens = (
-        NATIVE / "ScarecrowMac/Views/ScarecrowMacContentView+Screens.swift"
-    ).read_text()
+    from tests.mac_source import mac_source
+
+    screens = mac_source()
     assert screens.count("ScarecrowVoicesSettingsHost(") == 1
 
 

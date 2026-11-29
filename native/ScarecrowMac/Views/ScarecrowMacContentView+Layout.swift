@@ -74,12 +74,6 @@ extension ScarecrowMacContentView {
         }
     }
 
-    func libraryByteSummary(_ summary: ScarecrowMacLibrarySummary) -> String {
-        let known = ByteCountFormatter.string(fromByteCount: summary.totalLocalBytes, countStyle: .file)
-        guard summary.unknownSizeCount > 0 else { return known }
-        return "\(known) + \(summary.unknownSizeCount) unknown"
-    }
-
     var recorderRecovery: some View {
         HStack(spacing: ScarecrowDesign.Spacing.m) {
             Image(systemName: "exclamationmark.triangle.fill")

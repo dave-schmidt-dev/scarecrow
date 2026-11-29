@@ -80,7 +80,9 @@ final class ScarecrowModelsRenderTests: XCTestCase {
         return .init(client: client, selectionClient: service, clock: { now }, draftStorage: nil)
     }
     private func render(_ model: ScarecrowModelsViewModel, width: Int, name: String) throws -> NSHostingView<AnyView> {
-        let host = NSHostingView(rootView: AnyView(ScarecrowMacContentView.modelsSettingsCard(model: model)))
+        let host = NSHostingView(rootView: AnyView(
+            ScarecrowMacContentView.modelsSettingsCard(model: model, scrollsReadiness: true)
+                .frame(height: 592)))
         host.frame = NSRect(x: 0, y: 0, width: width, height: 592)
         host.appearance = NSAppearance(named: .darkAqua)
         let window = NSWindow(contentRect: host.bounds, styleMask: [.borderless], backing: .buffered, defer: false)
@@ -129,6 +131,10 @@ final class ScarecrowModelsRenderTests: XCTestCase {
             }
             XCTAssertTrue(try button("inspect", in: host).isEnabled)
             XCTAssertFalse(try button("save", in: host).isEnabled)
+            XCTAssertEqual(try button("refresh", in: host).emphasis, .prominent)
+            for id in ["choose", "inspect", "save", "verify", "reload"] {
+                XCTAssertEqual(try button(id, in: host).emphasis, .standard, id)
+            }
             XCTAssertNotNil(descendants(host).first { $0.accessibilityIdentifier() == "models.gguf.path" })
         }
     }

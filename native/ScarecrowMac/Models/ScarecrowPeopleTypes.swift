@@ -42,6 +42,16 @@ public struct ScarecrowPerson: Codable, Equatable, Identifiable, Sendable {
 
     public var referencesCount: Int { referenceCount ?? 0 }
 
+    /// Distinguishes profiles sharing a name in both the list and its action menus.
+    func selectionLabel(in people: [Self]) -> String {
+        let matches = people.filter { $0.preferredName.localizedCaseInsensitiveCompare(preferredName) == .orderedSame }
+            .sorted { $0.personID < $1.personID }
+        guard matches.count > 1, let index = matches.firstIndex(where: { $0.id == id }) else { return preferredName }
+        let profile = "profile \(index + 1) of \(matches.count)"
+        let detail = aliases.first.map { "\($0), \(profile)" } ?? profile
+        return "\(preferredName) (\(detail))"
+    }
+
     enum CodingKeys: String, CodingKey {
         case personID = "person_id"
         case preferredName = "preferred_name"

@@ -138,7 +138,9 @@ def test_public_app_and_paired_device_names_hide_internal_identifiers() -> None:
     )
 
     mac_card = mac[
-        mac.index("private var deviceDetails") : mac.index("var settingsScreen")
+        mac.index("private var deviceDetails") : mac.index(
+            "private var modelsSettingsCard"
+        )
     ]
     ios_card = ios[ios.index("private var deviceAndTransferCard") : ios.index("@main")]
     for label, peer_name, card in (
@@ -180,7 +182,7 @@ def test_settings_cards_share_visual_hierarchy_and_keep_platform_content() -> No
     assert all(title in design for title in ordered_titles)
 
     for source, peer, details_end in (
-        (mac, "iPhone", "var settingsScreen"),
+        (mac, "iPhone", "private var modelsSettingsCard"),
         (ios, "Mac", "func settingsCardTitle"),
     ):
         settings = source[
@@ -188,7 +190,11 @@ def test_settings_cards_share_visual_hierarchy_and_keep_platform_content() -> No
                 "private func settingsCard(for"
             )
         ]
-        assert "ForEach(Self.settingsCards)" in settings
+        if peer == "iPhone":
+            # Mac Settings keeps one persistent task selector above one pane.
+            assert "ScarecrowSettingsSectionNavigation(" in settings
+        else:
+            assert "ForEach(Self.settingsCards)" in settings
 
         card = source[
             source.index("private var deviceAndTransferCard") : source.index(
@@ -245,7 +251,7 @@ def test_settings_cards_share_visual_hierarchy_and_keep_platform_content() -> No
 
     library_card = mac[
         mac.index("private var recordingsSettingsCard") : mac.index(
-            "func settingsCardTitle"
+            "private var accessCard"
         )
     ]
     assert "settingsCardTitle(.recordings)" in library_card
@@ -335,12 +341,9 @@ def test_models_mount_is_mac_only_and_uses_standalone_injected_client() -> None:
             "private var appearanceSettingsCard"
         )
     ]
-    assert settings.index("appearanceSettingsCard") < settings.index(
-        "modelsSettingsCard"
-    )
-    assert settings.index("modelsSettingsCard") < settings.index(
-        "ForEach(Self.settingsCards)"
-    )
+    assert "settingsSectionContent" in settings
+    assert "modelsSettingsCard" in settings
+    assert "case .models:" in mac
     forwarding = settings[
         settings.index("private var modelsSettingsCard") : settings.index(
             "static func modelsSettingsCard("
@@ -349,8 +352,13 @@ def test_models_mount_is_mac_only_and_uses_standalone_injected_client() -> None:
     assert "Self.modelsSettingsCard(model: componentsModel)" in forwarding
     mounted = settings[settings.index("static func modelsSettingsCard(") :]
     assert "model: ScarecrowModelsViewModel" in mounted
-    assert "ScarecrowModelsView(model: model)" in mounted
+    assert "scrollsReadiness: Bool = false" in mounted
+    assert (
+        "ScarecrowModelsView(model: model, scrollsReadiness: scrollsReadiness)"
+        in mounted
+    )
     assert 'accessibilityIdentifier("scarecrow.settings.models")' in mounted
+    assert ".frame(height: 560)" not in mounted
     assert "componentClient: any ScarecrowComponentServing" in mac
     assert "client: componentClient, configured: configuredComponents" in mac
     assert "ScarecrowModelsView" not in ios

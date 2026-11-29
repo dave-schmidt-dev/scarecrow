@@ -96,14 +96,26 @@ data. No further manual labeling is required unless an ambiguity needs review.
 
 ## Manage references in Mac Settings
 
-Open **Settings > Voices > People** and select the saved person. Check the
-individual references and their source information. An exact reference can play
-its verified segment when the original audio is available. A legacy cluster
-can show its recorded duration even when no exact clip can be played.
+Open **Settings > Voices & People**, find the person, and choose **Manage References**.
+An exact reference can play its verified segment when the original audio is available.
+An older reference is a record of speech associated with this person before
+Scarecrow verified exact samples. Scarecrow keeps it for history and excludes
+it from voice matching.
 
-To add a reference, choose a corrected passage and confirm its saved speaker.
-Select separate recordings with corrected examples of that person and another
-speaker for validation. Compare the correct suggestions, wrong-person
+Scarecrow finds corrected passages linked to saved people. It suggests examples
+from three separate recordings for the enrollment
+sample, a same-speaker comparison and a different-speaker comparison. Each turn
+is named with validated recording metadata and its time range. Identity comes
+only from the explicit saved-person link; a transcript name or recording title
+never chooses the speaker. If a part is missing, the page says which recording
+or link is needed instead of showing unfiltered lists or selecting an arbitrary
+first passage.
+
+For a passage whose speaker you recognize, open **Link a turn to a saved person**. Choose the saved person explicitly, review the exact recording
+and time range, then confirm. This saves the speaker link for future comparisons. A stale or renamed turn is
+refused and the evidence list reloads.
+
+Once all three parts are present, compare the correct suggestions, wrong-person
 suggestions and rejections before and after the proposed addition. The preview
 explains conflicts and missing evidence. Older references retain the model
 name and vector size. Their exact checkpoint cannot be verified. The counts
@@ -111,7 +123,7 @@ describe the selected test recordings. Apply only the preview you reviewed.
 
 Preview the affected references before removing one or deleting a person.
 Undo restores recoverable evidence after reopening the app. Permanent forgetting
-discards that recovery data. These actions preserve the source recording and its
+is available from deleted profiles and discards that recovery data. These actions preserve the source recording and its
 historical transcript labels. Copies in independently maintained backups have
 their own retention policy.
 

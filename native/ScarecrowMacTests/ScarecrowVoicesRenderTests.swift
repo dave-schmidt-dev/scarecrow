@@ -6,6 +6,41 @@ import XCTest
 /// Headless layout check of the Voices card (never ordered on screen).
 @MainActor
 final class ScarecrowVoicesRenderTests: XCTestCase {
+    private typealias AX = ScarecrowHostingAccessibility
+    private var windows: [NSWindow] = []
+
+    override func tearDown() {
+        for window in windows {
+            window.contentView = nil
+            window.close()
+        }
+        windows.removeAll()
+        super.tearDown()
+    }
+
+    private func mount(
+        bridge: VoicesBridge,
+        capabilities: Set<String>
+    ) async -> NSHostingView<AnyView> {
+        let host = NSHostingView(rootView: AnyView(
+            ScarecrowVoicesSettingsHost(bridge: bridge, capabilities: capabilities)))
+        host.frame = NSRect(x: 0, y: 0, width: 720, height: 900)
+        host.appearance = NSAppearance(named: .darkAqua)
+        let window = NSWindow(contentRect: host.bounds, styleMask: [.borderless],
+                              backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        windows.append(window)
+        await AX.drain(host)
+        return host
+    }
+
+    private func identifiers(in host: NSView) -> Set<String> {
+        Set(AX.elements(in: host).compactMap {
+            AX.value($0, "accessibilityIdentifier") as? String
+        })
+    }
+
     func testUnavailableCardRendersAtNormalAndNarrowWidths() throws {
         for width in [720, 380] {
             let view = ScarecrowVoicesSettingsHost(bridge: UnavailableBridge(), capabilities: [])
@@ -16,6 +51,58 @@ final class ScarecrowVoicesRenderTests: XCTestCase {
             XCTAssertGreaterThan(host.fittingSize.height, 0)
             XCTAssertLessThanOrEqual(host.fittingSize.width, CGFloat(width) + 1)
         }
+    }
+
+    func testMissingInputsHideActionsAndManagedPeopleOwnsTheNameField() async throws {
+        _ = NSApplication.shared
+        AX.enable(for: self)
+
+        let legacy = await mount(
+            bridge: VoicesBridge(),
+            capabilities: [ScarecrowMacSettingsSibling.voices.requiredCapability])
+        let legacyIDs = identifiers(in: legacy)
+        XCTAssertTrue(legacyIDs.contains(ScarecrowVoicesID.name("S1")),
+                      "The older capability keeps its editable voice name")
+        XCTAssertTrue(legacyIDs.contains(ScarecrowVoicesID.color("S1")))
+        XCTAssertTrue(legacyIDs.contains(ScarecrowVoicesID.reassign("S1")))
+        XCTAssertFalse(legacyIDs.contains(ScarecrowVoicesID.play("S1")),
+                       "Playback is omitted without a verified audio receipt")
+        XCTAssertFalse(legacyIDs.contains(ScarecrowVoicesID.load("S1")),
+                       "Audio loading is omitted without a recording source")
+        XCTAssertFalse(legacyIDs.contains(ScarecrowVoicesID.importPreview),
+                       "Import is omitted without historical names")
+        XCTAssertTrue(legacyIDs.contains("scarecrow.voices.S1.audioUnavailable"),
+                      "One message explains that the recording source is missing")
+        XCTAssertFalse(legacyIDs.contains("scarecrow.voices.S1.loadReason"))
+        XCTAssertFalse(legacyIDs.contains("scarecrow.voices.S1.playReason"),
+                       "Missing audio does not produce duplicate availability messages")
+
+        let foundNameField = await AX.element(ScarecrowVoicesID.name("S1"), in: legacy)
+        let nameField = try XCTUnwrap(foundNameField)
+        XCTAssertTrue(AX.setValue("Ada draft", on: nameField, in: legacy))
+        await AX.drain(legacy)
+        XCTAssertTrue(identifiers(in: legacy).contains("scarecrow.voices.S1.unsaved"),
+                      "An edited legacy name shows an unsaved marker")
+
+        let managedBridge = VoicesBridge()
+        managedBridge.peopleRows = [[
+            "person_id": "person-ada", "preferred_name": "Ada", "aliases": [],
+            "member_identities": ["S1"], "reference_count": 1,
+            "suggestions_enabled": true, "can_undo": false, "revision": 1,
+        ]]
+        let managed = await mount(
+            bridge: managedBridge,
+            capabilities: [ScarecrowMacSettingsSibling.voices.requiredCapability,
+                           ScarecrowPeopleCapability.name])
+        let managedIDs = identifiers(in: managed)
+        XCTAssertTrue(managedIDs.contains(ScarecrowPeopleID.preferredName("person-ada")),
+                      "The managed People editor owns the person's name")
+        XCTAssertFalse(managedIDs.contains(ScarecrowVoicesID.name("S1")),
+                       "Managed People does not show a second editable name")
+        XCTAssertTrue(managedIDs.contains(ScarecrowVoicesID.color("S1")),
+                      "Voice color remains available")
+        XCTAssertTrue(managedIDs.contains(ScarecrowVoicesID.reassign("S1")),
+                      "Reference movement remains available")
     }
 
     func testMergePreviewShowsNameAndBothReferenceCountsAtNormalAndNarrowWidths() async throws {

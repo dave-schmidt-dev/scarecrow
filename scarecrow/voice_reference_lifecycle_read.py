@@ -4,6 +4,11 @@ from __future__ import annotations
 
 import copy
 
+from scarecrow.prior_context.title import recording_title
+from scarecrow.recording_document import (
+    RecordingDocumentError,
+    validate_session_address,
+)
 from scarecrow.speaker_identities import SpeakerIdentityStore
 from scarecrow.speaker_identity_model import (
     ContinuityStatus,
@@ -225,6 +230,7 @@ class LifecycleReadMixin:
                             end_seconds=end / rate,
                             duration_seconds=(end - start) / rate,
                         )
+                        row["_recording_id"] = locator.get("recording_id")
                     else:
                         seconds = _sample_duration(sample)
                         if seconds is not None:
@@ -277,8 +283,19 @@ class LifecycleReadMixin:
                         end_seconds=end / rate,
                         duration_seconds=(end - start) / rate,
                     )
+                    row["_recording_id"] = locator.get("recording_id")
                 rows.append(row)
         return sorted(rows, key=lambda row: row["reference_id"])
+
+    def _recording_title(self, recording_id: object) -> str:
+        """Return validated display text for one exact reference, never a path."""
+        if not isinstance(recording_id, str) or not recording_id:
+            return ""
+        try:
+            session = validate_session_address(self.root, recording_id)
+            return " ".join(recording_title(session).split())[:120]
+        except (RecordingDocumentError, OSError, ValueError, TypeError):
+            return ""
 
     @staticmethod
     def _validate_operation(operation: str, reference_id: str | None) -> None:

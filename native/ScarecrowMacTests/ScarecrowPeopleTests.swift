@@ -14,6 +14,14 @@ final class ScarecrowPeopleTests: XCTestCase {
         PeopleTestBridge()
     }
 
+    func testDuplicateNamesHaveDistinctLabelsIndependentOfMenuOrder() {
+        let a = ScarecrowPerson(personID: "a", preferredName: "Taylor", aliases: [], memberIdentities: [])
+        let b = ScarecrowPerson(personID: "b", preferredName: "Taylor", aliases: ["TJ"], memberIdentities: [])
+        XCTAssertEqual(a.selectionLabel(in: [b, a]), "Taylor (profile 1 of 2)")
+        XCTAssertEqual(b.selectionLabel(in: [a, b]), "Taylor (TJ, profile 2 of 2)")
+        XCTAssertEqual(b.selectionLabel(in: [b]), "Taylor")
+    }
+
     func testPeopleListAndSearchJourney() async throws {
         let bridge = makeBridge()
         let client = ScarecrowVoiceClient(transport: bridge)
@@ -59,6 +67,7 @@ final class ScarecrowPeopleTests: XCTestCase {
         XCTAssertEqual(p1?.preferredName, "Countess Ada")
         XCTAssertEqual(p1?.aliases, ["Ada", "Byron", "Mathematician"])
         XCTAssertEqual(p1?.suggestionsEnabled, false)
+        if let p1 { XCTAssertFalse(model.hasDraft(for: p1)) }
 
         // The catalog revision is global, so a later edit to another person uses the latest revision.
         model.nameDrafts["P2"] = "Charles Babbage"
@@ -91,6 +100,15 @@ final class ScarecrowPeopleTests: XCTestCase {
         XCTAssertFalse(saved?.suggestionsEnabled ?? true)
         XCTAssertEqual(model.nameDrafts["P1"], "Ada Draft")
         XCTAssertEqual(model.aliasDrafts["P1"], "Draft Alias")
+
+        bridge.people["P2"] = ScarecrowPerson(
+            personID: "P2", preferredName: "Charles Babbage", aliases: ["Charles"],
+            memberIdentities: ["M2"], referenceCount: 3, suggestionsEnabled: false
+        )
+        await model.refresh()
+        XCTAssertEqual(model.people.first(where: { $0.personID == "P2" })?.preferredName, "Charles Babbage")
+        XCTAssertEqual(model.nameDrafts["P1"], "Ada Draft")
+        XCTAssertEqual(model.aliasDrafts["P1"], "Draft Alias")
     }
 
     func testMergePreviewConfirmationAndUndoJourney() async throws {
@@ -99,11 +117,14 @@ final class ScarecrowPeopleTests: XCTestCase {
         let model = ScarecrowPeopleViewModel(client: client)
         await model.refresh()
 
-        // Select for merge: source P2 into target P1
-        model.selectedSourcePersonID = "P2"
-        model.selectedTargetPersonID = "P1"
+        // Choose "Merge into Ada" from Bob's row: source P2 into target P1.
+        model.chooseMergeDestination(sourcePersonID: "P2", targetPersonID: "P1")
+        XCTAssertEqual(model.selectedSourcePersonID, "P2")
+        XCTAssertEqual(model.selectedTargetPersonID, "P1")
 
         await model.requestMergePreview()
+        XCTAssertEqual(bridge.lastPreviewSourcePersonID, "P2")
+        XCTAssertEqual(bridge.lastPreviewTargetPersonID, "P1")
         guard let preview = model.mergePreview else {
             return XCTFail("expected merge preview")
         }
@@ -118,6 +139,8 @@ final class ScarecrowPeopleTests: XCTestCase {
         // Confirm merge
         let merged = await model.confirmMerge()
         XCTAssertTrue(merged)
+        XCTAssertEqual(bridge.lastMergeSourcePersonID, "P2")
+        XCTAssertEqual(bridge.lastMergeTargetPersonID, "P1")
         XCTAssertNil(model.mergePreview)
         XCTAssertEqual(model.people.count, 1)
 
@@ -229,6 +252,15 @@ final class ScarecrowPeopleTests: XCTestCase {
         let saved = await model.savePersonEdit(personID: "P1")
         XCTAssertFalse(saved)
         XCTAssertNotNil(model.notice)
+
+        model.nameDrafts["P1"] = "Retry Ada"
+        bridge.failNextPeopleEdit = true
+        let failedRequest = await model.savePersonEdit(personID: "P1")
+        XCTAssertFalse(failedRequest)
+        XCTAssertEqual(model.nameDrafts["P1"], "Retry Ada")
+        let person = model.people.first(where: { $0.personID == "P1" })
+        XCTAssertNotNil(person)
+        if let person { XCTAssertTrue(model.hasDraft(for: person)) }
     }
 }
 
@@ -239,6 +271,11 @@ final class PeopleTestBridge: ScarecrowBridgeServing {
     var onConnectionState: ((ScarecrowBridgeConnectionState) -> Void)?
     var revision: Int = 1
     var failNextPeopleList = false
+    var failNextPeopleEdit = false
+    var lastPreviewSourcePersonID: String?
+    var lastPreviewTargetPersonID: String?
+    var lastMergeSourcePersonID: String?
+    var lastMergeTargetPersonID: String?
     var people: [String: ScarecrowPerson] = [
         "P1": ScarecrowPerson(
             personID: "P1",
@@ -296,6 +333,10 @@ final class PeopleTestBridge: ScarecrowBridgeServing {
 
         case "people_edit":
             let pid = payload["person_id"] as? String ?? ""
+            if failNextPeopleEdit {
+                failNextPeopleEdit = false
+                return fail(name, requestID, "simulated edit failure")
+            }
             guard let person = people[pid] else {
                 return fail(name, requestID, "person not found")
             }
@@ -332,6 +373,8 @@ final class PeopleTestBridge: ScarecrowBridgeServing {
         case "people_preview":
             let sid = payload["source_person_id"] as? String ?? ""
             let tid = payload["target_person_id"] as? String ?? ""
+            lastPreviewSourcePersonID = sid
+            lastPreviewTargetPersonID = tid
             guard let s = people[sid], let t = people[tid], sid != tid else {
                 return fail(name, requestID, "invalid source or target")
             }
@@ -367,6 +410,8 @@ final class PeopleTestBridge: ScarecrowBridgeServing {
         case "people_merge":
             let sid = payload["source_person_id"] as? String ?? ""
             let tid = payload["target_person_id"] as? String ?? ""
+            lastMergeSourcePersonID = sid
+            lastMergeTargetPersonID = tid
             let previewDigest = payload["preview_digest"] as? String ?? ""
             let confirmed = payload["confirmed"] as? Bool ?? false
             guard confirmed else { return fail(name, requestID, "confirmation required") }

@@ -15,6 +15,9 @@ class _Evidence:
     def recordings(self, cursor=None):
         return {"schema": "managed_recordings_v1", "cursor": cursor}
 
+    def person_evidence(self, person_id):
+        return {"schema": "managed_person_evidence_v1", "person_id": person_id}
+
 
 class _Lifecycle:
     def references(self, person_id):
@@ -49,6 +52,21 @@ def test_cursor_can_be_omitted_on_first_page():
         "schema": "managed_recordings_v1",
         "cursor": None,
     }
+
+
+def test_person_evidence_requires_only_the_saved_person_id():
+    assert manage_managed_voice(
+        _Runtime(), {"action": "managed_person_evidence", "person_id": "p1"}
+    ) == {"schema": "managed_person_evidence_v1", "person_id": "p1"}
+    with pytest.raises(ValueError, match="exactly"):
+        manage_managed_voice(
+            _Runtime(),
+            {
+                "action": "managed_person_evidence",
+                "person_id": "p1",
+                "recording_id": "r1",
+            },
+        )
 
 
 def test_deleted_people_preserves_swift_collection_key():

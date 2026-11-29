@@ -1,5 +1,4 @@
 import Foundation
-import ScarecrowShared
 
 // MARK: - Capability
 
@@ -17,7 +16,8 @@ public struct ScarecrowManagedReferenceRow: Codable, Identifiable, Equatable, Se
     public let referenceID: String
     public let sourceKind: String
     public let recordingTitle: String?
-    public let channel: Int?
+    /// Canonical source name (`mic` or `sys`); older bridges may send a channel number.
+    public let channel: String?
     public let startSeconds: Double?
     public let endSeconds: Double?
     public let durationSeconds: Double?
@@ -26,11 +26,31 @@ public struct ScarecrowManagedReferenceRow: Codable, Identifiable, Equatable, Se
 
     public var id: String { referenceID }
 
+    public var isVerified: Bool { sourceKind == "exact" }
+
+    public var sourceLabel: String? {
+        switch channel {
+        case "mic": return "Microphone"
+        case "sys": return "System audio"
+        default: return nil
+        }
+    }
+
+    public var recordingLabel: String {
+        guard let recordingTitle, !recordingTitle.isEmpty else { return "Saved voice reference" }
+        return recordingTitle
+    }
+
+    public var timestampLabel: String? {
+        guard let startSeconds, let endSeconds else { return nil }
+        return Self.timeRange(startSeconds, endSeconds)
+    }
+
     public init(
         referenceID: String,
         sourceKind: String,
         recordingTitle: String? = nil,
-        channel: Int? = nil,
+        channel: String? = nil,
         startSeconds: Double? = nil,
         endSeconds: Double? = nil,
         durationSeconds: Double? = nil,
@@ -58,6 +78,30 @@ public struct ScarecrowManagedReferenceRow: Codable, Identifiable, Equatable, Se
         case durationSeconds = "duration_seconds"
         case legacySeconds = "legacy_seconds"
         case playable
+    }
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        referenceID = try values.decode(String.self, forKey: .referenceID)
+        sourceKind = try values.decode(String.self, forKey: .sourceKind)
+        recordingTitle = try values.decodeIfPresent(String.self, forKey: .recordingTitle)
+        if let text = try? values.decodeIfPresent(String.self, forKey: .channel) {
+            channel = text
+        } else if let number = try? values.decodeIfPresent(Int.self, forKey: .channel) {
+            channel = number == 2 ? "sys" : "mic"
+        } else {
+            channel = nil
+        }
+        startSeconds = try values.decodeIfPresent(Double.self, forKey: .startSeconds)
+        endSeconds = try values.decodeIfPresent(Double.self, forKey: .endSeconds)
+        durationSeconds = try values.decodeIfPresent(Double.self, forKey: .durationSeconds)
+        legacySeconds = try values.decodeIfPresent(Double.self, forKey: .legacySeconds)
+        playable = try values.decode(Bool.self, forKey: .playable)
+    }
+
+    static func timeRange(_ start: Double, _ end: Double) -> String? {
+        guard start.isFinite, end.isFinite, start >= 0, end >= start, end <= 359_999 else { return nil }
+        return "\(ScarecrowTranscriptBucket.elapsedLabel(start))–\(ScarecrowTranscriptBucket.elapsedLabel(end))"
     }
 }
 
@@ -347,154 +391,6 @@ public struct ScarecrowManagedPassagesResponse: Codable, Equatable, Sendable {
     }
 }
 
-// MARK: - Enrollment Types
-
-public struct ScarecrowEnrollmentItem: Codable, Equatable, Sendable, Hashable {
-    public let recordingID: String
-    public let entryID: String
-
-    public init(recordingID: String, entryID: String) {
-        self.recordingID = recordingID
-        self.entryID = entryID
-    }
-
-    enum CodingKeys: String, CodingKey {
-        case recordingID = "recording_id"
-        case entryID = "entry_id"
-    }
-}
-
-public struct ScarecrowEnrollmentCounts: Codable, Equatable, Sendable {
-    public let correct: Double
-    public let wrong: Double
-    public let rejected: Double
-
-    public init(correct: Double = 0, wrong: Double = 0, rejected: Double = 0) {
-        self.correct = correct
-        self.wrong = wrong
-        self.rejected = rejected
-    }
-
-    enum CodingKeys: String, CodingKey {
-        case correct, wrong, rejected
-    }
-}
-
-public struct ScarecrowManagedEnrollmentPreviewResponse: Codable, Equatable, Sendable {
-    public let schema: String
-    public let previewDigest: String?
-    private let serverCanApply: Bool
-    public var canApply: Bool {
-        serverCanApply && (previewDigest.map(ScarecrowHex.isLowercaseSHA256) ?? false)
-    }
-    public var hasScore: Bool { previewDigest != nil }
-    public let reason: String?
-    public let conflicts: [String]
-    public let before: ScarecrowEnrollmentCounts
-    public let after: ScarecrowEnrollmentCounts
-    public let modelCompatibility: String?
-
-    public static let schemaName = "managed_enrollment_preview_v1"
-
-    public init(
-        schema: String = schemaName,
-        previewDigest: String?,
-        canApply: Bool,
-        reason: String? = nil,
-        conflicts: [String] = [],
-        before: ScarecrowEnrollmentCounts,
-        after: ScarecrowEnrollmentCounts,
-        modelCompatibility: String? = nil
-    ) {
-        self.schema = schema
-        self.previewDigest = previewDigest
-        self.serverCanApply = canApply
-        self.reason = reason
-        self.conflicts = conflicts
-        self.before = before
-        self.after = after
-        self.modelCompatibility = modelCompatibility
-    }
-
-    enum CodingKeys: String, CodingKey {
-        case schema
-        case previewDigest = "preview_digest"
-        case serverCanApply = "can_apply"
-        case reason
-        case conflicts
-        case before, after
-        case modelCompatibility = "model_compatibility"
-    }
-}
-
-public enum ScarecrowEnrollmentCopy {
-    public static func reason(_ code: String?) -> String? {
-        guard let code else { return nil }
-        return messages[code] ?? "Enrollment could not be validated. Review the selected passages and try again."
-    }
-
-    public static func conflict(_ code: String) -> String {
-        switch code {
-        case "validation_regression":
-            return "The added reference reduces correct results or increases wrong matches."
-        case "negative_holdout_matches_target":
-            return "A different speaker's holdout would match this person."
-        case "insufficient_positive_validation":
-            return "The positive holdout did not validate for this person."
-        default:
-            return reason(code) ?? "Enrollment could not be validated."
-        }
-    }
-
-    private static let messages: [String: String] = [
-        "invalid_person": "This saved person is no longer available.",
-        "invalid_evidence_selection": "One of the selected passages is unavailable.",
-        "invalid_lifecycle_guard": "The saved voice library changed. Reload and preview again.",
-        "library_unavailable": "The saved voice library is unavailable.",
-        "insufficient_holdouts": "Choose at least one positive and one negative holdout.",
-        "holdouts_must_use_disjoint_recordings": "Use a separate recording for enrollment and for each holdout.",
-        "source_evidence_unavailable": "Audio evidence for a selected passage is unavailable.",
-        "holdout_person_binding_missing": "Link each holdout to a saved person before previewing.",
-        "need_same_and_different_person_holdouts": "Choose one holdout linked to this person and one linked to someone else.",
-        "source_recordings_not_independent": "These recordings do not contain independent source audio.",
-        "target_member_unavailable": "This person's voice profile is unavailable.",
-        "target_member_missing": "This person's voice profile is missing.",
-        "capacity_full": "This profile has reached its voice-reference capacity.",
-        "holdout_overlaps_historical_training": "A holdout recording is already part of this profile's training evidence.",
-        "enrollment_source_already_in_library": "The enrollment recording is already used by this profile.",
-        "library_changed_before_preview": "The saved voice library changed. Preview the enrollment again.",
-        "duplicate_evidence": "A selected passage duplicates existing voice evidence.",
-        "target_member_changed_before_preview": "This person's voice references changed. Preview the enrollment again.",
-        "target_member_identity_mismatch": "This person's saved voice identity changed. Reload before continuing.",
-        "stale_preview": "The preview expired or the saved voice library changed. Preview the enrollment again.",
-        "duplicate_or_admission_conflict": "This reference conflicts with existing voice evidence. Reload and preview again.",
-        "duplicate_sample": "This recording would duplicate an existing voice reference.",
-        "duration_below_5s": "The enrollment passage must contain at least five seconds of speech.",
-        "duration_over_30s": "The enrollment passage is too long. Select a shorter passage.",
-        "empty_audio": "The selected passage has no audio.",
-        "silence": "The selected passage contains no measurable speech.",
-        "clipping": "The selected passage is clipped and cannot be enrolled.",
-        "insufficient_speech_energy": "The selected passage contains too little clear speech.",
-        "person_binding_unconfirmed": "Confirm the saved speaker for every selected passage.",
-        "overlap_unverified": "A selected passage includes overlapping speech that cannot be verified.",
-        "source_binding_incomplete": "The selected passage's source changed. Reload it before continuing.",
-        "source_digest_unavailable": "The selected recording's audio evidence is unavailable.",
-        "model_pin_unavailable": "The local voice model could not be verified.",
-        "unsupported_model_pin": "The local voice model is not supported for enrollment.",
-        "audio_unavailable": "The selected audio could not be read.",
-        "audio_binding_invalid": "The selected audio no longer matches its passage.",
-        "audio_non_finite": "The selected audio contains invalid samples.",
-        "embedding_dimension_or_values_invalid": "The local voice model returned invalid enrollment data.",
-        "embedding_zero_norm": "The local voice model returned an empty voice reference.",
-        "unsupported_or_unavailable_library": "The saved voice library uses an unsupported format or model.",
-        "legacy_library_evidence_incomplete": "Existing voice references need repair before enrollment.",
-        "ambiguous_member_identity": "This person's saved voice identity is ambiguous.",
-        "recording_activity_unavailable": "Recording activity could not be checked safely.",
-        "recording_active_or_unknown": "Stop recording and processing before enrolling a voice.",
-        "enrollment_unavailable": "Enrollment could not be prepared. Reload the selected passages and try again.",
-    ]
-}
-
 // MARK: - Wire Payload Extensions
 
 public extension ScarecrowVoiceWire {
@@ -571,45 +467,6 @@ public extension ScarecrowVoiceWire {
         ]
     }
 
-    static func managedEnrollmentPreviewPayload(
-        personID: String,
-        enrollment: ScarecrowEnrollmentItem,
-        holdouts: [ScarecrowEnrollmentItem]
-    ) -> [String: Any] {
-        [
-            "action": "managed_enrollment_preview",
-            "person_id": personID,
-            "enrollment": [
-                "recording_id": enrollment.recordingID,
-                "entry_id": enrollment.entryID,
-            ],
-            "holdouts": holdouts.map {
-                ["recording_id": $0.recordingID, "entry_id": $0.entryID]
-            },
-        ]
-    }
-
-    static func managedEnrollmentApplyPayload(
-        personID: String,
-        enrollment: ScarecrowEnrollmentItem,
-        holdouts: [ScarecrowEnrollmentItem],
-        previewDigest: String,
-        confirmed: Bool
-    ) -> [String: Any] {
-        [
-            "action": "managed_enrollment_apply",
-            "person_id": personID,
-            "enrollment": [
-                "recording_id": enrollment.recordingID,
-                "entry_id": enrollment.entryID,
-            ],
-            "holdouts": holdouts.map {
-                ["recording_id": $0.recordingID, "entry_id": $0.entryID]
-            },
-            "preview_digest": previewDigest,
-            "confirmed": confirmed,
-        ]
-    }
 
     static func referenceOpenPayload(personID: String, referenceID: String) -> [String: Any] {
         ["person_id": personID, "reference_id": referenceID]

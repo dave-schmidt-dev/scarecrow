@@ -14,6 +14,58 @@ public extension ScarecrowVoiceClient {
         return response
     }
 
+    /// One bounded, person-first evidence scan. Normal request deadlines are too
+    /// short for a large catalog; progress stays visible in the enrollment card.
+    func managedPersonEvidence(personID: String) async throws -> ScarecrowPersonEvidenceResponse {
+        let response: ScarecrowPersonEvidenceResponse = try await request(
+            ScarecrowVoiceWire.referenceCommand,
+            id: makeRequestID(),
+            payload: ScarecrowVoiceWire.managedPersonEvidencePayload(personID: personID),
+            timeout: Self.personEvidenceDeadline
+        )
+        var seen = Set<String>()
+        let selectable = response.sameSpeaker + response.differentSpeaker + response.unlinked
+        let rows = selectable + response.unusable
+        guard response.schema == ScarecrowPersonEvidenceResponse.schemaName,
+              response.personID == personID,
+              response.sameSpeaker.allSatisfy({ $0.personID == personID }),
+              response.differentSpeaker.allSatisfy({ $0.personID != nil && $0.personID != personID }),
+              response.unlinked.allSatisfy({ $0.personID == nil }),
+              selectable.allSatisfy({ Self.validEvidenceRow($0, requirePersonName: true) }),
+              response.unusable.allSatisfy({ Self.validEvidenceRow($0, requirePersonName: false) }),
+              rows.allSatisfy({ seen.insert($0.id).inserted }),
+              response.missing.count <= 16,
+              response.missing.allSatisfy({ !$0.isEmpty && $0.count <= 64 }),
+              response.scannedRecordings >= 0,
+              response.unreadableRecordings >= 0 else {
+            throw ScarecrowVoiceClipError.pageRejected("managed_person_evidence response does not match request")
+        }
+        return response
+    }
+
+    private static func validEvidenceRow(
+        _ row: ScarecrowPersonEvidenceCandidate,
+        requirePersonName: Bool
+    ) -> Bool {
+        let boundIdentity: Bool
+        if let personID = row.personID {
+            boundIdentity = !personID.isEmpty
+                && (!requirePersonName || !(row.personName?.isEmpty ?? true))
+        } else {
+            boundIdentity = row.personName == nil
+        }
+        return !row.recordingID.isEmpty
+            && !row.entryID.isEmpty
+            && ["mic", "sys"].contains(row.source)
+            && row.startSeconds.isFinite
+            && row.endSeconds.isFinite
+            && row.durationSeconds.isFinite
+            && row.startSeconds >= 0
+            && row.endSeconds >= row.startSeconds
+            && row.revision >= 0
+            && boundIdentity
+    }
+
     func managedDeletedPeople() async throws -> ScarecrowDeletedPeopleResponse {
         let response: ScarecrowDeletedPeopleResponse = try await request(
             ScarecrowVoiceWire.referenceCommand,
@@ -222,6 +274,7 @@ public extension ScarecrowVoiceClient {
     }
 
     private static let enrollmentPreviewDeadline: TimeInterval = 600
+    private static let personEvidenceDeadline: TimeInterval = 60
 
     private static func nextCursor(
         _ hasMore: Bool,

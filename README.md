@@ -162,7 +162,7 @@ uv run --with textual python scripts/live_caption_prototype.py
 
 ### 2.0 output compatibility
 
-CLI/package **4.1.0** (tag `v4.1.0`, released 2026-11-20) identifies the repository release. The current Mac app version is **0.10.0**. iOS is
+CLI/package **4.1.0** (tag `v4.1.0`, released 2026-11-20) identifies the repository release. The current Mac app version is **0.11.0**. iOS is
 **0.4.1** and its native build number is **5**. Canonical Mac install builds
 reserve monotonically increasing integer build numbers (`CURRENT_PROJECT_VERSION`,
 consuming the number on each build attempt) with persistent state in `.build/mac_build_number`. Install from the canonical
@@ -1161,11 +1161,14 @@ reopen once it is answered. The status row
 keeps an activity indicator and the current step's elapsed time visible after
 speaker confirmation and between processing stages. Reduce Motion uses a still
 activity symbol. The transcript begins
-immediately below with no bottom control band. Settings fills the desktop with
-adaptive cards that collapse naturally as the window narrows. Its Appearance
-card uses San Francisco text with Standard (100%), Large (120%, the default),
-or Extra Large (140%) and applies that choice to Capture, Recordings, Settings,
-sheets, cards, and controls. Recording metadata and voice-name editors retain
+immediately below with no bottom control band. Settings keeps one persistent
+task selector beside the active pane on a wide window and above it on a narrow
+window. The Appearance card uses San
+Francisco text with Standard (100%), Large (120%, the default), or Extra Large
+(140%) and applies that choice to Capture, Recordings, Settings,
+sheets, cards, and controls. The selector stays outside the page's scroll view,
+wraps its labels at narrow widths and large text, and keeps each task at the
+same reading width. Recording metadata and voice-name editors retain
 unsaved input when a save fails, so the error can be corrected and retried. Recordings expose a
 durable catalog and retry state. Nearby transfer uses authenticated paired-peer
 Bonjour with peer-to-peer links, exact durable receipts before purge and relaunch

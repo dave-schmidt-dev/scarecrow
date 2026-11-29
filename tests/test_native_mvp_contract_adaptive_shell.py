@@ -218,7 +218,7 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
     ]
     assert "recorderRecovery" not in settings_screen
     assert "model.errorMessage" not in settings_screen
-    assert "ForEach(Self.settingsCards)" in settings_screen
+    assert "ScarecrowSettingsSectionNavigation(" in settings_screen
     assert "deviceAndTransferCard" in content_view
     assert "recordingsSettingsCard" in content_view
     assert "accessCard" in content_view
@@ -404,7 +404,7 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
 
     summary = content_view[
         content_view.index("private var recordingsSettingsCard") : content_view.index(
-            "var recorderRecovery"
+            "private var accessCard"
         )
     ]
     for fact in (

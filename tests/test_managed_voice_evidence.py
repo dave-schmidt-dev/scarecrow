@@ -131,6 +131,397 @@ def test_legacy_recording_and_symlink_audio_do_not_qualify(tmp_path):
         _bind(legacy_store, legacy_evidence, _person, legacy_id, legacy_entry)
 
 
+def _other_person(tmp_path, name: str = "Other Person") -> str:
+    from scarecrow.speaker_identities import get_identity_store
+
+    return get_identity_store(tmp_path).create_person(name)
+
+
+def test_person_evidence_uses_explicit_bindings_not_display_names(tmp_path):
+    store, evidence, target, enrollment_id, enrollment_entry = (
+        seed_voice_evidence_recording(
+            tmp_path,
+            recording_id="synthetic-enrollment",
+            speaker_name="Someone Else",
+            passage_text="First synthetic enrollment turn",
+            title="Weekly planning",
+            date="2026-05-12",
+        )
+    )
+    _bind(store, evidence, target, enrollment_id, enrollment_entry)
+
+    _store, _evidence, _target, same_id, same_entry = seed_voice_evidence_recording(
+        tmp_path,
+        recording_id="synthetic-same",
+        person_id=target,
+        speaker_name="A Completely Different Name",
+        passage_text="Second synthetic same-speaker turn",
+        title="Follow-up call",
+        date="2026-05-13",
+        seed=1,
+    )
+    _bind(store, evidence, target, same_id, same_entry)
+    other = _other_person(tmp_path)
+    _store, _evidence, _target, different_id, different_entry = (
+        seed_voice_evidence_recording(
+            tmp_path,
+            recording_id="synthetic-different",
+            person_id=other,
+            speaker_name="Target Person",
+            passage_text="Synthetic different-speaker turn",
+            title="Separate interview",
+            date="2026-05-14",
+            tone_hz=880.0,
+            seed=2,
+        )
+    )
+    _bind(store, evidence, other, different_id, different_entry)
+
+    result = evidence.person_evidence(target)
+    assert result["schema"] == "managed_person_evidence_v1"
+    assert result["person_id"] == target
+    assert result["truncated"] is False
+    assert result["scanned_recordings"] == 3
+    assert {row["recording_id"] for row in result["same_speaker"]} == {
+        "synthetic-enrollment",
+        "synthetic-same",
+    }
+    assert [row["recording_id"] for row in result["different_speaker"]] == [
+        "synthetic-different"
+    ]
+    assert result["different_speaker"][0]["person_id"] == other
+    assert result["different_speaker"][0]["person_name"] == "Other Person"
+    assert (
+        result["different_speaker"][0]["excerpt"] == "Synthetic different-speaker turn"
+    )
+    planning = next(
+        row
+        for row in result["same_speaker"]
+        if row["recording_id"] == "synthetic-enrollment"
+    )
+    assert planning["recording_title"] == "Weekly planning"
+    assert planning["recording_date"] == "2026-05-12"
+    assert planning["start_seconds"] == 0.0
+    assert planning["end_seconds"] == 10.0
+    assert planning["duration_seconds"] == 10.0
+    assert result["missing"] == []
+    assert result["unlinked"] == []
+
+
+def test_person_evidence_explains_missing_and_unlinked_turns(tmp_path):
+    store, evidence, target, recording_id, entry_id = seed_voice_evidence_recording(
+        tmp_path, recording_id="synthetic-only", title="Only recording"
+    )
+    result = evidence.person_evidence(target)
+    assert result["same_speaker"] == []
+    assert result["missing"] == ["no_linked_turns", "no_different_speaker_turns"]
+    unlinked = result["unlinked"]
+    assert len(unlinked) == 1
+    assert unlinked[0]["person_id"] is None
+    assert unlinked[0]["person_name"] is None
+    assert result["unusable"] == []
+
+    _bind(store, evidence, target, recording_id, entry_id)
+    result = evidence.person_evidence(target)
+    assert len(result["same_speaker"]) == 1
+    assert result["unlinked"] == []
+    assert "no_second_linked_recording" in result["missing"]
+    assert "no_different_speaker_turns" in result["missing"]
+
+
+def test_person_evidence_reports_unusable_linked_audio_instead_of_inventing_rows(
+    tmp_path,
+):
+    store, evidence, target, recording_id, entry_id = seed_voice_evidence_recording(
+        tmp_path, recording_id="synthetic-legacy-evidence"
+    )
+    _bind(store, evidence, target, recording_id, entry_id)
+    ARCHIVE_SPANS.at(tmp_path / recording_id).unlink()
+    ARCHIVE_TURN_SPANS.at(tmp_path / recording_id).unlink()
+
+    result = evidence.person_evidence(target)
+    assert result["same_speaker"] == []
+    assert result["unusable"][0]["person_id"] == target
+    assert result["unusable"][0]["reason"] == "audio_unavailable"
+    assert "no_usable_linked_turns" in result["missing"]
+    assert "some_recordings_unreadable" not in result["missing"]
+
+
+def test_person_evidence_keeps_passage_alternatives_and_recording_diversity(
+    tmp_path, monkeypatch
+):
+    from dataclasses import replace
+
+    import scarecrow.managed_voice_evidence_people as people
+
+    store, evidence, target, many_id, many_entry = seed_voice_evidence_recording(
+        tmp_path, recording_id="2026-05-03_many"
+    )
+    _bind(store, evidence, target, many_id, many_entry)
+    _store, _evidence, _target, second_id, second_entry = seed_voice_evidence_recording(
+        tmp_path,
+        recording_id="2026-05-02_second",
+        person_id=target,
+        seed=4,
+    )
+    _bind(store, evidence, target, second_id, second_entry)
+    other = _other_person(tmp_path)
+    _store, _evidence, _target, different_id, different_entry = (
+        seed_voice_evidence_recording(
+            tmp_path,
+            recording_id="2026-05-01_different",
+            person_id=other,
+            seed=5,
+        )
+    )
+    _bind(store, evidence, other, different_id, different_entry)
+    unlinked_many_id = "2026-04-02_unlinked-many"
+    seed_voice_evidence_recording(
+        tmp_path, recording_id=unlinked_many_id, person_id=target, seed=6
+    )
+    unlinked_other_id = "2026-04-01_unlinked-other"
+    seed_voice_evidence_recording(
+        tmp_path, recording_id=unlinked_other_id, person_id=target, seed=7
+    )
+
+    original_load = store.load_document
+    geometry_calls = []
+    expanded = {
+        many_id: (24, target),
+        unlinked_many_id: (3, None),
+        unlinked_other_id: (1, None),
+    }
+
+    def load_document(recording_id):
+        document = original_load(recording_id)
+        if recording_id in expanded:
+            count, binding = expanded[recording_id]
+            base = document.entries[0]
+            decision = document.entry_voice_overrides[base.entry_id]
+            entries = []
+            overrides = {}
+            for line_index in range(count):
+                entry_id = f"line_{line_index}"
+                entry = replace(
+                    base,
+                    entry_id=entry_id,
+                    line_index=line_index,
+                    segment_id=f"segment-{line_index}",
+                    text=f"synthetic passage {recording_id} {line_index}",
+                )
+                entries.append(entry)
+                overrides[entry_id] = {
+                    **decision,
+                    "entry_id": entry_id,
+                    "segment_id": entry.segment_id,
+                    "library_person_id": binding,
+                    "remember": True,
+                }
+            document.entries = entries
+            document.entry_voice_overrides = overrides
+        return document
+
+    def geometry(_store, recording_id, _document, _entry, _checks):
+        geometry_calls.append(recording_id)
+        return (
+            {
+                "start_seconds": 0.0,
+                "end_seconds": 10.0,
+                "duration_seconds": 10.0,
+            },
+            None,
+        )
+
+    monkeypatch.setattr(store, "load_document", load_document)
+    monkeypatch.setattr(people, "_geometry", geometry)
+    result = evidence.person_evidence(target)
+    assert result["truncated"] is False
+    assert len(result["same_speaker"]) == 24
+    same_counts = {}
+    for row in result["same_speaker"]:
+        same_counts[row["recording_id"]] = same_counts.get(row["recording_id"], 0) + 1
+    assert same_counts == {many_id: 23, second_id: 1}
+    assert (
+        len({(row["recording_id"], row["entry_id"]) for row in result["same_speaker"]})
+        == 24
+    )
+    assert [row["recording_id"] for row in result["different_speaker"]] == [
+        different_id
+    ]
+    assert [row["recording_id"] for row in result["unlinked"]] == [
+        unlinked_many_id,
+        unlinked_many_id,
+        unlinked_many_id,
+        unlinked_other_id,
+    ]
+    assert (
+        len({(row["recording_id"], row["entry_id"]) for row in result["unlinked"]}) == 4
+    )
+    assert result["missing"] == []
+    assert len(geometry_calls) == 30
+
+
+def test_person_evidence_reuses_seek_projector_for_recording(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    import scarecrow.managed_voice_evidence_people as people
+
+    store, evidence, target, recording_id, entry_id = seed_voice_evidence_recording(
+        tmp_path
+    )
+    _bind(store, evidence, target, recording_id, entry_id)
+    original_load = store.load_document
+    constructions = []
+    projected_entries = []
+
+    def load_document(candidate_id):
+        document = original_load(candidate_id)
+        if candidate_id == recording_id:
+            base = document.entries[0]
+            decision = document.entry_voice_overrides[base.entry_id]
+            document.entries = []
+            document.entry_voice_overrides = {}
+            for line_index in range(4):
+                candidate_id = f"line_{line_index}"
+                entry = replace(
+                    base,
+                    entry_id=candidate_id,
+                    line_index=line_index,
+                    segment_id=f"segment-{line_index}",
+                    text=f"synthetic turn {line_index}",
+                )
+                document.entries.append(entry)
+                document.entry_voice_overrides[candidate_id] = {
+                    **decision,
+                    "entry_id": candidate_id,
+                    "segment_id": entry.segment_id,
+                }
+        return document
+
+    class CountingProjector:
+        def __init__(self, _session, candidate_id, _source_sha256):
+            constructions.append(candidate_id)
+            self._import_receipt = {}
+            self._import_reason = None
+
+        def for_entry(self, entry):
+            projected_entries.append(entry["entry_id"])
+            return {
+                "audio_seek": {
+                    "status": "seekable",
+                    "source": "sys",
+                    "ranges": [
+                        {
+                            "source": "sys",
+                            "start_frame": 0,
+                            "end_frame": 160000,
+                            "sample_rate": 16000,
+                        }
+                    ],
+                }
+            }
+
+    monkeypatch.setattr(store, "load_document", load_document)
+    monkeypatch.setattr(people, "RecordingAudioSeekProjector", CountingProjector)
+    result = evidence.person_evidence(target)
+    assert len(result["same_speaker"]) == 4
+    assert constructions == [recording_id]
+    assert projected_entries == [f"line_{index}" for index in range(4)]
+
+
+def test_person_evidence_finds_a_recording_beyond_200(tmp_path, monkeypatch):
+    from scarecrow.recording_document import RecordingDocument
+
+    store, evidence, target, recording_id, entry_id = seed_voice_evidence_recording(
+        tmp_path, recording_id="2026-05-01_000"
+    )
+    _bind(store, evidence, target, recording_id, entry_id)
+    for index in range(1, 201):
+        session = tmp_path / f"2026-05-01_{index:03d}"
+        session.mkdir()
+        (session / "transcript.jsonl").touch()
+
+    original_load = store.load_document
+
+    def load_document(candidate_id):
+        if candidate_id == recording_id:
+            return original_load(candidate_id)
+        return RecordingDocument(session_id=candidate_id, source_sha256="f" * 64)
+
+    monkeypatch.setattr(store, "load_document", load_document)
+    result = evidence.person_evidence(target)
+    assert result["scanned_recordings"] == 201
+    assert result["truncated"] is False
+    assert [row["recording_id"] for row in result["same_speaker"]] == [recording_id]
+    assert "no_second_linked_recording" in result["missing"]
+    assert "scan_truncated" not in result["missing"]
+
+
+def test_person_evidence_marks_the_final_omitted_recording_truncated(
+    tmp_path, monkeypatch
+):
+    import scarecrow.managed_voice_evidence_people as people
+    from scarecrow.recording_document import RecordingDocument
+
+    monkeypatch.setattr(people, "_MAX_SAME_SPEAKER", 1)
+    monkeypatch.setattr(people, "_MAX_DIFFERENT_SPEAKER", 1)
+    monkeypatch.setattr(people, "_MAX_UNLINKED", 1)
+    store, evidence, target, same_id, same_entry = seed_voice_evidence_recording(
+        tmp_path, recording_id="2026-05-04_same"
+    )
+    _bind(store, evidence, target, same_id, same_entry)
+    other = _other_person(tmp_path)
+    _store, _evidence, _target, different_id, different_entry = (
+        seed_voice_evidence_recording(
+            tmp_path,
+            recording_id="2026-05-03_different",
+            person_id=other,
+        )
+    )
+    _bind(store, evidence, other, different_id, different_entry)
+    seed_voice_evidence_recording(
+        tmp_path, recording_id="2026-05-02_unlinked", person_id=target
+    )
+    omitted_id = "2026-05-01_omitted"
+    omitted = tmp_path / omitted_id
+    omitted.mkdir()
+    (omitted / "transcript.jsonl").touch()
+
+    original_load = store.load_document
+    loaded = []
+
+    def load_document(recording_id):
+        loaded.append(recording_id)
+        if recording_id == omitted_id:
+            return RecordingDocument(session_id=recording_id, source_sha256="f" * 64)
+        return original_load(recording_id)
+
+    monkeypatch.setattr(store, "load_document", load_document)
+    result = evidence.person_evidence(target)
+    assert result["scanned_recordings"] == 3
+    assert loaded == [same_id, different_id, "2026-05-02_unlinked"]
+    assert result["truncated"] is True
+    assert "scan_truncated" in result["missing"]
+
+
+def test_person_evidence_keeps_overlapping_speech_out_of_selection_lists(tmp_path):
+    _store, evidence, target, _recording, _entry = seed_voice_evidence_recording(
+        tmp_path, recording_id="synthetic-overlap", overlap=True
+    )
+    result = evidence.person_evidence(target)
+    assert result["same_speaker"] == []
+    assert result["unlinked"] == []
+    assert result["unusable"][0]["reason"] == "overlap_unverified"
+
+
+def test_person_evidence_requires_a_saved_person(tmp_path):
+    _store, evidence, _target, _recording, _entry = seed_voice_evidence_recording(
+        tmp_path
+    )
+    with pytest.raises(ManagedVoiceEvidenceError, match="saved person"):
+        evidence.person_evidence("missing-person")
+
+
 def test_locator_rejects_paths_and_stale_documents(tmp_path):
     store, evidence, person_id, recording_id, entry_id = seed_voice_evidence_recording(
         tmp_path

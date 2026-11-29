@@ -109,10 +109,15 @@ final class ScarecrowModelsRootRenderTests: XCTestCase {
     }
     private func fixture(width: Int = 720, bridge: RootBridge? = nil,
                          defaults: UserDefaults? = nil, suite: String? = nil,
-                         destination: ScarecrowDesign.Destination = .settings, ordered: Bool = false) throws -> Fixture {
+                         destination: ScarecrowDesign.Destination = .settings,
+                         settingsSection: ScarecrowSettingsSection = .models,
+                         ordered: Bool = false) throws -> Fixture {
         let suiteName = suite ?? "ScarecrowModelsRoot.\(UUID().uuidString)"
         let preferences = try XCTUnwrap(defaults ?? UserDefaults(suiteName: suiteName))
         preferences.set(true, forKey: "ScarecrowMacSidebarExpanded")
+        // These journeys exercise Models from Settings; pin the task so the
+        // selector does not hide the Models card behind its default pane.
+        preferences.set(settingsSection.rawValue, forKey: ScarecrowSettingsSection.storageKey)
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("scarecrow-root-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let wire = bridge ?? RootBridge()
@@ -464,11 +469,12 @@ final class ScarecrowModelsRootRenderTests: XCTestCase {
         }
         XCTAssertEqual(axValue(disclosure, "accessibilityValue") as? NSNumber, 1, "Disclosure did not report expanded")
         try export(f.host, "metadata.extreme.expanded.disclosure")
-        // Every row sits inside the readiness list's document; with the disclosure itself, inside
-        // the Settings page's. SwiftUI reports the disclosure frame wider than its column, so
-        // only the page, which holds that overhang, is asked to contain it.
-        for (scrollID, items) in [("scarecrow.page.settings", [disclosure] + expanded),
-                                  ("models.readiness.scroll", expanded)] {
+        // Expanded rows live in the one Settings page document; Models no
+        // longer adds a fixed-height readiness scroll inside it.
+        XCTAssertFalse(descendants(f.host).compactMap { $0 as? NSScrollView }
+            .contains { $0.accessibilityIdentifier() == "models.readiness.scroll" },
+            "Settings must not nest a fixed Models readiness scroll")
+        for (scrollID, items) in [("scarecrow.page.settings", [disclosure] + expanded)] {
             let scroll = try XCTUnwrap(descendants(f.host).compactMap { $0 as? NSScrollView }
                 .first { $0.accessibilityIdentifier() == scrollID }, "\(scrollID) scroll view missing")
             let document = try XCTUnwrap(scroll.documentView, "\(scrollID) has no document view")

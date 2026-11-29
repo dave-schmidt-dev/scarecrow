@@ -103,6 +103,8 @@ final class ScarecrowTextSizeRenderTests: XCTestCase {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         preferences.set(ScarecrowMacTextSize.standard.rawValue, forKey: ScarecrowMacTextSize.userDefaultsKey)
+        preferences.set(ScarecrowSettingsSection.models.rawValue,
+                        forKey: ScarecrowSettingsSection.storageKey)
         var points: [CGFloat] = []
         for choice in ScarecrowMacTextSize.allCases {
             preferences.set(choice.rawValue, forKey: ScarecrowMacTextSize.userDefaultsKey)

@@ -5,6 +5,7 @@ struct ScarecrowRecordingDefaultsSettingsCard: View {
     @ObservedObject private var model: ScarecrowLocalRecorderViewModel
     @State private var micRows: ScarecrowParticipantRows
     @State private var savedMicNames: [String]
+    @State private var savedPersonNames: [String] = []
     @State private var micIdentityDraft: String
     @State private var savedMicIdentity: String
     @State private var micSaveError: String?
@@ -126,9 +127,20 @@ struct ScarecrowRecordingDefaultsSettingsCard: View {
                     labelWithInfo("Usually at the microphone",
                                   message: ScarecrowSettingsHelp.micIdentity,
                                   identifier: "scarecrow.settings.recordingDefaults.micIdentity.info")
-                    TextField("Name", text: $micIdentityDraft)
-                        .textFieldStyle(.roundedBorder)
-                        .accessibilityIdentifier("scarecrow.settings.recordingDefaults.micIdentity")
+                    HStack {
+                        TextField("Name", text: $micIdentityDraft)
+                            .textFieldStyle(.roundedBorder)
+                            .accessibilityIdentifier("scarecrow.settings.recordingDefaults.micIdentity")
+                        if !savedPersonNames.isEmpty {
+                            Menu("Saved people") {
+                                ForEach(savedPersonNames, id: \.self) { name in
+                                    Button(name) { micIdentityDraft = name }
+                                }
+                            }
+                            .fixedSize()
+                            .accessibilityIdentifier("scarecrow.settings.recordingDefaults.savedPeople")
+                        }
+                    }
 
                     labelWithInfo("Preferred when voices match equally",
                                   message: ScarecrowSettingsHelp.micTieBreak,
@@ -208,6 +220,15 @@ struct ScarecrowRecordingDefaultsSettingsCard: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("scarecrow.settings.recordingDefaults")
+        .task(id: ScarecrowPeopleCapability.isAvailable(in: model.capabilities)) {
+            savedPersonNames = []
+            guard ScarecrowPeopleCapability.isAvailable(in: model.capabilities) else { return }
+            let client = ScarecrowVoiceClient(transport: model.bridge)
+            guard let result = try? await client.listPeople(), !Task.isCancelled else { return }
+            savedPersonNames = Set(result.people.map(\.preferredName)).sorted {
+                $0.localizedStandardCompare($1) == .orderedAscending
+            }
+        }
         .onAppear(perform: restoreMicDraft)
         .onAppear(perform: restoreMicIdentityDraft)
         .onAppear(perform: restoreMeetingTypeDraft)

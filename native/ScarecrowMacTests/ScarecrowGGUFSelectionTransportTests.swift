@@ -155,6 +155,8 @@ final class ScarecrowGGUFSelectionTransportTests: XCTestCase {
             throw error
         }
         let recorder = ScarecrowLocalRecorderViewModel(bridge: bridge, microphonePermission: MountPermission())
+        preferences.set(ScarecrowSettingsSection.models.rawValue,
+                        forKey: ScarecrowSettingsSection.storageKey)
         let keychain = ScarecrowNearbyKeychain(service: suiteName, defaults: preferences, useVolatileStore: true)
         let nearby = ScarecrowMacNearbyViewModel(keychain: keychain, recordingsDirectory: directory)
         XCTAssertEqual(nearby.state, .notPaired)

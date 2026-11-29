@@ -2,6 +2,8 @@ import Foundation
 
 /// The Capture header's readiness badge: a short label, the line under it, and its SF Symbol.
 public struct ScarecrowRecorderAccess: Equatable, Sendable {
+    static let microphoneDenied = Self("NEEDS ACTION", "Microphone access is off.", "mic.slash")
+
     public let label: String
     public let detail: String
     public let symbolName: String

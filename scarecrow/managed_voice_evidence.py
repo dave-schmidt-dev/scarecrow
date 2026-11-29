@@ -12,6 +12,7 @@ from .managed_voice_evidence_audio import (
     resolve_audio_evidence,
 )
 from .managed_voice_evidence_catalog import ManagedVoiceEvidenceCatalogMixin
+from .managed_voice_evidence_people import ManagedVoiceEvidencePeopleMixin
 from .recording_document import (
     DocumentConflictError,
     DocumentReadOnlyError,
@@ -147,7 +148,9 @@ def _has_split(document, entry_id: str) -> bool:
     return isinstance(splits, dict) and entry_id in splits
 
 
-class ManagedVoiceEvidence(ManagedVoiceEvidenceCatalogMixin):
+class ManagedVoiceEvidence(
+    ManagedVoiceEvidenceCatalogMixin, ManagedVoiceEvidencePeopleMixin
+):
     """Read corrected, exact recording evidence and bind it to saved people."""
 
     def __init__(self, document_store: RecordingDocumentStore, lifecycle=None):

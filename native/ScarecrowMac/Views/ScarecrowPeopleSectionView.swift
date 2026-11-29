@@ -18,8 +18,6 @@ public struct ScarecrowPeopleSectionView: View {
             peopleHeading
             searchBar
             peopleList
-            mergeControls
-            previewSection
             if let mgmt = managementModel {
                 deletedPeopleSection(mgmt)
             }
@@ -116,51 +114,28 @@ public struct ScarecrowPeopleSectionView: View {
 
     private func personRow(_ person: ScarecrowPerson) -> some View {
         VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
-            HStack(spacing: ScarecrowDesign.Spacing.s) {
-                TextField(
-                    "Preferred name",
-                    text: Binding(
-                        get: { model.nameDraft(for: person) },
-                        set: { model.nameDrafts[person.personID] = $0 }
-                    )
-                )
-                .textFieldStyle(.roundedBorder)
-                .onSubmit {
-                    Task { await model.savePersonEdit(personID: person.personID) }
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: ScarecrowDesign.Spacing.s) {
+                    preferredNameField(for: person)
+                    suggestionsToggle(for: person)
+                    personEditActions(for: person)
                 }
-                .accessibilityIdentifier(ScarecrowPeopleID.preferredName(person.personID))
-
-                Toggle(
-                    "Suggestions",
-                    isOn: Binding(
-                        get: { person.suggestionsEnabled },
-                        set: { _ in Task { await model.toggleSuggestions(for: person.personID) } }
-                    )
-                )
-                .toggleStyle(.switch)
-                .accessibilityIdentifier(ScarecrowPeopleID.suggestionsToggle(person.personID))
-
-                if model.hasDraft(for: person) {
-                    Button("Save") {
-                        Task { await model.savePersonEdit(personID: person.personID) }
-                    }
-                    .buttonStyle(ScarecrowMacActionButtonStyle())
-                    .disabled(model.isBusy)
-                    .accessibilityIdentifier(ScarecrowPeopleID.save(person.personID))
-                }
-
-                if person.canUndo {
-                    Button("Undo Merge") {
-                        Task { await model.undoMerge(for: person.personID) }
-                    }
-                    .buttonStyle(ScarecrowMacActionButtonStyle())
-                    .accessibilityIdentifier(ScarecrowPeopleID.undoButton(person.personID))
+                VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
+                    preferredNameField(for: person)
+                    suggestionsToggle(for: person)
+                    personEditActions(for: person)
                 }
             }
             .disabled(model.isBusy)
+            let profileLabel = person.selectionLabel(in: model.people)
+            if profileLabel != person.preferredName {
+                Text(profileLabel).scarecrowFont(.caption)
+                    .foregroundStyle(Color.scarecrowTextSecondary)
+            }
 
-            HStack(spacing: ScarecrowDesign.Spacing.s) {
-                Text("Aliases:")
+
+            VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
+                Text("Aliases")
                     .scarecrowFont(.caption)
                     .foregroundStyle(Color.scarecrowTextMuted)
                 TextField(
@@ -171,85 +146,182 @@ public struct ScarecrowPeopleSectionView: View {
                     )
                 )
                 .textFieldStyle(.roundedBorder)
-                .onSubmit {
-                    Task { await model.savePersonEdit(personID: person.personID) }
-                }
+                .onSubmit { Task { await model.savePersonEdit(personID: person.personID) } }
                 .accessibilityIdentifier(ScarecrowPeopleID.aliases(person.personID))
             }
             .disabled(model.isBusy)
 
-            HStack(spacing: ScarecrowDesign.Spacing.m) {
-                Text("\(person.memberIdentities.count) source identity, \(person.referencesCount) references")
-                    .scarecrowFont(.caption)
-                    .foregroundStyle(Color.scarecrowTextSecondary)
-
-                Spacer()
-
-                if managementModel != nil {
-                    Button("Manage References…") {
-                        selectedDetailPerson = person
-                    }
-                    .buttonStyle(ScarecrowMacActionButtonStyle())
-                    .accessibilityIdentifier(ScarecrowVoiceManagementID.personDetail(person.personID))
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: ScarecrowDesign.Spacing.m) {
+                    personSummary(for: person)
+                    Spacer(minLength: ScarecrowDesign.Spacing.s)
+                    personActions(for: person)
                 }
-
-                if model.selectedSourcePersonID == person.personID {
-                    Text("Source for merge")
-                        .scarecrowFont(.caption)
-                        .foregroundStyle(Color.scarecrowAccent)
-                    Button("Clear") { model.selectedSourcePersonID = nil }
-                        .buttonStyle(.borderless)
-                } else if model.selectedTargetPersonID == person.personID {
-                    Text("Target for merge")
-                        .scarecrowFont(.caption)
-                        .foregroundStyle(Color.scarecrowSuccess)
-                    Button("Clear") { model.selectedTargetPersonID = nil }
-                        .buttonStyle(.borderless)
-                } else {
-                    Menu("Select for Merge") {
-                        Button("Merge this into another…") {
-                            model.selectedSourcePersonID = person.personID
-                        }
-                        Button("Merge another into this…") {
-                            model.selectedTargetPersonID = person.personID
-                        }
-                    }
-                    .accessibilityIdentifier(ScarecrowPeopleID.selectMerge(person.personID))
+                VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
+                    personSummary(for: person)
+                    personActions(for: person)
                 }
             }
             .disabled(model.isBusy)
-        }
-        .accessibilityIdentifier(ScarecrowPeopleID.personRow(person.personID))
-    }
 
-    private var mergeControls: some View {
-        Group {
-            if model.selectedSourcePersonID != nil || model.selectedTargetPersonID != nil {
-                HStack(spacing: ScarecrowDesign.Spacing.s) {
-                    Button("Preview Merge…") {
-                        Task { await model.requestMergePreview() }
+            if model.selectedSourcePersonID == person.personID,
+               let targetID = model.selectedTargetPersonID,
+               let target = model.people.first(where: { $0.personID == targetID }) {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: ScarecrowDesign.Spacing.s) {
+                        mergeDestinationSummary(target)
+                        mergePreviewActions(for: person)
                     }
-                    .buttonStyle(ScarecrowMacActionButtonStyle(emphasis: .prominent))
-                    .disabled(model.selectedSourcePersonID == nil || model.selectedTargetPersonID == nil || model.selectedSourcePersonID == model.selectedTargetPersonID)
-                    .accessibilityIdentifier(ScarecrowPeopleID.mergePreviewButton)
-
-                    Button("Cancel Selection") {
-                        model.cancelMerge()
+                    VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
+                        mergeDestinationSummary(target)
+                        mergePreviewActions(for: person)
                     }
-                    .buttonStyle(ScarecrowMacActionButtonStyle())
                 }
             }
-        }
-        .disabled(model.isBusy)
-    }
 
-    private var previewSection: some View {
-        Group {
-            if let preview = model.mergePreview {
+            if let preview = model.mergePreview, preview.sourcePersonID == person.personID {
                 mergePreviewCard(preview)
             }
         }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(ScarecrowPeopleID.personRow(person.personID))
+    }
+
+    private func preferredNameField(for person: ScarecrowPerson) -> some View {
+        TextField(
+            "Preferred name",
+            text: Binding(
+                get: { model.nameDraft(for: person) },
+                set: { model.nameDrafts[person.personID] = $0 }
+            )
+        )
+        .textFieldStyle(.roundedBorder)
+        .onSubmit { Task { await model.savePersonEdit(personID: person.personID) } }
+        .accessibilityIdentifier(ScarecrowPeopleID.preferredName(person.personID))
+    }
+
+    private func suggestionsToggle(for person: ScarecrowPerson) -> some View {
+        Toggle(
+            "Suggestions",
+            isOn: Binding(
+                get: { person.suggestionsEnabled },
+                set: { _ in Task { await model.toggleSuggestions(for: person.personID) } }
+            )
+        )
+        .toggleStyle(.switch)
+        .accessibilityIdentifier(ScarecrowPeopleID.suggestionsToggle(person.personID))
+    }
+
+    private func personEditActions(for person: ScarecrowPerson) -> some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: ScarecrowDesign.Spacing.s) {
+                unsavedDraftNotice(for: person)
+                editActionButtons(for: person)
+            }
+            VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
+                unsavedDraftNotice(for: person)
+                editActionButtons(for: person)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func unsavedDraftNotice(for person: ScarecrowPerson) -> some View {
+        if model.hasDraft(for: person) {
+            Text("Unsaved name or alias edits")
+                .scarecrowFont(.caption)
+                .foregroundStyle(Color.scarecrowWarning)
+                .accessibilityIdentifier(ScarecrowPeopleID.unsavedNotice(person.personID))
+        }
+    }
+
+    private func editActionButtons(for person: ScarecrowPerson) -> some View {
+        HStack(spacing: ScarecrowDesign.Spacing.s) {
+            if model.hasDraft(for: person) {
+                Button("Save") {
+                    Task { await model.savePersonEdit(personID: person.personID) }
+                }
+                .buttonStyle(ScarecrowMacActionButtonStyle())
+                .disabled(model.isBusy)
+                .accessibilityIdentifier(ScarecrowPeopleID.save(person.personID))
+            }
+            if person.canUndo {
+                Button("Undo Merge") {
+                    Task { await model.undoMerge(for: person.personID) }
+                }
+                .buttonStyle(ScarecrowMacActionButtonStyle())
+                .disabled(model.isBusy)
+                .accessibilityIdentifier(ScarecrowPeopleID.undoButton(person.personID))
+            }
+        }
+    }
+
+    private func personSummary(for person: ScarecrowPerson) -> some View {
+        Text("\(person.memberIdentities.count) source identity, \(person.referencesCount) references")
+            .scarecrowFont(.caption)
+            .foregroundStyle(Color.scarecrowTextSecondary)
+    }
+
+    private func personActions(for person: ScarecrowPerson) -> some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: ScarecrowDesign.Spacing.s) {
+                manageReferencesButton(for: person)
+                mergeDestinationMenu(for: person)
+            }
+            VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
+                manageReferencesButton(for: person)
+                mergeDestinationMenu(for: person)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func manageReferencesButton(for person: ScarecrowPerson) -> some View {
+        if managementModel != nil {
+            Button("Manage References…") {
+                selectedDetailPerson = person
+            }
+            .buttonStyle(ScarecrowMacActionButtonStyle())
+            .accessibilityIdentifier(ScarecrowVoiceManagementID.personDetail(person.personID))
+        }
+    }
+
+    private func mergeDestinationMenu(for person: ScarecrowPerson) -> some View {
+        Menu("Merge into…") {
+            ForEach(model.people.filter { $0.personID != person.personID }) { destination in
+                Button(destination.selectionLabel(in: model.people)) {
+                    model.chooseMergeDestination(
+                        sourcePersonID: person.personID,
+                        targetPersonID: destination.personID
+                    )
+                }
+            }
+        }
+        .disabled(model.people.count < 2)
+        .accessibilityIdentifier(ScarecrowPeopleID.mergeDestination(person.personID))
+    }
+
+    private func mergeDestinationSummary(_ target: ScarecrowPerson) -> some View {
+        Text("Destination: \(target.selectionLabel(in: model.people))")
+            .scarecrowFont(.caption)
+            .foregroundStyle(Color.scarecrowTextSecondary)
+    }
+
+    private func mergePreviewActions(for person: ScarecrowPerson) -> some View {
+        HStack(spacing: ScarecrowDesign.Spacing.s) {
+            previewMergeButton(for: person)
+            Button("Cancel") { model.cancelMerge() }
+                .buttonStyle(ScarecrowMacActionButtonStyle())
+        }
+    }
+
+    private func previewMergeButton(for person: ScarecrowPerson) -> some View {
+        Button("Preview Merge…") {
+            Task { await model.requestMergePreview() }
+        }
+        .buttonStyle(ScarecrowMacActionButtonStyle(emphasis: .prominent))
         .disabled(model.isBusy)
+        .accessibilityIdentifier(ScarecrowPeopleID.mergePreviewButton(person.personID))
     }
 
     private var statusNotices: some View {
@@ -285,30 +357,20 @@ public struct ScarecrowPeopleSectionView: View {
                         .scarecrowFont(ScarecrowFont.label)
                         .foregroundStyle(Color.scarecrowTextSecondary)
                     ForEach(mgmt.deletedPeople) { del in
-                        HStack(spacing: ScarecrowDesign.Spacing.s) {
-                            Text(del.displayName)
-                                .scarecrowFont(.body)
-                                .foregroundStyle(Color.scarecrowTextSecondary)
-                            Text("(\(del.personID))")
-                                .scarecrowFont(.caption)
-                                .foregroundStyle(Color.scarecrowTextMuted)
-                            Spacer()
-                            Button("Undo Delete") {
-                                Task {
-                                    _ = await mgmt.undoDeletedPerson(personID: del.personID)
-                                    await model.refresh()
-                                }
+                        ViewThatFits(in: .horizontal) {
+                            HStack(spacing: ScarecrowDesign.Spacing.s) {
+                                Text(del.displayName)
+                                    .scarecrowFont(.body)
+                                    .foregroundStyle(Color.scarecrowTextSecondary)
+                                Spacer(minLength: ScarecrowDesign.Spacing.s)
+                                deletedPersonActions(del, in: mgmt)
                             }
-                            .buttonStyle(ScarecrowMacActionButtonStyle())
-                            .accessibilityIdentifier(ScarecrowVoiceManagementID.deletedUndoButton(del.personID))
-
-                            Button("Permanently Forget…", role: .destructive) {
-                                Task {
-                                    await mgmt.requestDeletedForgetPreview(personID: del.personID)
-                                }
+                            VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
+                                Text(del.displayName)
+                                    .scarecrowFont(.body)
+                                    .foregroundStyle(Color.scarecrowTextSecondary)
+                                deletedPersonActions(del, in: mgmt)
                             }
-                            .buttonStyle(ScarecrowMacActionButtonStyle(emphasis: .destructive))
-                            .accessibilityIdentifier(ScarecrowVoiceManagementID.deletedForgetButton(del.personID))
                         }
                         .padding(ScarecrowDesign.Spacing.xs)
                         .background(Color.scarecrowSurface, in: RoundedRectangle(cornerRadius: 4))
@@ -317,6 +379,41 @@ public struct ScarecrowPeopleSectionView: View {
                 }
             }
         }
+    }
+
+    private func deletedPersonActions(
+        _ person: ScarecrowDeletedPerson,
+        in mgmt: ScarecrowVoiceManagementViewModel
+    ) -> some View {
+        VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
+            undoDeletedPersonButton(person, in: mgmt)
+            forgetDeletedPersonButton(person, in: mgmt)
+        }
+    }
+
+    private func undoDeletedPersonButton(
+        _ person: ScarecrowDeletedPerson,
+        in mgmt: ScarecrowVoiceManagementViewModel
+    ) -> some View {
+        Button("Undo Delete") {
+            Task {
+                _ = await mgmt.undoDeletedPerson(personID: person.personID)
+                await model.refresh()
+            }
+        }
+        .buttonStyle(ScarecrowMacActionButtonStyle())
+        .accessibilityIdentifier(ScarecrowVoiceManagementID.deletedUndoButton(person.personID))
+    }
+
+    private func forgetDeletedPersonButton(
+        _ person: ScarecrowDeletedPerson,
+        in mgmt: ScarecrowVoiceManagementViewModel
+    ) -> some View {
+        Button("Permanently Forget…", role: .destructive) {
+            Task { await mgmt.requestDeletedForgetPreview(personID: person.personID) }
+        }
+        .buttonStyle(ScarecrowMacActionButtonStyle(emphasis: .destructive))
+        .accessibilityIdentifier(ScarecrowVoiceManagementID.deletedForgetButton(person.personID))
     }
 
     private func mergePreviewCard(_ preview: ScarecrowPeoplePreviewResponse) -> some View {
@@ -345,23 +442,34 @@ public struct ScarecrowPeopleSectionView: View {
                 .scarecrowFont(.caption)
                 .foregroundStyle(preview.proposedSuggestionsEnabled ? Color.scarecrowTextSecondary : Color.scarecrowWarning)
 
-            HStack(spacing: ScarecrowDesign.Spacing.s) {
-                Button("Confirm Merge") {
-                    Task { await model.confirmMerge() }
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: ScarecrowDesign.Spacing.s) {
+                    confirmMergeButton
+                    cancelMergeButton
                 }
-                .buttonStyle(ScarecrowMacActionButtonStyle(emphasis: .destructive))
-                .accessibilityIdentifier(ScarecrowPeopleID.mergeConfirmButton)
-
-                Button("Cancel") {
-                    model.cancelMerge()
+                VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
+                    confirmMergeButton
+                    cancelMergeButton
                 }
-                .buttonStyle(ScarecrowMacActionButtonStyle())
-                .accessibilityIdentifier(ScarecrowPeopleID.mergeCancelButton)
             }
         }
         .padding(ScarecrowDesign.Spacing.s)
         .background(Color.scarecrowSurface, in: RoundedRectangle(cornerRadius: 6))
-        .accessibilityIdentifier("scarecrow.people.merge.previewCard")
+        .accessibilityIdentifier(ScarecrowPeopleID.mergePreviewCard(preview.sourcePersonID))
+    }
+
+    private var confirmMergeButton: some View {
+        Button("Confirm Merge") {
+            Task { await model.confirmMerge() }
+        }
+        .buttonStyle(ScarecrowMacActionButtonStyle(emphasis: .destructive))
+        .accessibilityIdentifier(ScarecrowPeopleID.mergeConfirmButton)
+    }
+
+    private var cancelMergeButton: some View {
+        Button("Cancel") { model.cancelMerge() }
+            .buttonStyle(ScarecrowMacActionButtonStyle())
+            .accessibilityIdentifier(ScarecrowPeopleID.mergeCancelButton)
     }
 
     private func referenceDetails(for person: ScarecrowPersonSummary) -> some View {

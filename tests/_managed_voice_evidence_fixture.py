@@ -30,6 +30,8 @@ def seed_voice_evidence_recording(
     overlap: bool = False,
     missing_clock: bool = False,
     multi_range: bool = False,
+    title: str | None = None,
+    date: str | None = None,
 ):
     """Write one synthetic stopped recording with writer-acknowledged ranges."""
     if sum((overlap, missing_clock, multi_range)) > 1:
@@ -46,6 +48,8 @@ def seed_voice_evidence_recording(
         or not isinstance(tone_hz, (int, float))
         or not 80 <= tone_hz <= 3000
         or type(seed) is not int
+        or (title is not None and (not isinstance(title, str) or not title.strip()))
+        or (date is not None and not isinstance(date, str))
     ):
         raise ValueError("invalid synthetic fixture parameters")
     recordings_root = Path(recordings_root)
@@ -71,7 +75,7 @@ def seed_voice_evidence_recording(
         audio_stat.st_ctime_ns,
     ]
 
-    events = [
+    transcripts = [
         {
             "type": "transcript",
             "text": passage_text,
@@ -86,7 +90,7 @@ def seed_voice_evidence_recording(
     ]
     ranges_by_event = [[(0, 2000), (3000, 5000)]] if multi_range else [[(0, 4000)]]
     if overlap:
-        events.append(
+        transcripts.append(
             {
                 "type": "transcript",
                 "text": "synthetic overlapping passage",
@@ -103,11 +107,22 @@ def seed_voice_evidence_recording(
     elif not multi_range:
         ranges_by_event = [[(0, frame_count)]]
 
+    events = []
+    if date is not None:
+        events.append({"type": "session_start", "timestamp": date})
+    if title is not None:
+        events.append({"type": "note", "tag": "NAME", "text": title})
+    events.extend(transcripts)
     raw_lines = [
         (json.dumps(event, separators=(",", ":")) + "\n").encode("utf-8")
-        for event in events
+        for event in transcripts
     ]
-    (session / "transcript.jsonl").write_bytes(b"".join(raw_lines))
+    (session / "transcript.jsonl").write_bytes(
+        b"".join(
+            (json.dumps(event, separators=(",", ":")) + "\n").encode("utf-8")
+            for event in events
+        )
+    )
 
     assets = []
     rows = []
@@ -147,8 +162,13 @@ def seed_voice_evidence_recording(
             "audio_identity": audio_identity,
         }
     )
-    for index, (_event, raw_line, ranges) in enumerate(
-        zip(events, raw_lines, ranges_by_event, strict=True)
+    transcript_rows = [
+        (index, event)
+        for index, event in enumerate(events)
+        if event.get("type") == "transcript"
+    ]
+    for index, ((raw_index, _event), raw_line, ranges) in enumerate(
+        zip(transcript_rows, raw_lines, ranges_by_event, strict=True)
     ):
         envelopes = []
         for range_index, (start, end) in enumerate(ranges):
@@ -185,7 +205,7 @@ def seed_voice_evidence_recording(
         rows.append(
             {
                 "version": 1,
-                "turn_id": f"line-{index}",
+                "turn_id": f"line-{raw_index}",
                 "source_digest": hashlib.sha256(raw_line).hexdigest(),
                 "span_map": FrozenSpanMap(tuple(envelopes)).to_dict(),
             }
@@ -207,8 +227,10 @@ def seed_voice_evidence_recording(
 
     store = RecordingDocumentStore(recordings_root)
     document = store.load_document(recording_id)
-    entry_id = document.entries[0].entry_id
-    entry = document.entries[0]
+    entry = next(
+        value for value in document.entries if value.entry_type == "transcript"
+    )
+    entry_id = entry.entry_id
     assign_voice(
         store,
         recording_id,

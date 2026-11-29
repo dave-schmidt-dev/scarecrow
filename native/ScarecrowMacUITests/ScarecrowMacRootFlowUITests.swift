@@ -350,8 +350,11 @@ final class ScarecrowMacRootFlowUITests: XCTestCase {
     func testRootHelpFocusRecovery() throws {
         try launch()
         pressApp("scarecrow.nav.settings")
-        let settingsScroll = window.scrollViews.firstMatch
+        pressApp("scarecrow.settings.section.models")
+        let settingsScroll = window.scrollViews["scarecrow.page.settings"]
         require(settingsScroll, "Settings outer scroll view")
+        XCTAssertFalse(window.scrollViews["models.readiness.scroll"].exists,
+                       "Model readiness must scroll with the Settings page")
         func logSettingsScrollState(_ phase: String) {
             print("ROOT_HELP_SETTINGS_SCROLL_STATE", phase,
                   "settings.exists=\(settingsScroll.exists)",

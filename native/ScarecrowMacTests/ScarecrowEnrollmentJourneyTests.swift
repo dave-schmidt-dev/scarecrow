@@ -14,14 +14,14 @@ final class ScarecrowEnrollmentJourneyTests: XCTestCase {
         XCTAssertEqual(model.selection(for: .positiveHoldout), .init(recordingID: "rec-2", entryID: "pass-b"))
         XCTAssertEqual(model.selection(for: .negativeHoldout), .init(recordingID: "rec-3", entryID: "pass-c"))
 
-        let linked = await model.bindPassage(
-            for: .negativeHoldout,
-            personID: "PersonB",
-            expectedRevision: 1,
-            confirmed: true
-        )
+        let unlinked = try XCTUnwrap(model.evidence?.unlinked.first(where: { $0.entryID == "pass-d" }))
+        model.beginLink(unlinked)
+        model.setLinkTargetPersonID("PersonB")
+        XCTAssertTrue(model.reviewPassageLink())
+        let linked = await model.confirmPassageLink()
         XCTAssertTrue(linked)
-        XCTAssertEqual(model.selectedPassage(for: .negativeHoldout)?.libraryPersonID, "PersonB")
+        XCTAssertEqual(model.selectedCandidate(for: .negativeHoldout)?.personID, "PersonB")
+        XCTAssertEqual(model.selectedCandidate(for: .negativeHoldout)?.recordingID, "rec-3")
 
         await model.requestEnrollmentPreview(personID: "PersonA")
         let preview = try XCTUnwrap(model.enrollmentPreview)
@@ -54,7 +54,7 @@ final class ScarecrowEnrollmentJourneyTests: XCTestCase {
         await model.requestEnrollmentPreview(personID: "PersonA")
         XCTAssertNotNil(model.enrollmentPreview)
 
-        model.selectPassage(for: .enrollment, entryID: "pass-a-alt")
+        XCTAssertTrue(model.selectEvidence(recordingID: "rec-1", entryID: "pass-a-alt", for: .enrollment))
         XCTAssertNil(model.enrollmentPreview)
         let applied = await model.confirmEnrollment(personID: "PersonA")
         XCTAssertFalse(applied)
@@ -98,7 +98,7 @@ final class ScarecrowEnrollmentJourneyTests: XCTestCase {
         XCTAssertFalse(refusal.hasScore)
         XCTAssertEqual(
             ScarecrowEnrollmentCopy.conflict("need_same_and_different_person_holdouts"),
-            "Choose one holdout linked to this person and one linked to someone else."
+            "Choose one comparison turn linked to this person and one linked to someone else."
         )
         let applied = await model.confirmEnrollment(personID: "PersonA")
         XCTAssertFalse(applied)
@@ -129,6 +129,9 @@ final class ScarecrowEnrollmentJourneyTests: XCTestCase {
 
         _ = try await client.managedRecordings()
         XCTAssertEqual(bridge.requestTimeouts.last?.timeout, 20)
+
+        _ = try await client.managedPersonEvidence(personID: "PersonA")
+        XCTAssertEqual(bridge.requestTimeouts.last?.timeout, 60)
 
         _ = try await client.managedEnrollmentPreview(
             personID: "PersonA",
@@ -168,15 +171,28 @@ final class ScarecrowEnrollmentJourneyTests: XCTestCase {
             host.appearance = NSAppearance(named: .darkAqua)
             host.layoutSubtreeIfNeeded()
 
-            let rendered = try ScarecrowRenderedText.read(host).lowercased()
+            let rendered = try ScarecrowRenderedText.read(
+                host,
+                customWords: ["Comparison", "Reference", "Recording", "Suggested"],
+                usesLanguageCorrection: true
+            ).lowercased()
             let compact = rendered.filter { $0.isLetter || $0.isNumber }
-            XCTAssertTrue(compact.contains("enrollmentsourcea"), "source picker label at width \(width): \(rendered)")
-            XCTAssertTrue(compact.contains("samespeakerholdoutb"), "positive holdout picker label at width \(width): \(rendered)")
-            XCTAssertTrue(compact.contains("differentspeakerholdoutc"), "negative holdout picker label at width \(width): \(rendered)")
-            XCTAssertTrue(compact.contains("readytoaddreference"), "preview result at width \(width): \(rendered)")
-            XCTAssertTrue(compact.contains("before3correct1wrong"), "score counts at width \(width): \(rendered)")
-            XCTAssertTrue(compact.contains("olderreferenceslack"), "model limitation at width \(width): \(rendered)")
-            XCTAssertTrue(compact.contains("comparisonislimited"), "scope of comparison at width \(width): \(rendered)")
+            XCTAssertTrue(compact.contains("addavoicereference"),
+                          "person-first heading at width \(width): \(rendered)")
+            XCTAssertTrue(compact.contains("voicesampletoadd"), "enrollment role label at width \(width): \(rendered)")
+            XCTAssertTrue(compact.contains("samepersonanotherrecording"), "same-person label at width \(width): \(rendered)")
+            XCTAssertTrue(compact.contains("differentsavedperson"), "different-person label at width \(width): \(rendered)")
+            XCTAssertTrue(compact.contains("suggested"), "automatic choices are labeled at width \(width): \(rendered)")
+            XCTAssertTrue(compact.contains("weeklysyn"), "enrollment recording at width \(width): \(rendered)")
+            XCTAssertTrue(compact.contains("planningcall"), "same-person recording at width \(width): \(rendered)")
+            XCTAssertTrue(compact.contains("separateinterview"), "different-person recording at width \(width): \(rendered)")
+            XCTAssertTrue(compact.contains("readytoaddthisreference"), "preview result at width \(width): \(rendered)")
+            XCTAssertTrue(compact.contains("correct34"), "correct counts at width \(width): \(rendered)")
+            XCTAssertTrue(compact.contains("wrongperson10"), "wrong-person counts at width \(width): \(rendered)")
+            XCTAssertTrue(compact.contains("noconfidentmatch00"), "unmatched counts at width \(width): \(rendered)")
+            XCTAssertTrue(compact.contains("someolderreferencescouldnotbechecked"),
+                          "older-reference limitation at width \(width): \(rendered)")
+            XCTAssertTrue(compact.contains("onlytheselectedturns"), "scope of comparison at width \(width): \(rendered)")
         }
     }
 }

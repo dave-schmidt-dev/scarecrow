@@ -17,18 +17,21 @@ public struct ScarecrowPersonDetailView: View {
     }
 
     public var body: some View {
-        VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.m) {
-            profileBanner
-            Divider()
-            referencesSection
-            Divider()
-            enrollmentSection
-            Divider()
-            destructiveSection
-            noticesSection
+        ScrollView {
+            VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.m) {
+                profileBanner
+                Divider()
+                referencesSection
+                Divider()
+                enrollmentSection
+                Divider()
+                destructiveSection
+                noticesSection
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(ScarecrowDesign.Spacing.m)
         }
-        .padding(ScarecrowDesign.Spacing.m)
-        .frame(minWidth: 420, maxWidth: 640)
+        .frame(minWidth: 320, idealWidth: 520, maxWidth: .infinity, minHeight: 360, maxHeight: .infinity)
         .task {
             await model.selectPerson(personID: person.personID)
         }
@@ -41,7 +44,7 @@ public struct ScarecrowPersonDetailView: View {
             }
         }
         .confirmationDialog(
-            "Confirm Operation",
+            "\(confirmButtonTitle) for \(person.preferredName)?",
             isPresented: Binding(
                 get: { model.pendingPreview != nil },
                 set: { if !$0 { model.cancelChangePreview() } }
@@ -79,20 +82,15 @@ public struct ScarecrowPersonDetailView: View {
                         ScarecrowMotifView(motif: .waitCompact, size: 14, isDecorative: true)
                     }
                 }
-                HStack(spacing: ScarecrowDesign.Spacing.s) {
-                    Text(String(format: "%.1fs exact calibrated audio", model.exactSeconds))
-                        .scarecrowFont(.caption)
-                        .foregroundStyle(Color.scarecrowSuccess)
-                    if model.legacyCount > 0 {
-                        Text("\(model.legacyCount) legacy (uncalibrated)")
-                            .scarecrowFont(.caption)
-                            .foregroundStyle(Color.scarecrowWarning)
-                    }
-                }
+                Text(referenceSummary)
+                    .scarecrowFont(.caption)
+                    .foregroundStyle(Color.scarecrowTextSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
                 if model.legacyCount > 0 {
-                    Text("Legacy references are preserved for history but cannot be used for matching until newly enrolled.")
+                    Text("\(model.legacyCount) older reference\(model.legacyCount == 1 ? "" : "s") kept for history. They are not used for matching.")
                         .scarecrowFont(.caption2)
-                        .foregroundStyle(Color.scarecrowTextMuted)
+                        .foregroundStyle(Color.scarecrowWarning)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
             Spacer()
@@ -103,12 +101,27 @@ public struct ScarecrowPersonDetailView: View {
         }
     }
 
+    private var referenceSummary: String {
+        if model.isBusy && model.references.isEmpty {
+            return "Loading saved voice references…"
+        }
+        if model.references.isEmpty {
+            return "No saved voice references yet."
+        }
+        let verified = model.references.filter(\.isVerified).count
+        let seconds = String(format: "%.1f", model.exactSeconds)
+        if verified == 0 {
+            return "No verified references yet."
+        }
+        return "\(verified) verified reference\(verified == 1 ? "" : "s") · \(seconds) s of verified reference audio"
+    }
+
     // MARK: - References List
 
     private var referencesSection: some View {
         VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
             HStack {
-                Text("Enrolled Voice References")
+                Text("Saved Voice References")
                     .scarecrowFont(ScarecrowFont.label)
                     .foregroundStyle(Color.scarecrowTextPrimary)
                 Spacer()
@@ -122,13 +135,21 @@ public struct ScarecrowPersonDetailView: View {
             }
 
             if model.references.isEmpty {
-                Text("No voice references recorded for this person.")
+                Text("Link a speaking turn below, then use it to add a voice reference.")
                     .scarecrowFont(.caption)
                     .foregroundStyle(Color.scarecrowTextMuted)
+                    .fixedSize(horizontal: false, vertical: true)
             } else {
                 VStack(spacing: ScarecrowDesign.Spacing.xs) {
-                    ForEach(model.references) { ref in
+                    ForEach(model.references.filter(\.isVerified)) { ref in
                         referenceRow(ref)
+                    }
+                    let older = model.references.filter { !$0.isVerified }
+                    if !older.isEmpty {
+                        DisclosureGroup("Older references (\(older.count))") {
+                            ForEach(older) { ref in referenceRow(ref) }
+                        }
+                        .accessibilityIdentifier("scarecrow.voicemanagement.references.older")
                     }
                 }
             }
@@ -136,29 +157,47 @@ public struct ScarecrowPersonDetailView: View {
     }
 
     private func referenceRow(_ ref: ScarecrowManagedReferenceRow) -> some View {
-        HStack(spacing: ScarecrowDesign.Spacing.s) {
-            VStack(alignment: .leading, spacing: 0) {
-                Text(ref.recordingTitle ?? "Recording Reference")
-                    .scarecrowFont(.body)
-                    .foregroundStyle(Color.scarecrowTextPrimary)
-                HStack(spacing: ScarecrowDesign.Spacing.xs) {
-                    Text(ref.sourceKind == "exact" ? "Exact Calibrated" : "Legacy")
-                        .scarecrowFont(.caption2)
-                        .foregroundStyle(ref.sourceKind == "exact" ? Color.scarecrowSuccess : Color.scarecrowWarning)
-                    if let dur = ref.durationSeconds {
-                        Text(String(format: "· %.1fs", dur))
-                            .scarecrowFont(.caption2)
-                            .foregroundStyle(Color.scarecrowTextSecondary)
-                    }
-                    if let ch = ref.channel {
-                        Text("· Ch \(ch)")
-                            .scarecrowFont(.caption2)
-                            .foregroundStyle(Color.scarecrowTextMuted)
-                    }
+        VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: ScarecrowDesign.Spacing.s) {
+                    referenceLabel(ref)
+                    Spacer()
+                    referenceActions(ref)
+                }
+                VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
+                    referenceLabel(ref)
+                    referenceActions(ref)
                 }
             }
-            Spacer()
+            referenceDetails(ref)
+        }
+        .padding(ScarecrowDesign.Spacing.xs)
+        .background(Color.scarecrowSurface, in: RoundedRectangle(cornerRadius: 4))
+        .accessibilityIdentifier(ScarecrowVoiceManagementID.referenceRow(ref.referenceID))
+    }
 
+    private func referenceLabel(_ ref: ScarecrowManagedReferenceRow) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text(ref.isVerified ? "Verified voice sample" : "Older voice sample")
+                .scarecrowFont(.body)
+                .foregroundStyle(ref.isVerified ? Color.scarecrowTextPrimary : Color.scarecrowTextSecondary)
+            HStack(spacing: ScarecrowDesign.Spacing.xs) {
+                Text(ref.recordingLabel)
+                if let timestamp = ref.timestampLabel {
+                    Text("· \(timestamp)")
+                }
+                if let duration = ref.durationSeconds ?? ref.legacySeconds {
+                    Text(String(format: "· %.1f s", duration))
+                }
+            }
+            .scarecrowFont(.caption2)
+            .foregroundStyle(Color.scarecrowTextMuted)
+        }
+    }
+
+    @ViewBuilder
+    private func referenceActions(_ ref: ScarecrowManagedReferenceRow) -> some View {
+        HStack(spacing: ScarecrowDesign.Spacing.s) {
             if ref.playable {
                 if model.playingReferenceID == ref.referenceID {
                     Button("Stop") {
@@ -192,9 +231,42 @@ public struct ScarecrowPersonDetailView: View {
             .buttonStyle(ScarecrowMacActionButtonStyle(emphasis: .destructive))
             .accessibilityIdentifier(ScarecrowVoiceManagementID.removeRefButton(ref.referenceID))
         }
-        .padding(ScarecrowDesign.Spacing.xs)
-        .background(Color.scarecrowSurface, in: RoundedRectangle(cornerRadius: 4))
-        .accessibilityIdentifier(ScarecrowVoiceManagementID.referenceRow(ref.referenceID))
+    }
+
+    private func referenceDetails(_ ref: ScarecrowManagedReferenceRow) -> some View {
+        DisclosureGroup {
+            VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
+                Text(referenceDetailSummary(ref))
+                if let source = ref.sourceLabel {
+                    Text("Source: \(source)")
+                }
+                if let timestamp = ref.timestampLabel {
+                    Text("Time: \(timestamp)")
+                }
+                if let duration = ref.durationSeconds ?? ref.legacySeconds {
+                    Text(String(format: "Reference length: %.1f s", duration))
+                }
+            }
+            .scarecrowFont(.caption2)
+            .foregroundStyle(Color.scarecrowTextMuted)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.top, ScarecrowDesign.Spacing.xs)
+        } label: {
+            Text("Details")
+                .scarecrowFont(.caption2)
+                .foregroundStyle(Color.scarecrowTextMuted)
+        }
+        .accessibilityIdentifier(ScarecrowVoiceManagementID.referenceDetails(ref.referenceID))
+    }
+
+    private func referenceDetailSummary(_ ref: ScarecrowManagedReferenceRow) -> String {
+        if ref.isVerified && ref.playable {
+            return "This sample has verified source audio and can be played."
+        }
+        if ref.isVerified {
+            return "This sample has verified source audio, but it cannot be played right now."
+        }
+        return "This older sample has no verified source audio. Its saved history is kept, but it is not used for matching."
     }
 
     // MARK: - Enrollment Section
@@ -206,22 +278,18 @@ public struct ScarecrowPersonDetailView: View {
     // MARK: - Destructive Profile Actions
 
     private var destructiveSection: some View {
-        HStack(spacing: ScarecrowDesign.Spacing.s) {
-            Button("Delete Person Profile…", role: .destructive) {
+        VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
+            Button("Delete Profile…", role: .destructive) {
                 Task {
                     await model.requestChangePreview(personID: person.personID, operation: "delete_person")
                 }
             }
             .buttonStyle(ScarecrowMacActionButtonStyle(emphasis: .destructive))
             .accessibilityIdentifier(ScarecrowVoiceManagementID.deletePersonButton)
-
-            Button("Permanently Forget…", role: .destructive) {
-                Task {
-                    await model.requestChangePreview(personID: person.personID, operation: "forget")
-                }
-            }
-            .buttonStyle(ScarecrowMacActionButtonStyle(emphasis: .destructive))
-            .accessibilityIdentifier(ScarecrowVoiceManagementID.forgetButton)
+            Text("You can restore this person from Deleted Profiles.")
+                .scarecrowFont(.caption2)
+                .foregroundStyle(Color.scarecrowTextMuted)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -233,16 +301,19 @@ public struct ScarecrowPersonDetailView: View {
                 Text(notice)
                     .scarecrowFont(.caption)
                     .foregroundStyle(Color.scarecrowError)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             if let applied = model.lastAppliedNotice {
                 Text(applied)
                     .scarecrowFont(.caption)
                     .foregroundStyle(Color.scarecrowSuccess)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             if let reason = model.playerReason {
                 Text(reason)
                     .scarecrowFont(.caption2)
                     .foregroundStyle(Color.scarecrowWarning)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }
@@ -265,12 +336,12 @@ public struct ScarecrowPersonDetailView: View {
 
     private func confirmationMessage(for prev: ScarecrowReferenceChangePreviewResponse) -> String {
         let references = "\(prev.affectedReferences) reference\(prev.affectedReferences == 1 ? "" : "s")"
-        let impact = prev.affectedReferences == 1 ? "1 reference is affected." : "\(references) are affected."
+        let impact = prev.affectedReferences == 1 ? "One reference is affected." : "\(references) are affected."
         switch prev.operation {
         case "remove_reference":
-            return "This will remove the selected reference. \(impact) You can undo this action."
+            return "This removes the selected saved reference. \(impact) You can undo this action."
         case "delete_person":
-            return "This will remove \(person.preferredName) and \(references). The profile moves to Recoverable Deleted Profiles, where you can restore or permanently forget it."
+            return "This moves \(person.preferredName) and \(references) to recoverable deleted profiles, where you can restore or permanently forget them."
         case "forget":
             return "This permanently erases \(person.preferredName) and \(references) from the local voice library. This cannot be undone."
         case "undo":

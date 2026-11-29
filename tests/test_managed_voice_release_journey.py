@@ -230,6 +230,7 @@ def test_enroll_exact_evidence_play_remove_undo_delete_and_forget(tmp_path):
             speaker_name=speaker_name,
             passage_text=passage_text,
             frame_count=160000,
+            title=f"Recording {recording_id}",
         )
         for recording_id, person_id, tone_hz, seed, speaker_name, passage_text in (
             (
@@ -276,6 +277,21 @@ def test_enroll_exact_evidence_play_remove_undo_delete_and_forget(tmp_path):
         for _seeded_store, _evidence, person_id, recording_id, entry_id in seeded:
             _bind(runtime, store, recording_id, entry_id, person_id)
 
+        discovered = _managed(
+            runtime, "managed_person_evidence", person_id=target_person
+        )
+        assert discovered["schema"] == "managed_person_evidence_v1"
+        assert {row["recording_id"] for row in discovered["same_speaker"]} == {
+            "enrollment-a",
+            "positive-b",
+        }
+        assert [row["recording_id"] for row in discovered["different_speaker"]] == [
+            "negative-c"
+        ]
+        assert discovered["different_speaker"][0]["person_id"] == other_person
+        assert discovered["different_speaker"][0]["person_name"] == "Speaker B"
+        assert discovered["missing"] == []
+
         enrollment, positive, negative = [(item[3], item[4]) for item in seeded]
 
         def selection(item):
@@ -316,6 +332,7 @@ def test_enroll_exact_evidence_play_remove_undo_delete_and_forget(tmp_path):
         )
         assert exact_reference["source_kind"] == "exact"
         assert exact_reference["playable"] is True
+        assert exact_reference["recording_title"] == "Recording enrollment-a"
         resolved = evidence.resolve(*enrollment)
         manifest, clip = _read_open_clip(
             runtime, target_person, reference_id, "exact-reference"
@@ -376,3 +393,17 @@ def test_enroll_exact_evidence_play_remove_undo_delete_and_forget(tmp_path):
         } == transcript_bytes
     finally:
         runtime.shutdown()
+
+
+def test_reference_titles_only_read_contained_recordings(tmp_path):
+    from scarecrow.voice_reference_lifecycle import ReferenceLifecycle
+
+    root = tmp_path / "library"
+    root.mkdir()
+    outside = tmp_path / "2026-05-01_12-00-00_outside-title"
+    outside.mkdir()
+    name = "2026-05-01_13-00-00_link"
+    (root / name).symlink_to(outside, target_is_directory=True)
+    lifecycle = ReferenceLifecycle(root)
+    assert lifecycle._recording_title(name) == ""
+    assert lifecycle._recording_title(str(outside)) == ""

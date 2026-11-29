@@ -14,7 +14,7 @@ public final class ScarecrowVoiceReviewViewModel: ObservableObject {
         case failed(String)
     }
 
-    public static let pendingNotice = "Pending reference · not used for matching until calibrated"
+    public static let pendingNotice = "Pending reference · not used for matching until verified"
     public static let unavailableNotice = "Voice admission unavailable (source audio not ready). The name is saved."
     public static let namesOnlyNotice = "Name saved. No voice reference was kept."
 
@@ -48,7 +48,7 @@ public final class ScarecrowVoiceReviewViewModel: ObservableObject {
     /// Visible state text; a pending reference is never described as used for matching.
     public var statusText: String? {
         if let reference, reference.isPending { return Self.pendingNotice }
-        if let reference, reference.isUsedForMatching { return "Active reference · calibrated" }
+        if let reference, reference.isUsedForMatching { return ScarecrowVoicesViewModel.activeNotice }
         switch phase {
         case .idle, .working: return nil
         case .namesOnly: return Self.namesOnlyNotice

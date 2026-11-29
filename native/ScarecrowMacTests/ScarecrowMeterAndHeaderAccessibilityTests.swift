@@ -111,23 +111,36 @@ final class ScarecrowMeterAndHeaderAccessibilityTests: XCTestCase {
         AX.enable(for: self)
         let mounted = try mount(.settings, textSize: .defaultChoice, width: 1280)
         await AX.drain(mounted.host)
-        for title in ["Appearance", ScarecrowDesign.SettingsCard.recordings.title] {
-            let found = await heading(labelled: title, in: mounted.host)
-            let element = try XCTUnwrap(found, "\(title) must render")
-            let role = AX.value(element, "accessibilityRole") as? String
-            XCTAssertEqual(role, "AXHeading",
-                "\(title): role=\(role ?? "nil") subrole=\(AX.value(element, "accessibilitySubrole") as? String ?? "nil")")
-        }
+        let appearance = await heading(labelled: "Appearance", in: mounted.host)
+        let appearanceElement = try XCTUnwrap(appearance, "Appearance must render")
+        XCTAssertEqual(AX.value(appearanceElement, "accessibilityRole") as? String, "AXHeading",
+            "Appearance: role=\(AX.value(appearanceElement, "accessibilityRole") as? String ?? "nil")")
+
+        let recordingsTask = await AX.element(
+            ScarecrowSettingsSection.recordings.navigationIdentifier, in: mounted.host)
+        let recordingsButton = try XCTUnwrap(
+            recordingsTask, "The Recordings task must be reachable")
+        XCTAssertTrue(ScarecrowHostingAccessibility.performPress(recordingsButton) ?? false)
+        await AX.drain(mounted.host)
+        let recordings = await heading(
+            labelled: ScarecrowDesign.SettingsCard.recordings.title, in: mounted.host)
+        let recordingsElement = try XCTUnwrap(recordings, "Recordings must render")
+        XCTAssertEqual(AX.value(recordingsElement, "accessibilityRole") as? String, "AXHeading",
+            "Recordings: role=\(AX.value(recordingsElement, "accessibilityRole") as? String ?? "nil")")
+        let staleAppearance = await heading(
+            labelled: "Appearance", in: mounted.host, timeout: 0.3)
+        XCTAssertNil(staleAppearance, "Only the selected task's pane is composed")
     }
 
-    /// The first element whose label or value is exactly `title`.
+    /// The first heading whose label or value is exactly `title`.
     private func heading(labelled title: String, in host: NSView, timeout: TimeInterval = 15) async -> NSObject? {
         let deadline = Date().addingTimeInterval(timeout)
         repeat {
             await AX.drain(host, duration: 0.05)
             if let found = AX.elements(in: host).first(where: {
-                AX.value($0, "accessibilityLabel") as? String == title
-                    || AX.value($0, "accessibilityValue") as? String == title
+                AX.value($0, "accessibilityRole") as? String == "AXHeading"
+                    && (AX.value($0, "accessibilityLabel") as? String == title
+                        || AX.value($0, "accessibilityValue") as? String == title)
             }) { return found }
         } while Date() < deadline
         return nil

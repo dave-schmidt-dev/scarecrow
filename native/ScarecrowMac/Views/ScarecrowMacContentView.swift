@@ -93,6 +93,13 @@ public struct ScarecrowMacContentView: View {
     @State var speakerEditor: ScarecrowSpeakerPopoverViewModel?
     @AppStorage(ScarecrowMacTextSize.userDefaultsKey)
     var textSizeRawValue = ScarecrowMacTextSize.defaultChoice.rawValue
+    /// The Settings task the owner last used. Persisting it means returning to
+    /// Settings resumes the same pane instead of resetting the task list.
+    @AppStorage(ScarecrowSettingsSection.storageKey)
+    var settingsSectionRawValue = ScarecrowSettingsSection.defaultSection.rawValue
+    /// Long-lived Voices and People state, so unsent drafts survive a Settings
+    /// task change or a trip through Capture or Recordings.
+    @StateObject var settingsVoiceModels: ScarecrowSettingsVoiceModels
     /// The sidebar is always visible. Its stored width is remembered across
     /// launches; below the label threshold it resolves to the icon rail.
     /// Dragging the divider and the header toggle both write it.
@@ -184,9 +191,12 @@ public struct ScarecrowMacContentView: View {
          componentDraftStorage: UserDefaults? = .standard,
          nearbyModel: ScarecrowMacNearbyViewModel? = nil,
          recordingsModel: ScarecrowMacRecordingsViewModel? = nil,
-         initialDestination: ScarecrowDesign.Destination = .capture) {
+         initialDestination: ScarecrowDesign.Destination = .capture,
+         settingsVoiceModels: ScarecrowSettingsVoiceModels? = nil) {
         self.model = model
         _selection = State(initialValue: initialDestination)
+        _settingsVoiceModels = StateObject(wrappedValue:
+            settingsVoiceModels ?? ScarecrowSettingsVoiceModels(bridge: model.bridge))
         _componentsModel = StateObject(wrappedValue: ScarecrowModelsViewModel(
             client: componentClient, configured: configuredComponents, selectionClient: selectionClient,
             summaryTemplateClient: summaryTemplateClient, connectionClient: connectionClient,

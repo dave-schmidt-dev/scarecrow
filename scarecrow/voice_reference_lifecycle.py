@@ -80,7 +80,14 @@ class ReferenceLifecycle(LifecycleOpsMixin):
             undo_available = self._undo_is_current(
                 person_id, known, voice, state, _identity
             )
+        title_cache: dict[str, str] = {}
         for row in rows:
+            recording_id = row.pop("_recording_id", None)
+            if isinstance(recording_id, str):
+                if recording_id not in title_cache:
+                    title_cache[recording_id] = self._recording_title(recording_id)
+                if title_cache[recording_id]:
+                    row["recording_title"] = title_cache[recording_id]
             row["playable"] = False
             locator = row.pop("_locator", None)
             if row["source_kind"] == "exact" and locator is not None:
