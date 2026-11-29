@@ -13,6 +13,8 @@ from scarecrow.speaker_review import (
 )
 from tests._speaker_review_support import (
     _CapturedOutput,
+    _make_library,
+    _make_session_with_emb,
     _make_two_cluster_session,
     _ScriptedInput,
     _write_sidecar,
@@ -135,3 +137,80 @@ def test_prompt_cluster_with_no_text_still_named(tmp_path: Path) -> None:
     assert saved == {"SPEAKER_00": "Mike", "SPEAKER_01": "Unknown"}
     output_text = "\n".join(out.lines)
     assert "(no transcript text matched this cluster)" in output_text
+
+
+def test_review_saves_name_but_rejects_two_short_occurrences(tmp_path: Path) -> None:
+    """Separated six-second turns do not pass by totaling twelve seconds."""
+    events = _make_session_with_emb(
+        tmp_path,
+        labels=["SPEAKER_00"],
+        seg1_segments=[
+            {"start": 0.0, "end": 6.0, "speaker": "SPEAKER_00"},
+            {"start": 7.0, "end": 13.0, "speaker": "SPEAKER_00"},
+        ],
+    )
+    library = _make_library(tmp_path)
+    out = _CapturedOutput()
+
+    ok = prompt_for_speaker_review(
+        tmp_path,
+        1,
+        events,
+        input_fn=_ScriptedInput(["Alice"]),
+        output_fn=out,
+        library=library,
+    )
+
+    assert ok is True
+    assert load_speaker_overrides(tmp_path) == {"SPEAKER_00": "Alice"}
+    assert library.stats()["total_samples"] == 0
+    assert any("12s speaking" in line for line in out.lines)
+
+
+def test_review_admits_exactly_ten_seconds(tmp_path: Path) -> None:
+    events = _make_session_with_emb(
+        tmp_path,
+        labels=["SPEAKER_00"],
+        seg1_segments=[{"start": 0.0, "end": 10.0, "speaker": "SPEAKER_00"}],
+    )
+    library = _make_library(tmp_path)
+
+    ok = prompt_for_speaker_review(
+        tmp_path,
+        1,
+        events,
+        input_fn=_ScriptedInput(["Alice"]),
+        output_fn=_CapturedOutput(),
+        library=library,
+    )
+
+    assert ok is True
+    assert library.stats()["samples_per_speaker"] == {"Alice": 1}
+    assert library._speakers["Alice"][0]["meta"]["duration_s"] == 10.0
+
+
+def test_review_never_combines_different_speakers_for_duration(tmp_path: Path) -> None:
+    events = _make_session_with_emb(
+        tmp_path,
+        seg1_segments=[
+            {"start": 0.0, "end": 6.0, "speaker": "SPEAKER_00"},
+            {"start": 7.0, "end": 13.0, "speaker": "SPEAKER_01"},
+        ],
+    )
+    library = _make_library(tmp_path)
+
+    ok = prompt_for_speaker_review(
+        tmp_path,
+        1,
+        events,
+        input_fn=_ScriptedInput(["Alice", "Bob"]),
+        output_fn=_CapturedOutput(),
+        library=library,
+    )
+
+    assert ok is True
+    assert load_speaker_overrides(tmp_path) == {
+        "SPEAKER_00": "Alice",
+        "SPEAKER_01": "Bob",
+    }
+    assert library.stats()["total_samples"] == 0

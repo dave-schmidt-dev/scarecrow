@@ -238,8 +238,13 @@ struct ScarecrowVoicesSettingsHost: View {
     @ObservedObject private var people: ScarecrowPeopleViewModel
     private let management: ScarecrowVoiceManagementViewModel
     private let capabilities: Set<String>
+    private let onOpenSourceRecording: ((String) -> Void)?
+    private let onOpenRecordings: (() -> Void)?
 
-    init(models: ScarecrowSettingsVoiceModels, capabilities: Set<String>) {
+    init(models: ScarecrowSettingsVoiceModels, capabilities: Set<String>, onOpenRecordings: (() -> Void)? = nil,
+         onOpenSourceRecording: ((String) -> Void)? = nil) {
+        self.onOpenSourceRecording = onOpenSourceRecording
+        self.onOpenRecordings = onOpenRecordings
         _voices = ObservedObject(wrappedValue: models.voices)
         _people = ObservedObject(wrappedValue: models.people)
         management = models.management
@@ -283,7 +288,9 @@ struct ScarecrowVoicesSettingsHost: View {
                     if peopleAvailable {
                         ScarecrowPeopleSectionView(
                             model: people,
-                            managementModel: managementAvailable ? management : nil
+                            managementModel: managementAvailable ? management : nil,
+                            onOpenRecordings: onOpenRecordings,
+                            onOpenSourceRecording: onOpenSourceRecording
                         )
                     }
                 }

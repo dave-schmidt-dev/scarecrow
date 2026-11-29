@@ -10,6 +10,7 @@ private final class ReviewBridge: ScarecrowBridgeServing {
     var references: [String: Any] = [:]
     var names: [String: String] = [:]
     var artifactAvailable = true
+    var unavailableReason: String?
     func connect() async {}
     func disconnect() {}
     func reconfigure(recordingsDirectory: URL) async {}
@@ -45,6 +46,7 @@ private final class ReviewBridge: ScarecrowBridgeServing {
         var status = "names_only", reason = "remember_off_or_unconfirmed", created = false
         if payload["remember_on"] as? Bool == true, payload["confirmed"] as? Bool == true {
             if !artifactAvailable { status = "unavailable"; reason = "missing_artifact" }
+            else if let unavailableReason { status = "unavailable"; reason = unavailableReason }
             else if references[label] != nil { status = "pending"; reason = "already_pending" }
             else {
                 status = "pending"; reason = "created"; created = true
@@ -129,6 +131,41 @@ final class ScarecrowVoiceReviewTests: XCTestCase {
         let admission = try await client.confirmReference(label: "S1", name: "Ann", rememberOn: true,
                                                           confirmed: true, jobID: nil)
         XCTAssertEqual(admission, .unavailable("missing_artifact"))
+    }
+
+    func testAdmissionReasonsHaveAccurateActionableCopy() async {
+        let cases = [
+            (
+                "duration_below_10s",
+                "This clip is under 10 seconds. Your name is saved. Choose a longer passage to add a voice sample."
+            ),
+            (
+                "invalid_source_duration",
+                "The clip length could not be verified. Your name is saved. Choose another passage."
+            ),
+            (
+                "capacity_full",
+                "This person already has 10 saved voice clips. Your name is saved. Open Settings > Voices & People to remove a clip before adding another."
+            ),
+            (
+                "capacity_unavailable",
+                "Scarecrow could not verify this person's saved clip count. Your name is saved. Check Settings > Voices & People before trying again."
+            ),
+        ]
+
+        for (reason, expectedCopy) in cases {
+            let (bridge, client) = make()
+            bridge.unavailableReason = reason
+            let model = ScarecrowVoiceReviewViewModel(client: client, label: "S1", name: "Ann")
+            model.rememberOn = true
+
+            await model.confirm()
+
+            XCTAssertEqual(model.phase, .unavailable(reason), reason)
+            XCTAssertEqual(model.statusText, expectedCopy, reason)
+            XCTAssertEqual(bridge.names["S1"], "Ann", reason)
+            XCTAssertNil(model.reference, reason)
+        }
     }
 
     func testPendingReferenceIsLabeledNotUsedForMatching() async throws {

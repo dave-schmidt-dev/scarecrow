@@ -4,6 +4,14 @@ import ScarecrowShared
 // MARK: - Person-first evidence loading and selection
 
 public extension ScarecrowVoiceManagementViewModel {
+    /// Saved clips shown in the profile's single list, older entries included.
+    var savedClipCount: Int { references.count }
+
+    /// The profile cannot accept another saved clip at this ceiling.
+    var isProfileFull: Bool {
+        savedClipCount >= ScarecrowPersonEvidenceLimits.maximumSavedClips
+    }
+
     /// Load the saved people used by the explicit linking picker.
     func loadSavedPeople() async {
         guard selectedPersonID != nil else { return }
@@ -67,12 +75,21 @@ public extension ScarecrowVoiceManagementViewModel {
         reconcileLinkState(with: response)
         let same = Set(response.sameSpeaker.map(\.selection))
         let different = Set(response.differentSpeaker.map(\.selection))
+        let longEnough = Set(
+            response.sameSpeaker.filter(\.isEligibleForEnrollment).map(\.selection)
+        )
         var changed = false
         for role in ScarecrowEnrollmentEvidenceRole.allCases {
             guard let selection = evidenceSelections[role] else { continue }
-            let valid = role.usesSameSpeakerList
-                ? same.contains(selection)
-                : different.contains(selection)
+            let valid: Bool
+            switch role {
+            case .enrollment:
+                valid = longEnough.contains(selection)
+            case .positiveHoldout:
+                valid = same.contains(selection)
+            case .negativeHoldout:
+                valid = different.contains(selection)
+            }
             if !valid {
                 evidenceSelections[role] = nil
                 suggestedRoles.remove(role)
@@ -113,7 +130,7 @@ public extension ScarecrowVoiceManagementViewModel {
         guard let evidence else { return }
         let roles = ScarecrowEnrollmentEvidenceRole.allCases
         let candidates: [ScarecrowEnrollmentEvidenceRole: [ScarecrowPersonEvidenceCandidate]] = [
-            .enrollment: evidence.sameSpeaker,
+            .enrollment: evidence.sameSpeaker.filter(\.isEligibleForEnrollment),
             .positiveHoldout: evidence.sameSpeaker,
             .negativeHoldout: evidence.differentSpeaker,
         ]
@@ -168,21 +185,26 @@ public extension ScarecrowVoiceManagementViewModel {
             setSelection(nil, for: role)
         }
         if evidenceSelections[.enrollment] == nil,
-           let first = evidence.sameSpeaker.first(where: { !isRecordingUsedElsewhere($0, for: .enrollment) }) {
+           let first = candidates[.enrollment]?.first(where: {
+               !isRecordingUsedElsewhere($0, for: .enrollment)
+           }) {
             setSelection(first.selection, for: .enrollment, suggested: true)
         }
-        if evidenceSelections[.positiveHoldout] == nil,
-           let second = evidence.sameSpeaker.first(where: {
-               $0.recordingID != evidenceSelections[.enrollment]?.recordingID
-                   && !isRecordingUsedElsewhere($0, for: .positiveHoldout)
-           }) {
-            setSelection(second.selection, for: .positiveHoldout, suggested: true)
-        }
-        if evidenceSelections[.negativeHoldout] == nil,
-           let third = evidence.differentSpeaker.first(where: {
-               !isRecordingUsedElsewhere($0, for: .negativeHoldout)
-           }) {
-            setSelection(third.selection, for: .negativeHoldout, suggested: true)
+        // A comparison is only useful once a clip long enough to add is chosen.
+        if evidenceSelections[.enrollment] != nil {
+            if evidenceSelections[.positiveHoldout] == nil,
+               let second = evidence.sameSpeaker.first(where: {
+                   $0.recordingID != evidenceSelections[.enrollment]?.recordingID
+                       && !isRecordingUsedElsewhere($0, for: .positiveHoldout)
+               }) {
+                setSelection(second.selection, for: .positiveHoldout, suggested: true)
+            }
+            if evidenceSelections[.negativeHoldout] == nil,
+               let third = evidence.differentSpeaker.first(where: {
+                   !isRecordingUsedElsewhere($0, for: .negativeHoldout)
+               }) {
+                setSelection(third.selection, for: .negativeHoldout, suggested: true)
+            }
         }
     }
 
@@ -190,7 +212,13 @@ public extension ScarecrowVoiceManagementViewModel {
 
     func candidates(for role: ScarecrowEnrollmentEvidenceRole) -> [ScarecrowPersonEvidenceCandidate] {
         guard let evidence else { return [] }
-        return role.usesSameSpeakerList ? evidence.sameSpeaker : evidence.differentSpeaker
+        let available = role.usesSameSpeakerList
+            ? evidence.sameSpeaker
+            : evidence.differentSpeaker
+        guard role == .enrollment else { return available }
+        // Only the enrollment clip has a minimum length. Short same-person
+        // turns remain selectable for the comparison roles.
+        return available.filter(\.isEligibleForEnrollment)
     }
 
     func selection(for role: ScarecrowEnrollmentEvidenceRole) -> ScarecrowEnrollmentEvidenceSelection? {
@@ -296,6 +324,13 @@ public extension ScarecrowVoiceManagementViewModel {
         for code in evidence.missing {
             append(ScarecrowPersonEvidenceCopy.missing(code))
         }
+        if isProfileFull {
+            append(ScarecrowPersonEvidenceLimits.fullMessage(savedClipCount: references.count))
+        }
+        let hasEnrollmentCandidate = evidence.sameSpeaker.contains(where: \.isEligibleForEnrollment)
+        if !evidence.sameSpeaker.isEmpty && !hasEnrollmentCandidate {
+            append(ScarecrowPersonEvidenceLimits.enrollmentTooShortMessage)
+        }
         if let enrollment = evidenceSelections[.enrollment],
            let positive = evidenceSelections[.positiveHoldout],
            let negative = evidenceSelections[.negativeHoldout] {
@@ -307,7 +342,7 @@ public extension ScarecrowVoiceManagementViewModel {
             if recordings.count < 3 {
                 append("Choose enrollment, same-speaker and different-speaker turns from three different recordings.")
             }
-        } else if !evidence.sameSpeaker.isEmpty {
+        } else if hasEnrollmentCandidate {
             append("Choose a turn for every part of the comparison.")
         }
         if evidence.unreadableRecordings > 0 && !evidence.missing.contains("some_recordings_unreadable") {
@@ -321,12 +356,24 @@ public extension ScarecrowVoiceManagementViewModel {
         if isLoadingEvidence { return "Finding turns linked to this person…" }
         if let evidenceError { return evidenceError }
         guard let evidence else { return "Finding turns linked to this person…" }
+        if isProfileFull { return ScarecrowPersonEvidenceLimits.fullMessage(savedClipCount: references.count) }
+        let hasEnrollmentCandidate = evidence.sameSpeaker.contains(where: \.isEligibleForEnrollment)
+        if !hasEnrollmentCandidate {
+            if evidenceSelections[.enrollment] == nil, !evidence.sameSpeaker.isEmpty {
+                return ScarecrowPersonEvidenceLimits.enrollmentTooShortMessage
+            }
+            if evidenceSelections[.enrollment] == nil, !evidence.unlinked.isEmpty {
+                return "Link a turn to this person before adding a clip."
+            }
+        }
         for role in ScarecrowEnrollmentEvidenceRole.allCases {
             guard evidenceSelections[role] != nil else {
                 return evidenceGuidance.first ?? "Choose evidence for every part of the comparison."
             }
         }
-        guard evidence.sameSpeaker.contains(where: { evidenceSelections[.enrollment] == $0.selection }),
+        guard evidence.sameSpeaker.contains(where: {
+                  evidenceSelections[.enrollment] == $0.selection && $0.isEligibleForEnrollment
+              }),
               evidence.sameSpeaker.contains(where: { evidenceSelections[.positiveHoldout] == $0.selection }),
               evidence.differentSpeaker.contains(where: { evidenceSelections[.negativeHoldout] == $0.selection }) else {
             return "The selected turns are no longer available. Choose them again."

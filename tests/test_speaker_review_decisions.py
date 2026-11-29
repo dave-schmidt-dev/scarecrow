@@ -63,7 +63,7 @@ def _library_with_mike(tmp_path: Path) -> tuple[Path, np.ndarray]:
     lib_dir.mkdir()
     mike_vec = _make_unit_vec(seed=42)
     lib = _make_library(lib_dir)
-    _admit_sample(lib, "Mike", mike_vec, duration_s=8.0)
+    _admit_sample(lib, "Mike", mike_vec, duration_s=10.0)
     lib.save()
     return lib_dir / "known_speakers.json", mike_vec
 
@@ -74,7 +74,7 @@ def _one_cluster_session(session_dir: Path, embedding: np.ndarray) -> list[dict]
         session_dir,
         labels=["SPEAKER_00"],
         embeddings=[embedding],
-        seg1_segments=[{"start": 0.0, "end": 8.0, "speaker": "SPEAKER_00"}],
+        seg1_segments=[{"start": 0.0, "end": 10.0, "speaker": "SPEAKER_00"}],
     )
 
 

@@ -533,3 +533,57 @@ class TestLabelLoop:
             "skipped speaker data from 1 recording" in line for line in output.lines
         )
         assert not any(session_dir.name in line for line in output.lines)
+
+    def test_separate_short_turns_keep_name_but_fail_admission(
+        self, tmp_path: Path
+    ) -> None:
+        session_dir = tmp_path / "2026-01-13_10-00-00"
+        session_dir.mkdir()
+        _write_label_fixture(
+            session_dir,
+            labels_per_seg=[["SPEAKER_00"]],
+            emb_duration_s=6.0,
+        )
+        diar_path = session_dir / "diarization_sys.json"
+        diar = json.loads(diar_path.read_text(encoding="utf-8"))
+        diar["segments"] = [
+            {"start": 0.0, "end": 6.0, "speaker": "SPEAKER_00"},
+            {"start": 7.0, "end": 13.0, "speaker": "SPEAKER_00"},
+        ]
+        diar_path.write_text(json.dumps(diar), encoding="utf-8")
+        library = _make_library(tmp_path)
+        output = _CapturedOutput()
+
+        result = label_session(
+            session_dir,
+            library,
+            input_fn=_ScriptedInput(["Alice"]),
+            output_fn=output,
+        )
+
+        assert result.segments_provenance == {"1": {"SPEAKER_00": "Alice"}}
+        assert result.flat_speakers_json == {"SPEAKER_00": "Alice"}
+        assert result.admitted_samples == []
+        assert library.stats()["total_samples"] == 0
+        assert any("12s speaking" in line for line in output.lines)
+
+    def test_exact_ten_second_occurrence_is_admitted(self, tmp_path: Path) -> None:
+        session_dir = tmp_path / "2026-01-14_10-00-00"
+        session_dir.mkdir()
+        _write_label_fixture(
+            session_dir,
+            labels_per_seg=[["SPEAKER_00"]],
+            emb_duration_s=10.0,
+        )
+        library = _make_library(tmp_path)
+
+        result = label_session(
+            session_dir,
+            library,
+            input_fn=_ScriptedInput(["Alice"]),
+            output_fn=_CapturedOutput(),
+        )
+
+        assert len(result.admitted_samples) == 1
+        assert library.stats()["samples_per_speaker"] == {"Alice": 1}
+        assert library._speakers["Alice"][0]["meta"]["duration_s"] == 10.0

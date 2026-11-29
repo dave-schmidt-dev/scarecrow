@@ -1,42 +1,49 @@
 import SwiftUI
 import ScarecrowShared
 
-/// Person-first enrollment: choose turns already linked to people, or link an
-/// unlinked turn when the profile has no suitable evidence.
+/// Person-first enrollment: add one saved clip from passages already linked to
+/// people. Short passages stay usable only for comparisons.
 struct ScarecrowVoiceEnrollmentSection: View {
     @ObservedObject var model: ScarecrowVoiceManagementViewModel
     let person: ScarecrowPerson
+    var onOpenRecordings: (() -> Void)? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
-            Text("Add a Voice Reference")
-                .scarecrowFont(ScarecrowFont.label)
-                .foregroundStyle(Color.scarecrowTextPrimary)
-                .accessibilityAddTraits(.isHeader)
-            Text("Choose turns that are already linked to people. Recording names do not tell us who spoke.")
-                .scarecrowFont(.caption)
-                .foregroundStyle(Color.scarecrowTextMuted)
-                .fixedSize(horizontal: false, vertical: true)
+            if !model.isProfileFull {
+                Text("Add a Voice Clip")
+                    .scarecrowFont(ScarecrowFont.label)
+                    .foregroundStyle(Color.scarecrowTextPrimary)
+                    .accessibilityAddTraits(.isHeader)
+                Text(ScarecrowPersonEvidenceLimits.explanation)
+                    .scarecrowFont(.caption)
+                    .foregroundStyle(Color.scarecrowTextMuted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
 
             evidenceBody
 
-            if let evidence = model.evidence {
-                if !evidence.unusable.isEmpty { unusableDisclosure(evidence.unusable) }
-                ScarecrowEnrollmentLinkingSection(
-                    model: model,
-                    initiallyExpanded: evidence.sameSpeaker.isEmpty && evidence.differentSpeaker.isEmpty
-                )
+            if !model.isProfileFull, let evidence = model.evidence {
+                if !evidence.unusable.isEmpty {
+                    unusableDisclosure(evidence.unusable)
+                }
+                if !evidence.unlinked.isEmpty {
+                    ScarecrowEnrollmentLinkingSection(
+                        model: model,
+                        initiallyExpanded: model.candidates(for: .enrollment).isEmpty
+                    )
+                }
             }
         }
         .confirmationDialog(
-            "Link this turn to the selected person?",
+            "Confirm this speaker?",
             isPresented: Binding(
                 get: { model.pendingPassageLink != nil },
                 set: { if !$0 { model.cancelLinkReview() } }
             )
         ) {
             if let request = model.pendingPassageLink {
-                Button("Link Turn to \(request.personName)") {
+                Button("Set Speaker to \(request.personName)") {
                     Task { _ = await model.confirmPassageLink() }
                 }
                 .accessibilityIdentifier(ScarecrowVoiceManagementID.evidenceLinkConfirmApply)
@@ -56,10 +63,12 @@ struct ScarecrowVoiceEnrollmentSection: View {
 
     @ViewBuilder
     private var evidenceBody: some View {
-        if model.isLoadingEvidence {
+        if model.isProfileFull {
+            EmptyView()
+        } else if model.isLoadingEvidence {
             HStack(spacing: ScarecrowDesign.Spacing.s) {
                 ProgressView().controlSize(.small)
-                Text("Finding turns linked to people…")
+                Text("Finding passages linked to people…")
                     .scarecrowFont(.caption)
                     .foregroundStyle(Color.scarecrowTextSecondary)
             }
@@ -79,8 +88,12 @@ struct ScarecrowVoiceEnrollmentSection: View {
             .padding(ScarecrowDesign.Spacing.s)
             .background(Color.scarecrowSurface, in: RoundedRectangle(cornerRadius: 4))
         } else if let evidence = model.evidence {
-            if evidence.sameSpeaker.isEmpty, evidence.differentSpeaker.isEmpty {
-                emptyEvidence(evidence)
+            if model.candidates(for: .enrollment).isEmpty {
+                if evidence.unlinked.isEmpty {
+                    noUsableSpeechState(evidence)
+                } else {
+                    linkFirstState(evidence)
+                }
             } else {
                 roleRows
                 readiness
@@ -90,18 +103,51 @@ struct ScarecrowVoiceEnrollmentSection: View {
         }
     }
 
-    private func emptyEvidence(_ evidence: ScarecrowPersonEvidenceResponse) -> some View {
-        VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
-            Text(evidence.sameSpeaker.isEmpty
-                 ? "No turns are linked to \(person.preferredName) yet."
-                 : "There are not enough linked turns to check this reference yet.")
+    private func noUsableSpeechState(_ evidence: ScarecrowPersonEvidenceResponse) -> some View {
+        let hasShortTurns = !evidence.sameSpeaker.isEmpty
+        return VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
+            Text(hasShortTurns
+                 ? "No clip is long enough to add yet."
+                 : "No voice clip is ready for \(person.preferredName) yet.")
                 .scarecrowFont(.caption)
                 .foregroundStyle(Color.scarecrowTextSecondary)
                 .fixedSize(horizontal: false, vertical: true)
-            guidanceLines
+            Text(hasShortTurns
+                 ? "Choose a longer clip in Recordings."
+                 : "In a recording where \(person.preferredName) speaks, select a passage and confirm \(person.preferredName) as the speaker.")
+                .scarecrowFont(.caption2)
+                .foregroundStyle(Color.scarecrowTextMuted)
+                .fixedSize(horizontal: false, vertical: true)
+            if let onOpenRecordings {
+                Button("Open Recordings", action: onOpenRecordings)
+                    .buttonStyle(ScarecrowMacActionButtonStyle(emphasis: .prominent))
+                    .accessibilityIdentifier(ScarecrowPersonEvidenceID.openRecordings)
+            }
         }
         .padding(ScarecrowDesign.Spacing.s)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color.scarecrowSurface, in: RoundedRectangle(cornerRadius: 4))
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(ScarecrowVoiceManagementID.evidenceEmpty)
+    }
+
+    private func linkFirstState(_ evidence: ScarecrowPersonEvidenceResponse) -> some View {
+        VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
+            Text(evidence.sameSpeaker.isEmpty
+                 ? "No voice clip is ready for \(person.preferredName) yet."
+                 : "No clip is long enough to add yet.")
+                .scarecrowFont(.caption)
+                .foregroundStyle(Color.scarecrowTextSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Text("Choose a clip where \(person.preferredName) speaks, then confirm \(person.preferredName) as the speaker below.")
+                .scarecrowFont(.caption2)
+                .foregroundStyle(Color.scarecrowTextMuted)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(ScarecrowDesign.Spacing.s)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.scarecrowSurface, in: RoundedRectangle(cornerRadius: 4))
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier(ScarecrowVoiceManagementID.evidenceEmpty)
     }
 
@@ -147,7 +193,7 @@ struct ScarecrowVoiceEnrollmentSection: View {
             } else {
                 Text(candidates.isEmpty
                      ? emptyCandidateReason(role)
-                     : "Choose a turn for this part of the comparison.")
+                     : "Choose a passage for this comparison.")
                     .scarecrowFont(.caption2)
                     .foregroundStyle(Color.scarecrowWarning)
                     .fixedSize(horizontal: false, vertical: true)
@@ -155,6 +201,7 @@ struct ScarecrowVoiceEnrollmentSection: View {
         }
         .padding(ScarecrowDesign.Spacing.xs)
         .background(Color.scarecrowSurface, in: RoundedRectangle(cornerRadius: 4))
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier(ScarecrowVoiceManagementID.evidenceRoleRow(role))
     }
 
@@ -183,7 +230,7 @@ struct ScarecrowVoiceEnrollmentSection: View {
         candidates: [ScarecrowPersonEvidenceCandidate]
     ) -> some View {
         if candidates.isEmpty {
-            Text("No eligible turns")
+            Text("No passages available")
                 .scarecrowFont(.caption2)
                 .foregroundStyle(Color.scarecrowWarning)
         } else {
@@ -197,7 +244,7 @@ struct ScarecrowVoiceEnrollmentSection: View {
                     .disabled(model.isCandidateTaken(candidate, for: role))
                 }
             } label: {
-                Label("Choose Turn", systemImage: "chevron.up.chevron.down")
+                Label("Choose passage", systemImage: "chevron.up.chevron.down")
                     .scarecrowFont(.caption)
             }
             .menuStyle(.borderlessButton)
@@ -211,7 +258,7 @@ struct ScarecrowVoiceEnrollmentSection: View {
         _ candidate: ScarecrowPersonEvidenceCandidate,
         for role: ScarecrowEnrollmentEvidenceRole
     ) -> String {
-        var value = "\(candidate.recordingLabel) · \(candidate.timestampLabel)"
+        var value = "\(candidate.recordingLabel) · \(candidate.timestampLabel) · \(candidate.durationLabel)"
         if role == .negativeHoldout, let name = candidate.personName {
             value += " · \(name)"
         }
@@ -221,20 +268,31 @@ struct ScarecrowVoiceEnrollmentSection: View {
     private func emptyCandidateReason(_ role: ScarecrowEnrollmentEvidenceRole) -> String {
         switch role {
         case .enrollment:
-            return "No usable turn is linked to \(person.preferredName)."
+            if model.evidence?.sameSpeaker.isEmpty == false {
+                return "No clip is long enough to add yet."
+            }
+                return "No passage is available for \(person.preferredName)."
         case .positiveHoldout:
-            return "No second usable turn is linked to \(person.preferredName)."
+            return "No other passage from \(person.preferredName) is available."
         case .negativeHoldout:
-            return "No usable turn is linked to a different saved person."
+            return "No passage from another saved person is available."
         }
     }
 
     private var readiness: some View {
         Group {
-            if model.enrollmentBlockingReason != nil {
-                guidanceLines
+            if let reason = model.enrollmentBlockingReason {
+                if model.evidenceGuidance.isEmpty {
+                    Text(reason)
+                        .scarecrowFont(.caption2)
+                        .foregroundStyle(Color.scarecrowWarning)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier(ScarecrowVoiceManagementID.evidenceMissing)
+                } else {
+                    guidanceLines
+                }
             } else {
-                Text("Ready to compare. The three turns come from different recordings.")
+                Text("Ready to compare. The three passages come from different recordings.")
                     .scarecrowFont(.caption)
                     .foregroundStyle(Color.scarecrowSuccess)
                     .fixedSize(horizontal: false, vertical: true)
@@ -243,8 +301,13 @@ struct ScarecrowVoiceEnrollmentSection: View {
     }
 
     private var guidanceLines: some View {
-        VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
-            ForEach(model.evidenceGuidance, id: \.self) { line in
+        let guidance = model.evidenceGuidance.map { line in
+            line == ScarecrowPersonEvidenceLimits.enrollmentTooShortMessage
+                ? "Choose a longer passage or link another passage."
+                : line
+        }
+        return VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
+            ForEach(guidance, id: \.self) { line in
                 Text(line)
                     .scarecrowFont(.caption2)
                     .foregroundStyle(Color.scarecrowWarning)
@@ -257,7 +320,7 @@ struct ScarecrowVoiceEnrollmentSection: View {
     private var previewControls: some View {
         VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
             HStack(spacing: ScarecrowDesign.Spacing.s) {
-                Button("Preview Enrollment") {
+                Button("Preview Clip") {
                     Task { await model.requestEnrollmentPreview(personID: person.personID) }
                 }
                 .buttonStyle(ScarecrowMacActionButtonStyle())
@@ -265,7 +328,7 @@ struct ScarecrowVoiceEnrollmentSection: View {
                 .accessibilityIdentifier(ScarecrowVoiceManagementID.enrollmentPreviewButton)
 
                 if let preview = model.enrollmentPreview {
-                    Button("Add Voice Reference") {
+                    Button("Add Voice Clip") {
                         Task { _ = await model.confirmEnrollment(personID: person.personID) }
                     }
                     .buttonStyle(ScarecrowMacActionButtonStyle(emphasis: .prominent))
@@ -316,7 +379,7 @@ struct ScarecrowVoiceEnrollmentSection: View {
 
     private func previewCard(_ preview: ScarecrowManagedEnrollmentPreviewResponse) -> some View {
         VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
-            Text(preview.canApply ? "Ready to add this reference" : "This reference needs attention")
+            Text(preview.canApply ? "Ready to add this clip" : "This clip needs attention")
                 .scarecrowFont(.caption)
                 .foregroundStyle(preview.canApply ? Color.scarecrowSuccess : Color.scarecrowError)
 
@@ -329,7 +392,7 @@ struct ScarecrowVoiceEnrollmentSection: View {
                     .foregroundStyle(Color.scarecrowTextSecondary)
                     .fixedSize(horizontal: false, vertical: true)
                 if preview.modelCompatibility == "legacy_checkpoint_unverified" {
-                    Text("Some older references could not be checked. This preview covers only the selected turns.")
+                    Text("Some older clips could not be checked. This preview covers only the selected turns.")
                         .scarecrowFont(.caption2)
                         .foregroundStyle(Color.scarecrowTextMuted)
                         .fixedSize(horizontal: false, vertical: true)

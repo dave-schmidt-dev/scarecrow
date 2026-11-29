@@ -154,7 +154,7 @@ public final class ScarecrowMacRecordingsViewModel: ObservableObject {
     /// A request whose folder the catalog now lists; the library consumes it once.
     @Published public private(set) var openRequest: OpenRequest?
     /// Waiting for the first refresh started at or after `generation` to deliver rows.
-    private var pendingOpen: (request: OpenRequest, generation: Int)?
+    private var pendingOpen: (request: OpenRequest, generation: Int, onUnavailable: (() -> Void)?)?
     private var openToken = 0
     /// Test seam: replaces the disk catalog read.
     var loadRowsOverride: (@MainActor () async throws -> [ScarecrowMacRecordingRow])?
@@ -322,12 +322,13 @@ public final class ScarecrowMacRecordingsViewModel: ObservableObject {
     /// The request is decided by the first refresh that completes after it: a catalog
     /// without that folder, or a failed read, drops it rather than leaving it to
     /// hijack a later selection.
-    public func requestOpen(address: String, tab: String = "Summary", reviewTimedOut: Bool = false) {
+    public func requestOpen(address: String, tab: String = "Summary", reviewTimedOut: Bool = false,
+                            onUnavailable: (() -> Void)? = nil) {
         cancelOpenRequest()
-        guard let folder = Self.folderName(address) else { refresh(); return }
+        guard let folder = Self.folderName(address) else { refresh(); onUnavailable?(); return }
         openToken += 1
         refresh()
-        pendingOpen = (OpenRequest(address: folder, tab: tab, reviewTimedOut: reviewTimedOut, token: openToken), refreshGeneration)
+        pendingOpen = (OpenRequest(address: folder, tab: tab, reviewTimedOut: reviewTimedOut, token: openToken), refreshGeneration, onUnavailable)
     }
 
     /// Drops any open request, waiting or matched.
@@ -350,6 +351,8 @@ public final class ScarecrowMacRecordingsViewModel: ObservableObject {
         pendingOpen = nil
         if loaded, rows.contains(where: { $0.canonicalDirectoryName == pending.request.address }) {
             openRequest = pending.request
+        } else {
+            pending.onUnavailable?()
         }
     }
 

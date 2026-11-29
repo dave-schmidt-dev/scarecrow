@@ -19,6 +19,7 @@ from scarecrow.speaker_library import (
 )
 from scarecrow.speaker_library.matching import validate_admission
 from scarecrow.speaker_library.persistence import read_library_data
+from scarecrow.speaker_library.primitives import _count_person_samples
 from scarecrow.voice_reference_lifecycle_model import (
     _SHA256,
     EnrollmentGuard,
@@ -30,6 +31,7 @@ from scarecrow.voice_reference_lifecycle_model import (
     _library_bytes,
     _locator,
     _managed_reference_id,
+    _person,
     _validate_model_pin,
     _voice_data,
     make_enrollment_guard,
@@ -80,14 +82,13 @@ class ReferenceLifecycle(LifecycleOpsMixin):
             undo_available = self._undo_is_current(
                 person_id, known, voice, state, _identity
             )
-        title_cache: dict[str, str] = {}
+        source_cache: dict[str, dict[str, str]] = {}
         for row in rows:
             recording_id = row.pop("_recording_id", None)
             if isinstance(recording_id, str):
-                if recording_id not in title_cache:
-                    title_cache[recording_id] = self._recording_title(recording_id)
-                if title_cache[recording_id]:
-                    row["recording_title"] = title_cache[recording_id]
+                if recording_id not in source_cache:
+                    source_cache[recording_id] = self._recording_source(recording_id)
+                row.update(source_cache[recording_id])
             row["playable"] = False
             locator = row.pop("_locator", None)
             if row["source_kind"] == "exact" and locator is not None:
@@ -280,8 +281,40 @@ class ReferenceLifecycle(LifecycleOpsMixin):
         """Resolve one valid V1 member and return its revision-bound write guard."""
         person_id = validate_bounded_text(person_id, "person_id")
         with store_guard(self.root):
-            target = self._enrollment_target_unlocked(person_id)
-            return copy.deepcopy(target)
+            return copy.deepcopy(
+                self._enrollment_target_with_person_state_unlocked(person_id)
+            )
+
+    def _person_sample_state_unlocked(self, person_id: str) -> tuple[int, dict]:
+        """Return aggregate count and linked voice rows for a saved person."""
+        identity = _identity_data(self.root)
+        if identity is None or person_id not in identity["people"]:
+            raise ReferenceLifecycleError("person is no longer available")
+        person = _person(person_id, identity["people"][person_id])
+        known = read_library_data(self.root / "known_speakers.json")
+        known_speakers = known["speakers"] if isinstance(known, dict) else {}
+        voice = _voice_data(self.root)
+        member_refs = [(member.source, member.member_id) for member in person.members]
+        count = _count_person_samples(member_refs, known_speakers, voice["references"])
+        linked_voice_references = {
+            member_id: voice["references"].get(member_id)
+            for source, member_id in member_refs
+            if source == "voice_references"
+        }
+        return count, linked_voice_references
+
+    def _enrollment_target_with_person_state_unlocked(self, person_id: str) -> dict:
+        """Bind a preview guard to current samples across all linked members."""
+        target = self._enrollment_target_unlocked(person_id)
+        sample_count, voice_references = self._person_sample_state_unlocked(person_id)
+        target["person_sample_count"] = sample_count
+        target["locator_index_revision"] = _digest(
+            {
+                "lifecycle_references": target["locator_index_revision"],
+                "person_voice_references": voice_references,
+            }
+        )
+        return target
 
     @staticmethod
     def make_enrollment_guard(
@@ -355,11 +388,11 @@ class ReferenceLifecycle(LifecycleOpsMixin):
             "meta": asdict(meta),
         }
         reason = validate_admission(vector, meta, EMBEDDING_MODEL_ID)
-        if reason not in (None, "duration_below_5s"):
+        if reason is not None:
             raise ReferenceLifecycleError(f"enrollment was refused: {reason}")
         with store_guard(self.root, create=True):  # noqa: SIM117
             with canonical_source_locks(self.root):
-                target = self._enrollment_target_unlocked(person_id)
+                target = self._enrollment_target_with_person_state_unlocked(person_id)
                 if target["member_id"] != member_id or guard != self._guard_dict(
                     self._guard_from_target(guard, target)
                 ):
@@ -383,7 +416,7 @@ class ReferenceLifecycle(LifecycleOpsMixin):
                     raise StaleLifecyclePreview("selected speaker member disappeared")
                 if sample["sample_id"] in {row["sample_id"] for row in samples}:
                     raise ReferenceLifecycleError("this sample is already enrolled")
-                if len(samples) >= MAX_SAMPLES_PER_PERSON:
+                if target["person_sample_count"] >= MAX_SAMPLES_PER_PERSON:
                     raise ReferenceLifecycleError("speaker reference capacity is full")
                 state = read_state(self.root)
                 self._validate_state(state)

@@ -53,8 +53,26 @@ public final class ScarecrowVoiceReviewViewModel: ObservableObject {
         case .idle, .working: return nil
         case .namesOnly: return Self.namesOnlyNotice
         case .pending: return Self.pendingNotice
-        case .unavailable: return Self.unavailableNotice
+        case .unavailable(let reason): return Self.unavailableCopy(for: reason)
         case .failed(let message): return message
+        }
+    }
+
+    /// Maps admission reasons from the Python wire response to a useful next step.
+    public static func unavailableCopy(for reason: String) -> String {
+        switch reason {
+        case "missing_artifact":
+            return unavailableNotice
+        case "duration_below_10s":
+            return "This clip is under 10 seconds. Your name is saved. Choose a longer passage to add a voice sample."
+        case "invalid_source_duration":
+            return "The clip length could not be verified. Your name is saved. Choose another passage."
+        case "capacity_full":
+            return "This person already has 10 saved voice clips. Your name is saved. Open Settings > Voices & People to remove a clip before adding another."
+        case "capacity_unavailable":
+            return "Scarecrow could not verify this person's saved clip count. Your name is saved. Check Settings > Voices & People before trying again."
+        default:
+            return "The voice sample could not be saved. Your name is saved. Check Settings > Voices & People."
         }
     }
 

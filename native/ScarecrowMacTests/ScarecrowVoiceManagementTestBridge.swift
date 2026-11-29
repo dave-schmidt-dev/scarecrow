@@ -260,6 +260,7 @@ final class VoiceManagementTestBridge: ScarecrowBridgeServing {
                     "playable": ref.playable
                 ]
                 if let t = ref.recordingTitle { d["recording_title"] = t }
+                if let id = ref.sourceRecordingID { d["source_recording_id"] = id }
                 if let c = ref.channel { d["channel"] = c }
                 if let s = ref.startSeconds { d["start_seconds"] = s }
                 if let e = ref.endSeconds { d["end_seconds"] = e }
@@ -267,10 +268,13 @@ final class VoiceManagementTestBridge: ScarecrowBridgeServing {
                 if let l = ref.legacySeconds { d["legacy_seconds"] = l }
                 return d
             }
+            let exactSeconds = legacyOnlyReferences
+                ? 0
+                : visible.filter(\.isVerified).reduce(0) { $0 + ($1.durationSeconds ?? 0) }
             return ok([
                 "schema": "managed_references_v1",
                 "references": refDicts,
-                "exact_seconds": legacyOnlyReferences ? 0 : 3.5,
+                "exact_seconds": exactSeconds,
                 "legacy_count": visible.filter { $0.sourceKind == "legacy" }.count,
                 "undo_available": true
             ])
@@ -541,6 +545,7 @@ final class VoiceManagementTestBridge: ScarecrowBridgeServing {
             "revision": value.revision,
         ]
         if let reason = value.reason { row["reason"] = reason }
+        if let canEnroll = value.canEnroll { row["can_enroll"] = canEnroll }
         return row
     }
 }

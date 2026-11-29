@@ -28,6 +28,7 @@ final class ScarecrowPersonEvidenceTests: XCTestCase {
 
         // Every excerpt is deliberately misleading; only the explicit binding counts.
         XCTAssertEqual(model.selectedCandidate(for: .enrollment)?.recordingID, "rec-1")
+        XCTAssertEqual(model.selectedCandidate(for: .enrollment)?.entryID, "pass-a-alt")
         XCTAssertEqual(model.selectedCandidate(for: .enrollment)?.personID, "PersonA")
         XCTAssertEqual(model.selectedCandidate(for: .positiveHoldout)?.recordingID, "rec-2")
         XCTAssertEqual(model.selectedCandidate(for: .positiveHoldout)?.personID, "PersonA")
@@ -35,15 +36,21 @@ final class ScarecrowPersonEvidenceTests: XCTestCase {
         XCTAssertEqual(model.selectedCandidate(for: .negativeHoldout)?.personID, "PersonB")
         XCTAssertEqual(model.selectedCandidate(for: .negativeHoldout)?.personName, "Other Person")
         XCTAssertEqual(model.selectedCandidate(for: .negativeHoldout)?.excerpt, "Target Person")
+        XCTAssertEqual(model.candidates(for: .enrollment).map(\.entryID), ["pass-a-alt", "pass-b"])
+        XCTAssertTrue(model.candidates(for: .positiveHoldout).contains { $0.entryID == "pass-a" },
+                      "the short same-person turn stays available for comparison")
+        XCTAssertFalse(model.selectEvidence(
+            recordingID: "rec-1", entryID: "pass-a", for: .enrollment
+        ), "an eight-second turn cannot become the saved clip")
+        XCTAssertFalse(model.selectEvidence(
+            recordingID: "rec-2", entryID: "pass-b", for: .enrollment
+        ), "a recording already used by another role cannot be reused")
         XCTAssertEqual(model.suggestedRoles, Set(ScarecrowEnrollmentEvidenceRole.allCases))
         XCTAssertNil(model.enrollmentBlockingReason)
         XCTAssertEqual(bridge.evidenceCalls, ["PersonA"], "one bounded evidence scan")
         XCTAssertFalse(bridge.calls.contains {
             ($0.payload["action"] as? String) == "managed_passages"
         }, "selecting a person must not fetch each recording's passages")
-        XCTAssertFalse(model.selectEvidence(
-            recordingID: "rec-2", entryID: "pass-b", for: .enrollment
-        ), "a recording already used by another role cannot be reused")
         XCTAssertEqual(model.selection(for: .enrollment)?.recordingID, "rec-1")
 
         await model.requestEnrollmentPreview(personID: "PersonA")
@@ -51,7 +58,7 @@ final class ScarecrowPersonEvidenceTests: XCTestCase {
         XCTAssertEqual(request["person_id"] as? String, "PersonA")
         let enrollment = try XCTUnwrap(request["enrollment"] as? [String: Any])
         XCTAssertEqual(enrollment["recording_id"] as? String, "rec-1")
-        XCTAssertEqual(enrollment["entry_id"] as? String, "pass-a")
+        XCTAssertEqual(enrollment["entry_id"] as? String, "pass-a-alt")
         let holdouts = try XCTUnwrap(request["holdouts"] as? [[String: Any]])
         XCTAssertEqual(holdouts.map { $0["recording_id"] as? String }, ["rec-2", "rec-3"])
         XCTAssertEqual(holdouts.map { $0["entry_id"] as? String }, ["pass-b", "pass-c"])
@@ -97,10 +104,10 @@ final class ScarecrowPersonEvidenceTests: XCTestCase {
                 aliases: [], memberIdentities: ["member-PersonA"], referenceCount: 0
             )
         )
-        .frame(width: 420, height: 380)
+        .frame(width: 420, height: 340)
         .environment(\.colorScheme, .dark)
         let host = NSHostingView(rootView: view)
-        host.frame = NSRect(x: 0, y: 0, width: 420, height: 380)
+        host.frame = NSRect(x: 0, y: 0, width: 420, height: 340)
         host.appearance = NSAppearance(named: .darkAqua)
         let window = NSWindow(contentRect: host.bounds, styleMask: [.borderless], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
@@ -119,11 +126,17 @@ final class ScarecrowPersonEvidenceTests: XCTestCase {
             await ScarecrowHostingAccessibility.drain(host, duration: 0.05)
         }
         XCTAssertEqual(detailModel.evidence?.personID, "PersonA", "the profile load must complete before inspecting the empty state")
-        XCTAssertEqual(detailModel.legacyCount, 1, "older references must remain in profile history")
-        let olderReferenceGroup = await ScarecrowHostingAccessibility.element(
-            "scarecrow.voicemanagement.references.older", in: host, timeout: 1
+        XCTAssertEqual(detailModel.legacyCount, 1, "older clips must remain in profile history")
+        let olderReferenceRow = await ScarecrowHostingAccessibility.element(
+            ScarecrowVoiceManagementID.referenceRow("ref-legacy-2"), in: host, timeout: 1
         )
-        XCTAssertNotNil(olderReferenceGroup, "older references remain grouped")
+        XCTAssertNotNil(olderReferenceRow, "older clips stay in the single saved-clip list")
+        let topText = try compact(host)
+        let accessibilityText = ScarecrowHostingAccessibility.text(in: host)
+        XCTAssertTrue(
+            accessibilityText.contains("Interview") || topText.contains("interview"),
+            "the older reference keeps its recording title: \(accessibilityText) / \(topText)"
+        )
 
         let scroll = try XCTUnwrap(ScarecrowHostingAccessibility.mountedScrollView(
             in: host, identifier: "scarecrow.person.detail"
@@ -140,20 +153,19 @@ final class ScarecrowPersonEvidenceTests: XCTestCase {
         XCTAssertGreaterThan(abs(clip.bounds.origin.y - start.y), 100, "the profile must scroll to its enrollment instructions")
 
         let text = try compact(host)
-        XCTAssertTrue(text.contains("noturnsarelinked"), "OCR: \(text)")
-        XCTAssertTrue(text.contains("linkaturntoasavedperson"), "OCR: \(text)")
-        XCTAssertTrue(text.contains("correctaspeakername"), "OCR: \(text)")
+        XCTAssertTrue(text.contains("novoiceclipisready"), "OCR: \(text)")
+        XCTAssertTrue(text.contains("setthespeakerforapassage"), "OCR: \(text)")
         XCTAssertFalse(text.contains("calibrated"), "legacy jargon must be gone: \(text)")
     }
 
     func testAutoSuggestionsChooseAValidTripleWithoutOverridingExplicitChoices() async throws {
         let bridge = VoiceManagementTestBridge()
         bridge.evidenceCandidates = [
-            ScarecrowPersonEvidenceCandidate(recordingID: "rec-a", entryID: "same-a", personID: "PersonA", personName: "Target Person", revision: 1),
-            ScarecrowPersonEvidenceCandidate(recordingID: "rec-b", entryID: "same-b", personID: "PersonA", personName: "Target Person", revision: 1),
-            ScarecrowPersonEvidenceCandidate(recordingID: "rec-c", entryID: "same-c", personID: "PersonA", personName: "Target Person", revision: 1),
-            ScarecrowPersonEvidenceCandidate(recordingID: "rec-d", entryID: "same-d", personID: "PersonA", personName: "Target Person", revision: 1),
-            ScarecrowPersonEvidenceCandidate(recordingID: "rec-b", entryID: "other-b", personID: "PersonB", personName: "Other Person", revision: 1),
+            ScarecrowPersonEvidenceCandidate(recordingID: "rec-a", entryID: "same-a", durationSeconds: 12, personID: "PersonA", personName: "Target Person", revision: 1),
+            ScarecrowPersonEvidenceCandidate(recordingID: "rec-b", entryID: "same-b", durationSeconds: 11, personID: "PersonA", personName: "Target Person", revision: 1),
+            ScarecrowPersonEvidenceCandidate(recordingID: "rec-c", entryID: "same-c", durationSeconds: 13, personID: "PersonA", personName: "Target Person", revision: 1),
+            ScarecrowPersonEvidenceCandidate(recordingID: "rec-d", entryID: "same-d", durationSeconds: 14, personID: "PersonA", personName: "Target Person", revision: 1),
+            ScarecrowPersonEvidenceCandidate(recordingID: "rec-b", entryID: "other-b", durationSeconds: 9, personID: "PersonB", personName: "Other Person", revision: 1),
         ]
         let model = makeModel(bridge)
         await model.selectPerson(personID: "PersonA")
@@ -228,19 +240,26 @@ final class ScarecrowPersonEvidenceTests: XCTestCase {
 
         XCTAssertEqual(model.selectedPersonID, "PersonB")
         XCTAssertEqual(model.evidence?.personID, "PersonB")
-        XCTAssertEqual(model.selection(for: .enrollment)?.recordingID, "rec-3")
+        XCTAssertNil(model.selection(for: .enrollment),
+                     "the only PersonB turn is shorter than ten seconds")
         XCTAssertTrue(model.evidence?.sameSpeaker.allSatisfy { $0.personID == "PersonB" } == true)
         XCTAssertFalse(model.isLoadingEvidence)
     }
 
     func testRefreshPreservesAnExplicitEligibleChoice() async throws {
         let bridge = VoiceManagementTestBridge()
+        bridge.evidenceCandidates.append(ScarecrowPersonEvidenceCandidate(
+            recordingID: "rec-6", entryID: "pass-f",
+            recordingTitle: "Long follow-up", startSeconds: 0, endSeconds: 12,
+            durationSeconds: 12, source: "sys", excerpt: "Long comparison",
+            personID: "PersonA", personName: "Target Person", revision: 1
+        ))
         let model = makeModel(bridge)
         await model.selectPerson(personID: "PersonA")
         let autoEnrollment = try XCTUnwrap(model.selection(for: .enrollment))
 
         XCTAssertTrue(model.selectEvidence(
-            recordingID: "rec-1", entryID: "pass-a-alt", for: .enrollment
+            recordingID: "rec-6", entryID: "pass-f", for: .enrollment
         ))
         let explicit = try XCTUnwrap(model.selection(for: .enrollment))
         XCTAssertNotEqual(autoEnrollment, explicit)
@@ -298,7 +317,6 @@ final class ScarecrowPersonEvidenceTests: XCTestCase {
     func testCompactPersonDetailUsesAScrollViewAndKeepsContentReadable() async throws {
         let bridge = VoiceManagementTestBridge()
         let model = makeModel(bridge)
-        await model.selectPerson(personID: "PersonA")
 
         let view = ScarecrowPersonDetailView(
             model: model,
@@ -312,13 +330,329 @@ final class ScarecrowPersonEvidenceTests: XCTestCase {
         let host = NSHostingView(rootView: view)
         host.frame = NSRect(x: 0, y: 0, width: 320, height: 520)
         host.appearance = NSAppearance(named: .darkAqua)
+        let window = NSWindow(contentRect: host.bounds, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer { window.contentView = nil; window.close() }
+        ScarecrowHostingAccessibility.enable(for: self)
         host.layoutSubtreeIfNeeded()
+        let deadline = Date().addingTimeInterval(3)
+        while Date() < deadline {
+            if model.evidence?.personID == "PersonA", !model.isLoadingEvidence, !model.isBusy {
+                break
+            }
+            await ScarecrowHostingAccessibility.drain(host, duration: 0.05)
+        }
 
         XCTAssertTrue(containsScrollView(host), "a compact window must scroll")
         XCTAssertEqual(host.bounds.width, 320, accuracy: 1)
+        XCTAssertEqual(model.evidence?.personID, "PersonA", "wait for the profile and saved clips to finish loading")
+        let heading = await ScarecrowHostingAccessibility.element(
+            "scarecrow.voicemanagement.savedClipsHeading", in: host, timeout: 1)
         let text = try compact(host)
-        XCTAssertTrue(text.contains("savedvoicereferences"), "OCR: \(text)")
-        XCTAssertTrue(text.contains("addavoicereference"), "OCR: \(text)")
+        let normalized = text.replacingOccurrences(of: "volce", with: "voice")
+        XCTAssertTrue(heading != nil || normalized.contains("savedvoiceclips"), "saved clip heading: \(text)")
+        XCTAssertTrue(text.contains("addavoiceclip"), "OCR: \(text)")
+        XCTAssertTrue(text.contains("10seconds"), "clip limit explanation: \(text)")
         XCTAssertFalse(text.contains("uncalibrated"), "legacy jargon must be gone: \(text)")
+    }
+
+    func testEnrollmentRequiresTenSecondsButShortComparisonTurnsStayAvailable() async throws {
+        let bridge = VoiceManagementTestBridge()
+        bridge.evidenceCandidates = [
+            ScarecrowPersonEvidenceCandidate(
+                recordingID: "rec-long", entryID: "pass-long",
+                recordingTitle: "Long turn", startSeconds: 0, endSeconds: 10,
+                durationSeconds: 10, source: "sys", excerpt: "Long",
+                personID: "PersonA", personName: "Target Person", revision: 1
+            ),
+            ScarecrowPersonEvidenceCandidate(
+                recordingID: "rec-short", entryID: "pass-short",
+                recordingTitle: "Short turn", startSeconds: 0, endSeconds: 6,
+                durationSeconds: 6, source: "sys", excerpt: "Short",
+                personID: "PersonA", personName: "Target Person", revision: 1
+            ),
+            ScarecrowPersonEvidenceCandidate(
+                recordingID: "rec-other", entryID: "pass-other",
+                recordingTitle: "Other person", startSeconds: 0, endSeconds: 9,
+                durationSeconds: 9, source: "sys", excerpt: "Other",
+                personID: "PersonB", personName: "Other Person", revision: 1
+            ),
+        ]
+        let model = makeModel(bridge)
+        await model.selectPerson(personID: "PersonA")
+
+        XCTAssertEqual(model.selectedCandidate(for: .enrollment)?.entryID, "pass-long")
+        XCTAssertEqual(model.selectedCandidate(for: .positiveHoldout)?.entryID, "pass-short")
+        XCTAssertFalse(model.candidates(for: .enrollment).contains { $0.entryID == "pass-short" })
+        XCTAssertTrue(model.candidates(for: .positiveHoldout).contains { $0.entryID == "pass-short" })
+        XCTAssertFalse(model.selectEvidence(
+            recordingID: "rec-short", entryID: "pass-short", for: .enrollment
+        ), "a six-second turn is too short to save")
+        XCTAssertTrue(model.selectEvidence(
+            recordingID: "rec-short", entryID: "pass-short", for: .positiveHoldout
+        ), "a short turn still works as a comparison")
+        XCTAssertNil(model.enrollmentBlockingReason)
+    }
+
+    func testFullProfileShowsOneClipListAndHidesTheSamplePicker() async throws {
+        let bridge = VoiceManagementTestBridge()
+        bridge.references = (0..<13).map { index in
+            ScarecrowManagedReferenceRow(
+                referenceID: "ref-full-\(index)",
+                sourceKind: "exact",
+                recordingTitle: "Call \(index)",
+                durationSeconds: 12,
+                playable: true
+            )
+        }
+        let model = makeModel(bridge)
+
+        let view = ScarecrowPersonDetailView(
+            model: model,
+            person: ScarecrowPerson(
+                personID: "PersonA", preferredName: "Target Person",
+                aliases: [], memberIdentities: ["member-PersonA"], referenceCount: 13
+            )
+        )
+        .frame(width: 420, height: 520)
+        .environment(\.colorScheme, .dark)
+        let host = NSHostingView(rootView: view)
+        host.frame = NSRect(x: 0, y: 0, width: 420, height: 520)
+        host.appearance = NSAppearance(named: .darkAqua)
+        let window = NSWindow(contentRect: host.bounds, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer { window.contentView = nil; window.close() }
+        host.layoutSubtreeIfNeeded()
+        ScarecrowHostingAccessibility.enable(for: self)
+        let deadline = Date().addingTimeInterval(3)
+        while Date() < deadline {
+            if model.isProfileFull, !model.isBusy { break }
+            await ScarecrowHostingAccessibility.drain(host, duration: 0.05)
+        }
+        XCTAssertTrue(model.isProfileFull, "wait for saved clips before checking the full state")
+
+        let fullState = await ScarecrowHostingAccessibility.element(
+            ScarecrowPersonEvidenceID.full, in: host, timeout: 1
+        )
+        XCTAssertNotNil(fullState, "the full state must be visible")
+        let firstReference = await ScarecrowHostingAccessibility.element(
+            ScarecrowVoiceManagementID.referenceRow("ref-full-0"), in: host, timeout: 1
+        )
+        XCTAssertNotNil(firstReference, "all saved clips stay in one list")
+        let enrollmentPicker = await ScarecrowHostingAccessibility.element(
+            ScarecrowVoiceManagementID.evidenceRolePicker(.enrollment), in: host, timeout: 0.2
+        )
+        XCTAssertNil(enrollmentPicker, "the sample picker is hidden when the profile is full")
+        let recordingsButton = await ScarecrowHostingAccessibility.element(
+            ScarecrowPersonEvidenceID.openRecordings, in: host, timeout: 0.2
+        )
+        XCTAssertNil(recordingsButton, "recording and linking actions are hidden when the profile is full")
+        XCTAssertTrue(bridge.evidenceCalls.isEmpty, "a full profile shows its limit without scanning evidence")
+
+        let labels = ScarecrowHostingAccessibility.text(in: host)
+        let text = try compact(host)
+        XCTAssertTrue(
+            labels.contains("13 saved clips") || text.contains("13savedclips"),
+            "full-state copy: \(labels) / \(text)"
+        )
+        XCTAssertTrue(labels.contains("Remove 4 to add another"), "full-state next step must use the actual count: \(labels)")
+        XCTAssertTrue(text.contains("remove4toaddanother"), "the full-state notice is visible before scrolling: \(text)")
+        XCTAssertFalse(labels.contains("Add a Voice Clip"), "full profiles hide the add controls")
+        XCTAssertFalse(labels.contains("Link a turn"), "full profiles hide the linking controls")
+    }
+
+    func testEmptyEvidenceOffersOpenRecordingsAsThePrimaryAction() async throws {
+        let bridge = VoiceManagementTestBridge()
+        bridge.evidenceCandidates = []
+        bridge.missingByPerson["PersonA"] = ["no_linked_turns", "no_different_speaker_turns"]
+        let model = makeModel(bridge)
+        var events: [String] = []
+        let view = ScarecrowPersonDetailView(
+            model: model,
+            person: ScarecrowPerson(
+                personID: "PersonA", preferredName: "Target Person",
+                aliases: [], memberIdentities: ["member-PersonA"], referenceCount: 0
+            ),
+            onOpenRecordings: { events.append("recordings") },
+            onDismiss: { events.append("dismiss") }
+        )
+        .frame(width: 420, height: 420)
+        .environment(\.colorScheme, .dark)
+        let host = NSHostingView(rootView: view)
+        host.frame = NSRect(x: 0, y: 0, width: 420, height: 420)
+        host.appearance = NSAppearance(named: .darkAqua)
+        let window = NSWindow(contentRect: host.bounds, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer { window.contentView = nil; window.close() }
+        ScarecrowHostingAccessibility.enable(for: self)
+        let deadline = Date().addingTimeInterval(3)
+        while Date() < deadline {
+            if model.evidence?.personID == "PersonA", !model.isLoadingEvidence, !model.isBusy { break }
+            await ScarecrowHostingAccessibility.drain(host, duration: 0.05)
+        }
+        XCTAssertTrue(model.evidence?.unlinked.isEmpty == true)
+        XCTAssertTrue(model.candidates(for: .enrollment).isEmpty)
+
+        let openButton = await ScarecrowHostingAccessibility.element(
+            ScarecrowPersonEvidenceID.openRecordings, in: host, timeout: 1
+        )
+        let button = try XCTUnwrap(openButton, "the empty state needs an Open Recordings action")
+        XCTAssertTrue(ScarecrowHostingAccessibility.performPress(button) == true)
+        await ScarecrowHostingAccessibility.drain(host)
+        XCTAssertEqual(events, ["dismiss", "recordings"], "the sheet closes before Recordings opens")
+        let linkingDisclosure = await ScarecrowHostingAccessibility.element(
+            ScarecrowVoiceManagementID.evidenceAdvanced, in: host, timeout: 0.2
+        )
+        XCTAssertNil(linkingDisclosure, "the linking disclosure is hidden when nothing can be linked")
+
+        let labels = ScarecrowHostingAccessibility.text(in: host)
+        XCTAssertTrue(labels.contains("Open Recordings"), "empty-state action: \(labels)")
+        XCTAssertTrue(labels.localizedCaseInsensitiveContains("select a passage"), "empty-state instructions: \(labels)")
+        XCTAssertTrue(labels.localizedCaseInsensitiveContains("confirm Target Person as the speaker"), "empty-state instructions: \(labels)")
+        XCTAssertEqual(labels.components(separatedBy: "10 seconds").count - 1, 1, "the minimum is stated once: \(labels)")
+        XCTAssertFalse(labels.contains("Link a turn to a saved person"), "no empty link section: \(labels)")
+
+        let noRouteHost = NSHostingView(rootView: ScarecrowVoiceEnrollmentSection(
+            model: model,
+            person: ScarecrowPerson(
+                personID: "PersonA", preferredName: "Target Person",
+                aliases: [], memberIdentities: ["member-PersonA"], referenceCount: 0
+            )
+        ).frame(width: 420, height: 420))
+        noRouteHost.frame = NSRect(x: 0, y: 0, width: 420, height: 420)
+        await ScarecrowHostingAccessibility.drain(noRouteHost)
+        let unavailableRoute = await ScarecrowHostingAccessibility.element(
+            ScarecrowPersonEvidenceID.openRecordings, in: noRouteHost, timeout: 0.2
+        )
+        XCTAssertNil(unavailableRoute, "there is no inert Open Recordings button without a callback")
+        XCTAssertTrue(
+            ScarecrowHostingAccessibility.text(in: noRouteHost).localizedCaseInsensitiveContains("select a passage"),
+            "without a route, the empty state still explains what to do"
+        )
+    }
+
+    func testReferenceRowsUseRecordingTitlesAndExactDurationAndOpenSourceAfterDismiss() async throws {
+        let bridge = VoiceManagementTestBridge()
+        bridge.references = [
+            ScarecrowManagedReferenceRow(
+                referenceID: "ref-source", sourceKind: "exact",
+                recordingTitle: "Planning call", sourceRecordingID: "recording-source",
+                startSeconds: 4, endSeconds: 16, durationSeconds: 12,
+                playable: false
+            ),
+            ScarecrowManagedReferenceRow(
+                referenceID: "ref-older", sourceKind: "legacy",
+                legacySeconds: 93, playable: false
+            ),
+        ]
+        let model = makeModel(bridge)
+
+        var events: [String] = []
+        let view = ScarecrowPersonDetailView(
+            model: model,
+            person: ScarecrowPerson(
+                personID: "PersonA", preferredName: "Target Person",
+                aliases: [], memberIdentities: ["member-PersonA"], referenceCount: 2
+            ),
+            onOpenRecordings: nil,
+            onOpenSourceRecording: { events.append("recording:\($0)") },
+            onDismiss: { events.append("dismiss") }
+        )
+        .frame(width: 620, height: 720)
+        let host = NSHostingView(rootView: view)
+        host.frame = NSRect(x: 0, y: 0, width: 620, height: 720)
+        let window = NSWindow(contentRect: host.bounds, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer { window.contentView = nil; window.close() }
+        ScarecrowHostingAccessibility.enable(for: self)
+        let deadline = Date().addingTimeInterval(3)
+        while Date() < deadline {
+            if model.references.contains(where: { $0.referenceID == "ref-source" }), !model.isBusy { break }
+            await ScarecrowHostingAccessibility.drain(host, duration: 0.05)
+        }
+        XCTAssertTrue(model.references.contains(where: { $0.referenceID == "ref-source" }), "wait for saved clips before checking their actions")
+
+        let sourceButton = await ScarecrowHostingAccessibility.element(
+            "scarecrow.voicemanagement.openSourceRecording.ref-source", in: host, timeout: 1
+        )
+        let button = try XCTUnwrap(sourceButton, "source action appears only for a known recording and callback")
+        XCTAssertTrue(ScarecrowHostingAccessibility.performPress(button) == true)
+        XCTAssertEqual(events, ["dismiss", "recording:recording-source"])
+
+        let labels = ScarecrowHostingAccessibility.text(in: host)
+        XCTAssertTrue(labels.contains("Planning call"), "recording title: \(labels)")
+        XCTAssertTrue(labels.contains("Clip 2"), "untitled clip number: \(labels)")
+        XCTAssertTrue(labels.contains("Original clip unavailable"), "unplayable source copy: \(labels)")
+        XCTAssertFalse(labels.contains("93.0 s"), "legacy aggregate duration is not exact clip duration: \(labels)")
+        XCTAssertFalse(labels.contains("s of verified audio"), "the profile does not show aggregate duration: \(labels)")
+    }
+
+    func testSourceRecordingButtonIsHiddenWithoutCallback() async throws {
+        let bridge = VoiceManagementTestBridge()
+        bridge.references = [ScarecrowManagedReferenceRow(
+            referenceID: "ref-no-callback", sourceKind: "exact",
+            recordingTitle: "Planning call", sourceRecordingID: "recording-source",
+            durationSeconds: 12, playable: true
+        )]
+        let model = makeModel(bridge)
+        let host = NSHostingView(rootView: ScarecrowPersonDetailView(
+            model: model,
+            person: ScarecrowPerson(
+                personID: "PersonA", preferredName: "Target Person",
+                aliases: [], memberIdentities: ["member-PersonA"], referenceCount: 1
+            )
+        ).frame(width: 520, height: 520))
+        host.frame = NSRect(x: 0, y: 0, width: 520, height: 520)
+        let window = NSWindow(contentRect: host.bounds, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer { window.contentView = nil; window.close() }
+        ScarecrowHostingAccessibility.enable(for: self)
+        let deadline = Date().addingTimeInterval(3)
+        while Date() < deadline {
+            if model.references.contains(where: { $0.referenceID == "ref-no-callback" }), !model.isBusy { break }
+            await ScarecrowHostingAccessibility.drain(host, duration: 0.05)
+        }
+        XCTAssertTrue(model.references.contains(where: { $0.referenceID == "ref-no-callback" }))
+
+        let sourceButton = await ScarecrowHostingAccessibility.element(
+            "scarecrow.voicemanagement.openSourceRecording.ref-no-callback", in: host, timeout: 0.2
+        )
+        XCTAssertNil(sourceButton, "a source action without a callback would do nothing")
+    }
+
+    func testUndoRemainsReachableWhenNoSavedClipsRemain() async throws {
+        let bridge = VoiceManagementTestBridge()
+        bridge.references = []
+        let model = makeModel(bridge)
+        let host = NSHostingView(rootView: ScarecrowPersonDetailView(
+            model: model,
+            person: ScarecrowPerson(
+                personID: "PersonA", preferredName: "Target Person",
+                aliases: [], memberIdentities: ["member-PersonA"], referenceCount: 0
+            )
+        ).frame(width: 420, height: 520))
+        host.frame = NSRect(x: 0, y: 0, width: 420, height: 520)
+        let window = NSWindow(contentRect: host.bounds, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer { window.contentView = nil; window.close() }
+        ScarecrowHostingAccessibility.enable(for: self)
+        let deadline = Date().addingTimeInterval(3)
+        while Date() < deadline {
+            if model.undoAvailable, !model.isBusy { break }
+            await ScarecrowHostingAccessibility.drain(host, duration: 0.05)
+        }
+        XCTAssertTrue(model.references.isEmpty)
+        XCTAssertTrue(model.undoAvailable)
+
+        let undoButton = await ScarecrowHostingAccessibility.element(
+            ScarecrowVoiceManagementID.undoButton, in: host, timeout: 1
+        )
+        XCTAssertNotNil(undoButton, "Undo remains available when the last clip has been removed")
     }
 }

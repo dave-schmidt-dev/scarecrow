@@ -232,6 +232,9 @@ class LifecycleReadMixin:
                         )
                         row["_recording_id"] = locator.get("recording_id")
                     else:
+                        meta = sample.get("meta")
+                        if isinstance(meta, dict):
+                            row["_recording_id"] = meta.get("session")
                         seconds = _sample_duration(sample)
                         if seconds is not None:
                             row["legacy_seconds"] = seconds
@@ -287,15 +290,22 @@ class LifecycleReadMixin:
                 rows.append(row)
         return sorted(rows, key=lambda row: row["reference_id"])
 
-    def _recording_title(self, recording_id: object) -> str:
-        """Return validated display text for one exact reference, never a path."""
+    def _recording_source(self, recording_id: object) -> dict[str, str]:
+        """Return a local address and title for an existing transcript."""
         if not isinstance(recording_id, str) or not recording_id:
-            return ""
+            return {}
         try:
             session = validate_session_address(self.root, recording_id)
-            return " ".join(recording_title(session).split())[:120]
+            transcript = session / "transcript.jsonl"
+            if transcript.is_symlink() or not transcript.is_file():
+                return {}
+            source = {"source_recording_id": session.name}
+            title = " ".join(recording_title(session).split())[:120]
+            if title:
+                source["recording_title"] = title
+            return source
         except (RecordingDocumentError, OSError, ValueError, TypeError):
-            return ""
+            return {}
 
     @staticmethod
     def _validate_operation(operation: str, reference_id: str | None) -> None:

@@ -64,6 +64,15 @@ extension ScarecrowMacContentView {
             }
         }
         .background(Color.scarecrowBackground)
+        .alert("Source recording unavailable", isPresented: $showsUnavailableClipSource) {
+            Button("Open Recordings") {
+                recordings.selectRecording(nil)
+                selection = .recordings
+            }
+            Button("Close", role: .cancel) {}
+        } message: {
+            Text("Scarecrow could not find this recording in your library.")
+        }
         .confirmationDialog(
             "Remove the saved iPhone pairing?",
             isPresented: Binding(
@@ -99,7 +108,17 @@ extension ScarecrowMacContentView {
             modelsSettingsCard
         case .voicesAndPeople:
             ScarecrowVoicesSettingsHost(
-                models: settingsVoiceModels, capabilities: model.capabilities)
+                models: settingsVoiceModels, capabilities: model.capabilities,
+                onOpenRecordings: {
+                    recordings.cancelOpenRequest()
+                    recordings.selectRecording(nil)
+                    selection = .recordings
+                },
+                onOpenSourceRecording: { address in
+                    recordings.requestOpen(address: address, tab: "Transcript") {
+                        showsUnavailableClipSource = true
+                    }
+                })
         case .deviceAndTransfer:
             settingsCard(for: .deviceAndTransfer)
         case .recordings:

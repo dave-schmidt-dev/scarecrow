@@ -99,6 +99,7 @@ public struct ScarecrowMacContentView: View {
     var settingsSectionRawValue = ScarecrowSettingsSection.defaultSection.rawValue
     /// Long-lived Voices and People state, so unsent drafts survive a Settings
     /// task change or a trip through Capture or Recordings.
+    @State var showsUnavailableClipSource = false
     @StateObject var settingsVoiceModels: ScarecrowSettingsVoiceModels
     /// The sidebar is always visible. Its stored width is remembered across
     /// launches; below the label threshold it resolves to the icon rail.

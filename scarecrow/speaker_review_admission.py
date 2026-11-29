@@ -142,12 +142,23 @@ def _admit_all(
         return
 
     from .recording_speaker_splits import MixedClusterExclusionCache
+    from .speaker_bootstrap.sidecars import _longest_occurrence_duration
 
     exclusion_cache = MixedClusterExclusionCache()
 
     def _do_admit(fresh: SpeakerLibrary) -> None:
         for (seg, label), name in eligible.items():
             info = ctx.seg_cluster_info[seg][label]
+            duration_s = _longest_occurrence_duration(info.get("longest_occurrence"))
+            if duration_s is None:
+                log.info(
+                    "admit: no uninterrupted occurrence for %s seg %d %s; "
+                    "confirmed name remains saved",
+                    ctx.session_dir.name,
+                    seg,
+                    label,
+                )
+                continue
             from . import speaker_review
 
             speaker_review._admit_pair(
@@ -156,7 +167,7 @@ def _admit_all(
                 label=label,
                 name=name,
                 channel=info.get("channel", "sys"),
-                duration_s=info["duration_s"],
+                duration_s=duration_s,
                 library=fresh,
                 sim_at_admission=sim_map.get((seg, label)),
                 exclusion_cache=exclusion_cache,

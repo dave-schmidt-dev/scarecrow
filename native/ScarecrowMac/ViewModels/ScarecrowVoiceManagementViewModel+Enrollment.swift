@@ -94,11 +94,11 @@ public extension ScarecrowVoiceManagementViewModel {
                 confirmed: true
             )
             if res.applied {
-                lastAppliedNotice = "Enrolled voice reference successfully."
+                lastAppliedNotice = "Voice clip saved."
                 clearEnrollmentPreview()
                 if selectedPersonID == snapshot.personID {
                     await refreshReferences(for: snapshot.personID)
-                    await loadPersonEvidence(personID: snapshot.personID)
+                    if !isProfileFull { await loadPersonEvidence(personID: snapshot.personID) }
                 }
                 return true
             }

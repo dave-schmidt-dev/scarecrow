@@ -46,7 +46,9 @@ from .primitives import DEFAULT_T_LOW as DEFAULT_T_LOW
 from .primitives import EMBEDDING_DIM as EMBEDDING_DIM
 from .primitives import EMBEDDING_MODEL_ID as EMBEDDING_MODEL_ID
 from .primitives import MAX_SAMPLES_PER_PERSON as MAX_SAMPLES_PER_PERSON
+from .primitives import MAX_STORED_SAMPLES_PER_PERSON as MAX_STORED_SAMPLES_PER_PERSON
 from .primitives import MIN_DURATION_S as MIN_DURATION_S
+from .primitives import MIN_REFERENCE_SECONDS as MIN_REFERENCE_SECONDS
 from .primitives import SCHEMA_VERSION as SCHEMA_VERSION
 from .primitives import AdmitResult as AdmitResult
 from .primitives import Match as Match
@@ -64,7 +66,9 @@ __all__ = [
     "EMBEDDING_DIM",
     "EMBEDDING_MODEL_ID",
     "MAX_SAMPLES_PER_PERSON",
+    "MAX_STORED_SAMPLES_PER_PERSON",
     "MIN_DURATION_S",
+    "MIN_REFERENCE_SECONDS",
     "SCHEMA_VERSION",
     "AdmitResult",
     "AmbiguousNameError",

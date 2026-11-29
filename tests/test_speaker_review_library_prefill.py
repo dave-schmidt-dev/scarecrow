@@ -38,7 +38,7 @@ def test_library_prefill_high_confidence(tmp_path: Path) -> None:
 
     # Create library with one Mike sample at high similarity
     lib = _make_library(lib_dir)
-    _admit_sample(lib, "Mike", mike_vec, session="2026-01-01_00-00-00", duration_s=8.0)
+    _admit_sample(lib, "Mike", mike_vec, session="2026-01-01_00-00-00", duration_s=10.0)
     lib.save()
 
     # Session: SPEAKER_00 embedding very close to mike_vec (same vector → sim=1.0)
@@ -47,7 +47,7 @@ def test_library_prefill_high_confidence(tmp_path: Path) -> None:
         session_dir,
         labels=["SPEAKER_00"],
         embeddings=[close_vec],
-        seg1_segments=[{"start": 0.0, "end": 8.0, "speaker": "SPEAKER_00"}],
+        seg1_segments=[{"start": 0.0, "end": 10.0, "speaker": "SPEAKER_00"}],
     )
 
     inp = _ScriptedInput([""])  # Enter → accept suggestion
@@ -85,7 +85,9 @@ def test_library_prefill_low_confidence(tmp_path: Path) -> None:
     # Build a reference vector
     ref_vec = _make_unit_vec(seed=10)
     lib = _make_library(lib_dir)
-    _admit_sample(lib, "Justin", ref_vec, session="2026-01-01_00-00-00", duration_s=8.0)
+    _admit_sample(
+        lib, "Justin", ref_vec, session="2026-01-01_00-00-00", duration_s=10.0
+    )
     lib.save()
 
     # Session embedding: deliberately at ~0.6 cosine by adding orthogonal noise
@@ -101,7 +103,7 @@ def test_library_prefill_low_confidence(tmp_path: Path) -> None:
         session_dir,
         labels=["SPEAKER_00"],
         embeddings=[noisy_vec],
-        seg1_segments=[{"start": 0.0, "end": 8.0, "speaker": "SPEAKER_00"}],
+        seg1_segments=[{"start": 0.0, "end": 10.0, "speaker": "SPEAKER_00"}],
     )
 
     fresh_lib = SpeakerLibrary.load(lib_dir / "known_speakers.json")
@@ -191,7 +193,7 @@ def test_library_model_mismatch_warns_and_skips_admit(tmp_path: Path) -> None:
     # Create library with a sample, then force a mismatch by loading with wrong model
     real_vec = _make_unit_vec(seed=5)
     lib = _make_library(lib_dir)
-    _admit_sample(lib, "Dave", real_vec, session="2026-01-01_00-00-00", duration_s=8.0)
+    _admit_sample(lib, "Dave", real_vec, session="2026-01-01_00-00-00", duration_s=10.0)
     lib.save()
 
     # Load with a different model → model_matches() == False
@@ -207,7 +209,7 @@ def test_library_model_mismatch_warns_and_skips_admit(tmp_path: Path) -> None:
         session_dir,
         labels=["SPEAKER_00"],
         embeddings=[real_vec],
-        seg1_segments=[{"start": 0.0, "end": 8.0, "speaker": "SPEAKER_00"}],
+        seg1_segments=[{"start": 0.0, "end": 10.0, "speaker": "SPEAKER_00"}],
     )
 
     inp = _ScriptedInput(["Dave"])
@@ -257,7 +259,7 @@ def test_library_save_called_once(tmp_path: Path) -> None:
         session_dir,
         labels=["SPEAKER_00"],
         embeddings=[_make_unit_vec(seed=80)],
-        seg1_segments=[{"start": 0.0, "end": 8.0, "speaker": "SPEAKER_00"}],
+        seg1_segments=[{"start": 0.0, "end": 10.0, "speaker": "SPEAKER_00"}],
     )
 
     save_calls: list[int] = []
@@ -288,7 +290,7 @@ def test_prefill_high_confidence_suggestion_format(tmp_path: Path) -> None:
     mike_vec = _make_unit_vec(seed=90)
 
     lib = _make_library(lib_dir)
-    _admit_sample(lib, "Mike", mike_vec, session="2026-01-01_00-00-00", duration_s=8.0)
+    _admit_sample(lib, "Mike", mike_vec, session="2026-01-01_00-00-00", duration_s=10.0)
     lib.save()
 
     # Very similar embedding for high confidence
@@ -299,7 +301,7 @@ def test_prefill_high_confidence_suggestion_format(tmp_path: Path) -> None:
         session_dir,
         labels=["SPEAKER_00"],
         embeddings=[similar_vec],
-        seg1_segments=[{"start": 0.0, "end": 8.0, "speaker": "SPEAKER_00"}],
+        seg1_segments=[{"start": 0.0, "end": 10.0, "speaker": "SPEAKER_00"}],
     )
 
     fresh_lib = SpeakerLibrary.load(lib_dir / "known_speakers.json")

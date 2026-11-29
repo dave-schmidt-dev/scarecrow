@@ -32,6 +32,7 @@ from scarecrow.speaker_library import SampleMeta, SpeakerLibrary
 from scarecrow.speaker_library.primitives import (
     EMBEDDING_MODEL_ID,
     MAX_SAMPLES_PER_PERSON,
+    MIN_REFERENCE_SECONDS,
     _make_sample_id,
 )
 
@@ -341,7 +342,9 @@ class ManagedVoiceEnrollment:
         evidence = tuple(self._evidence.resolve(*key) for key in keys)
         if any(item is None for item in evidence):
             raise EnrollmentError("source_evidence_unavailable")
-        enrollment_error = validate_evidence(evidence[0], person_id)
+        enrollment_error = validate_evidence(
+            evidence[0], person_id, minimum_duration_seconds=MIN_REFERENCE_SECONDS
+        )
         if enrollment_error:
             raise EnrollmentError(enrollment_error)
         labels = tuple(field(item, "library_person_id") for item in evidence[1:])
@@ -371,7 +374,11 @@ class ManagedVoiceEnrollment:
         target_samples = speakers.get(member_id)
         if not isinstance(target_samples, list):
             raise EnrollmentError("target_member_missing")
-        if len(target_samples) >= MAX_SAMPLES_PER_PERSON:
+        # The lifecycle count covers every source member linked to this person.
+        sample_count = field(target, "person_sample_count")
+        if type(sample_count) is not int or sample_count < len(target_samples):
+            raise EnrollmentError("target_member_unavailable")
+        if sample_count >= MAX_SAMPLES_PER_PERSON:
             raise EnrollmentError("capacity_full")
         if any(item["recording_id"] in historical_sessions for item in bindings[1:]):
             raise EnrollmentError("holdout_overlaps_historical_training")

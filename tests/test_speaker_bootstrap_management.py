@@ -353,6 +353,96 @@ class TestManagementVerbs:
         assert "rebuilt" in out.lower()
         assert "candidates" in out.lower()
 
+    @pytest.mark.parametrize(
+        "segments",
+        [
+            [
+                {"start": 0.0, "end": 6.0, "speaker": "SPEAKER_00"},
+                {"start": 7.0, "end": 13.0, "speaker": "SPEAKER_00"},
+            ],
+            None,
+        ],
+        ids=["separate-short-turns", "missing-sidecar"],
+    )
+    def test_rebuild_requires_one_resolvable_ten_second_turn(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture, segments
+    ) -> None:
+        """Aggregate duration and missing sidecars cannot fabricate evidence."""
+        import scarecrow.speaker_bootstrap as sb
+
+        session = tmp_path / "2026-05-10_10-00-00"
+        session.mkdir()
+        _write_rebuild_fixture(session, "Mike", n_clusters=1, duration_s=6.0)
+        diar_path = session / "diarization_sys.json"
+        if segments is None:
+            diar_path.unlink()
+        else:
+            diar = json.loads(diar_path.read_text(encoding="utf-8"))
+            diar["segments"] = segments
+            diar_path.write_text(json.dumps(diar), encoding="utf-8")
+
+        code = sb._cmd_rebuild(["--dry-run", "--recordings-dir", str(tmp_path)])
+
+        assert code == 0
+        assert "0 samples (1 candidate, 1 rejected by admit gates)" in (
+            capsys.readouterr().out
+        )
+        assert not (tmp_path / "known_speakers.json").exists()
+
+    @pytest.mark.parametrize("history", ["short", "over_cap"])
+    def test_rebuild_refuses_to_replace_protected_legacy_profile(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture, history: str
+    ) -> None:
+        """An explicit rebuild cannot discard old short or above-cap samples."""
+        import copy
+
+        import numpy as np
+
+        import scarecrow.speaker_bootstrap as sb
+        from scarecrow.speaker_library import _make_sample_id
+
+        library = _seed_library(tmp_path, {"Mike": 1 if history == "short" else 10})
+        if history == "short":
+            library._speakers["Mike"][0]["meta"]["duration_s"] = 6.0
+        else:
+            extra = copy.deepcopy(library._speakers["Mike"][0])
+            session_name = "2026-01-11_10-00-00"
+            extra["meta"]["session"] = session_name
+            extra["meta"]["date"] = "2026-01-11"
+            extra["sample_id"] = _make_sample_id(
+                "Mike", session_name, np.asarray(extra["embedding"])
+            )
+            library._speakers["Mike"].append(extra)
+        library.save()
+        library_path = tmp_path / "known_speakers.json"
+        before = library_path.read_bytes()
+
+        session = tmp_path / "2026-05-11_10-00-00"
+        session.mkdir()
+        _write_rebuild_fixture(session, "Mike", n_clusters=1, duration_s=10.0)
+
+        code = sb._cmd_rebuild(["--recordings-dir", str(tmp_path)])
+
+        assert code == 1
+        assert "historical above-cap or short samples" in capsys.readouterr().err
+        assert library_path.read_bytes() == before
+
+    def test_rebuild_refuses_more_than_ten_candidates_without_truncating(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture
+    ) -> None:
+        import scarecrow.speaker_bootstrap as sb
+
+        for index in range(11):
+            session = tmp_path / f"2026-05-{index + 1:02d}_10-00-00"
+            session.mkdir()
+            _write_rebuild_fixture(session, "Mike", n_clusters=1, duration_s=10.0)
+
+        code = sb._cmd_rebuild(["--recordings-dir", str(tmp_path)])
+
+        assert code == 1
+        assert "10-reference limit" in capsys.readouterr().err
+        assert not (tmp_path / "known_speakers.json").exists()
+
     # ------------------------------------------------------------------ #
     # rebuild — 12. Two labeled sessions → both speaker sets collected    #
     # ------------------------------------------------------------------ #

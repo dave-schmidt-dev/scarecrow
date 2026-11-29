@@ -210,6 +210,12 @@ def test_enroll_exact_evidence_play_remove_undo_delete_and_forget(tmp_path):
         )
         assert admitted.ok
     baseline.save()
+    # An older sample can identify its recording without proving an exact clip.
+    original = tmp_path / "historical-target-member"
+    original.mkdir()
+    (original / "transcript.jsonl").write_text(
+        '{"type":"note","tag":"NAME","text":"Original discussion"}\n'
+    )
     other_samples_before = copy.deepcopy(baseline._speakers["other-member"])
 
     identities = get_identity_store(tmp_path)
@@ -219,6 +225,13 @@ def test_enroll_exact_evidence_play_remove_undo_delete_and_forget(tmp_path):
     other_person = identities.create_person(
         "Speaker B", members=[{"member_id": "other-member"}]
     )
+
+    from scarecrow.voice_reference_lifecycle import ReferenceLifecycle
+
+    (old_row,) = ReferenceLifecycle(tmp_path).references(target_person)["references"]
+    assert old_row["source_recording_id"] == original.name
+    assert old_row["recording_title"] == "Original discussion"
+    assert old_row["source_kind"] == "legacy" and old_row["playable"] is False
 
     seeded = [
         seed_voice_evidence_recording(
@@ -405,5 +418,5 @@ def test_reference_titles_only_read_contained_recordings(tmp_path):
     name = "2026-05-01_13-00-00_link"
     (root / name).symlink_to(outside, target_is_directory=True)
     lifecycle = ReferenceLifecycle(root)
-    assert lifecycle._recording_title(name) == ""
-    assert lifecycle._recording_title(str(outside)) == ""
+    assert lifecycle._recording_source(name) == {}
+    assert lifecycle._recording_source(str(outside)) == {}

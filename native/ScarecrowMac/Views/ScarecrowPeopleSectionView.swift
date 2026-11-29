@@ -6,11 +6,17 @@ import ScarecrowShared
 public struct ScarecrowPeopleSectionView: View {
     @ObservedObject var model: ScarecrowPeopleViewModel
     var managementModel: ScarecrowVoiceManagementViewModel?
+    var onOpenSourceRecording: ((String) -> Void)?
+    var onOpenRecordings: (() -> Void)?
     @State private var selectedDetailPerson: ScarecrowPerson?
 
-    public init(model: ScarecrowPeopleViewModel, managementModel: ScarecrowVoiceManagementViewModel? = nil) {
+    public init(model: ScarecrowPeopleViewModel, managementModel: ScarecrowVoiceManagementViewModel? = nil,
+                onOpenRecordings: (() -> Void)? = nil,
+                onOpenSourceRecording: ((String) -> Void)? = nil) {
         self.model = model
         self.managementModel = managementModel
+        self.onOpenRecordings = onOpenRecordings
+        self.onOpenSourceRecording = onOpenSourceRecording
     }
 
     public var body: some View {
@@ -25,7 +31,8 @@ public struct ScarecrowPeopleSectionView: View {
         }
         .sheet(item: $selectedDetailPerson) { person in
             if let mgmt = managementModel {
-                ScarecrowPersonDetailView(model: mgmt, person: person) {
+                ScarecrowPersonDetailView(model: mgmt, person: person, onOpenRecordings: onOpenRecordings,
+                                          onOpenSourceRecording: onOpenSourceRecording) {
                     selectedDetailPerson = nil
                     Task {
                         await model.refresh()
@@ -257,7 +264,7 @@ public struct ScarecrowPeopleSectionView: View {
     }
 
     private func personSummary(for person: ScarecrowPerson) -> some View {
-        Text("\(person.memberIdentities.count) source identity, \(person.referencesCount) references")
+        Text("\(person.referencesCount) saved clip\(person.referencesCount == 1 ? "" : "s")")
             .scarecrowFont(.caption)
             .foregroundStyle(Color.scarecrowTextSecondary)
     }
@@ -278,7 +285,7 @@ public struct ScarecrowPeopleSectionView: View {
     @ViewBuilder
     private func manageReferencesButton(for person: ScarecrowPerson) -> some View {
         if managementModel != nil {
-            Button("Manage References…") {
+            Button("Voice Clips…") {
                 selectedDetailPerson = person
             }
             .buttonStyle(ScarecrowMacActionButtonStyle())

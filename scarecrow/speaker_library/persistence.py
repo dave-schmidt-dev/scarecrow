@@ -16,7 +16,7 @@ from .primitives import (
     DEFAULT_T_LOW,
     EMBEDDING_DIM,
     EMBEDDING_MODEL_ID,
-    MAX_SAMPLES_PER_PERSON,
+    MAX_STORED_SAMPLES_PER_PERSON,
     SCHEMA_VERSION,
     log,
 )
@@ -88,7 +88,7 @@ def validate_library_data(data: object) -> None:
     for name, samples in speakers.items():
         require(text(name), "invalid speaker name")
         require(
-            isinstance(samples, list) and len(samples) <= MAX_SAMPLES_PER_PERSON,
+            isinstance(samples, list) and len(samples) <= MAX_STORED_SAMPLES_PER_PERSON,
             "invalid sample collection",
         )
         ids = set()

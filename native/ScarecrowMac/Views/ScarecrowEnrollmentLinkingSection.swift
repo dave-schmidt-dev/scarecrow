@@ -16,7 +16,7 @@ struct ScarecrowEnrollmentLinkingSection: View {
     var body: some View {
         DisclosureGroup(isExpanded: $showAdvanced) {
             VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
-                Text("Linking records who spoke in a turn. It does not add a voice reference or change the transcript. Choose the saved person yourself; recording text does not identify who spoke.")
+                Text("Choose who spoke in this passage. This changes the speaker label only; it does not add a saved voice clip or change the transcript. Transcript text cannot identify the speaker.")
                     .scarecrowFont(.caption2)
                     .foregroundStyle(Color.scarecrowTextMuted)
                     .fixedSize(horizontal: false, vertical: true)
@@ -46,24 +46,19 @@ struct ScarecrowEnrollmentLinkingSection: View {
             }
             .padding(.top, ScarecrowDesign.Spacing.xs)
         } label: {
-            Text("Link a turn to a saved person")
+            Text("Set the speaker for a passage")
                 .scarecrowFont(.caption)
                 .foregroundStyle(Color.scarecrowTextSecondary)
         }
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier(ScarecrowVoiceManagementID.evidenceAdvanced)
     }
 
     @ViewBuilder
     private var unlinkedRows: some View {
         let rows = model.evidence?.unlinked ?? []
-        if rows.isEmpty {
-            Text("No turns are ready to link from recent recordings.")
-                .scarecrowFont(.caption2)
-                .foregroundStyle(Color.scarecrowTextMuted)
-        } else {
-            ForEach(rows) { row in
-                unlinkedRow(row)
-            }
+        ForEach(rows) { row in
+            unlinkedRow(row)
         }
     }
 
@@ -92,6 +87,7 @@ struct ScarecrowEnrollmentLinkingSection: View {
         }
         .padding(ScarecrowDesign.Spacing.xs)
         .background(Color.scarecrowSurface, in: RoundedRectangle(cornerRadius: 4))
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier(ScarecrowVoiceManagementID.evidenceUnlinkedRow(row.id))
     }
 
@@ -100,7 +96,7 @@ struct ScarecrowEnrollmentLinkingSection: View {
             Text(row.contextLabel)
                 .scarecrowFont(.caption)
                 .foregroundStyle(Color.scarecrowTextPrimary)
-            Text("Turn without a saved person")
+            Text("Speaker not assigned")
                 .scarecrowFont(.caption2)
                 .foregroundStyle(Color.scarecrowWarning)
         }
@@ -109,7 +105,7 @@ struct ScarecrowEnrollmentLinkingSection: View {
     @ViewBuilder
     private func linkButton(_ row: ScarecrowPersonEvidenceCandidate) -> some View {
         if model.linkCandidate?.id != row.id {
-            Button("Link…") {
+            Button("Set Speaker…") {
                 model.beginLink(row)
             }
             .buttonStyle(ScarecrowMacActionButtonStyle())
@@ -132,7 +128,7 @@ struct ScarecrowEnrollmentLinkingSection: View {
             .accessibilityIdentifier(ScarecrowVoiceManagementID.evidenceLinkPersonPicker)
 
             HStack(spacing: ScarecrowDesign.Spacing.s) {
-                Button("Review Turn Link") {
+                Button("Review Speaker") {
                     _ = model.reviewPassageLink()
                 }
                 .buttonStyle(ScarecrowMacActionButtonStyle(emphasis: .prominent))

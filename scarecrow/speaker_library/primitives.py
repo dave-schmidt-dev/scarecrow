@@ -6,7 +6,7 @@ import contextlib
 import fcntl
 import hashlib
 import logging
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TypeVar
@@ -27,12 +27,19 @@ EMBEDDING_MODEL_ID: str = "pyannote/wespeaker-voxceleb-resnet34-LM"
 #: Expected embedding dimensionality for the above model.
 EMBEDDING_DIM: int = 256
 
-#: Resource ceiling, not an enrollment target or accuracy recommendation.
-#: Leave room for references from different calls without replacing them at five.
-MAX_SAMPLES_PER_PERSON: int = 64
+#: Maximum number of newly stored voice clips for one person.
+MAX_SAMPLES_PER_PERSON: int = 10
 
-#: Default minimum cluster speaking duration for admission gate (A1/D1).
-MIN_DURATION_S: float = 5.0
+#: Existing schema-1 files may contain up to this many historical samples.
+#: Keep the storage bound separate from the lower admission limit so opening
+#: or saving an older profile never erases its additional references.
+MAX_STORED_SAMPLES_PER_PERSON: int = 64
+
+#: Minimum speech duration for each newly stored voice reference.
+MIN_REFERENCE_SECONDS: float = 10.0
+
+#: Backwards-compatible name for the voice reference admission duration.
+MIN_DURATION_S: float = MIN_REFERENCE_SECONDS
 
 #: Default thresholds before calibration (D5).
 DEFAULT_T_HIGH: float = 0.70
@@ -90,15 +97,16 @@ class AdmitResult:
     Args:
         ok: ``True`` if the sample was accepted.
         reason: Machine-readable reason string.  One of:
-            ``"ok"``, ``"ok_evicted:<sample_id>"``, ``"non_finite"``
+            ``"ok"``, ``"non_finite"``
             (embedding contained NaN/Infinity -- INV-8),
-            ``"duration_below_5s"``, ``"zero_norm"``, ``"wrong_dim"``,
+            ``"duration_below_10s"``, ``"invalid_duration"``,
+            ``"zero_norm"``, ``"wrong_dim"``,
             ``"model_mismatch"``, ``"duplicate"`` (same ``sample_id`` --
-            i.e. same name/session/embedding -- already present; a no-op,
-            not a rejection).
+            i.e. same name/session/embedding -- already present), or
+            ``"capacity_full"`` (ten stored samples already exist).
         sample_id: Hex ID of the admitted sample, or ``None`` on rejection.
-        evicted_sample_id: Hex ID of the evicted sample when best-of-N
-            eviction ran, otherwise ``None``.
+        evicted_sample_id: Retained for API compatibility; new admissions never
+            evict an existing sample.
     """
 
     ok: bool
@@ -160,6 +168,30 @@ def _make_sample_id(name: str, session: str, embedding: np.ndarray) -> str:
     h.update(b"\x00")
     h.update(embedding.tobytes())
     return h.hexdigest()
+
+
+def _count_person_samples(
+    member_refs: Iterable[tuple[str, str]],
+    speakers: dict[str, list[dict]],
+    voice_references: dict[str, dict],
+) -> int:
+    """Count stored samples for the explicitly linked source members."""
+    count = 0
+    seen: set[tuple[str, str]] = set()
+    for source, member_id in member_refs:
+        key = (source, member_id)
+        if key in seen:
+            continue
+        seen.add(key)
+        if source == "known_speakers":
+            samples = speakers.get(member_id)
+            if isinstance(samples, list):
+                count += len(samples)
+        elif source == "voice_references" and isinstance(
+            voice_references.get(member_id), dict
+        ):
+            count += 1
+    return count
 
 
 @contextlib.contextmanager

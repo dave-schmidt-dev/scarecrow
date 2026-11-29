@@ -121,11 +121,11 @@ def pcm_array(evidence: object) -> tuple[np.ndarray, float]:
     return mono, frames / rate
 
 
-def quality(evidence: object) -> str | None:
+def quality(evidence: object, *, minimum_duration_seconds: float = 5.0) -> str | None:
     """Reject short, silent, clipped, or extremely low-energy speech spans."""
     mono, duration_s = pcm_array(evidence)
-    if duration_s < 5.0:
-        return "duration_below_5s"
+    if duration_s < minimum_duration_seconds:
+        return f"duration_below_{int(minimum_duration_seconds)}s"
     if duration_s > 30.0:
         return "duration_over_30s"
     if not mono.size:
@@ -198,8 +198,13 @@ def evidence_fingerprint(evidence: object) -> dict:
     return result
 
 
-def validate_evidence(evidence: object, person_id: str) -> str | None:
-    """Require an explicit person link, human decision, and complete audio proof."""
+def validate_evidence(
+    evidence: object,
+    person_id: str,
+    *,
+    minimum_duration_seconds: float = 5.0,
+) -> str | None:
+    """Require a confirmed link, complete audio proof and sufficient duration."""
     if (
         field(evidence, "library_person_id") != person_id
         or field(evidence, "human_confirmed") is not True
@@ -225,7 +230,7 @@ def validate_evidence(evidence: object, person_id: str) -> str | None:
         or any(ch not in "0123456789abcdef" for ch in source_hash)
     ):
         return "source_digest_unavailable"
-    return quality(evidence)
+    return quality(evidence, minimum_duration_seconds=minimum_duration_seconds)
 
 
 def vector(embedder: object, evidence: object) -> np.ndarray:

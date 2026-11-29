@@ -728,6 +728,16 @@ def test_mixed_cluster_exclusion_covers_bootstrap_calibration_and_rebuild(
         "embeddings": [[1.0, 0.0], [1.0, 0.0]],
     }
     (session / "embeddings_sys.json").write_text(json.dumps(embeddings))
+    (session / "diarization_sys.json").write_text(
+        json.dumps(
+            {
+                "segments": [
+                    {"start": 0.0, "end": 12.0, "speaker": "cluster-a"},
+                    {"start": 13.0, "end": 24.0, "speaker": "cluster-b"},
+                ]
+            }
+        )
+    )
     (session / "speakers_segments.json").write_text(
         json.dumps({"segments": {"1": {"cluster-a": "Mira", "cluster-b": "Sam"}}})
     )

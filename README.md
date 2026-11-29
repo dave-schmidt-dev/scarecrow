@@ -162,7 +162,7 @@ uv run --with textual python scripts/live_caption_prototype.py
 
 ### 2.0 output compatibility
 
-CLI/package **4.1.0** (tag `v4.1.0`, released 2026-11-20) identifies the repository release. The current Mac app version is **0.11.0**. iOS is
+CLI/package **4.1.0** (tag `v4.1.0`, released 2026-11-20) identifies the repository release. The current Mac app version is **0.12.0**. iOS is
 **0.4.1** and its native build number is **5**. Canonical Mac install builds
 reserve monotonically increasing integer build numbers (`CURRENT_PROJECT_VERSION`,
 consuming the number on each build attempt) with persistent state in `.build/mac_build_number`. Install from the canonical
@@ -438,13 +438,13 @@ A recording can be linked to earlier recordings it continues (the same people, t
 
 ### Voice fingerprint library (recurring callers)
 
-Open **Settings > Voices > People** to review the references for a saved speaker.
+Open **Settings > Voices & People > Voice Clips…** beside a saved speaker to review their clips.
 For corrected-speech enrollment, playback, removal, and the limits of held-out
 validation, see [Voice reference management](docs/voice-reference-management.md).
 
 Scarecrow can build a persistent library of voice samples so a confirmed speaker in session N is auto-suggested by name in session N+1's review prompt. The library is entirely optional: if the file is absent, live behavior is unchanged.
 
-**Data location:** `~/recordings/known_speakers.json`. Stores up to 64 voice reference embeddings per person. This is a resource ceiling, not a recommended sample count; clean speech duration, recording diversity and held-out recognition checks determine enrollment. Legacy admission evicts the most redundant reference only at this ceiling; exact-reference admission refuses when full. A runtime started before this capacity change must be refreshed before a library with more than five references per person is published. **Biometric-data sensitivity:** this file holds voice biometric data, same sensitivity class as the recordings beside it. Do not share or sync it without considering that.
+**Data location:** `~/recordings/known_speakers.json`. New voice clips require at least 10 seconds of speech and each person can hold up to 10. Existing profiles above that limit remain readable. **Biometric-data sensitivity:** this file holds voice biometric data, same sensitivity class as the recordings beside it. Do not share or sync it without considering that.
 
 **CLI verbs:**
 
@@ -1926,7 +1926,7 @@ suggestions only; names and a removal revision tombstone stay), and historical-n
 import as preview then confirm. Playback needs the 32.0 real-wire receipt and
 Confirm needs complete verified PCM; unmet gates stay visible. With Voices
 disabled every mutation is refused and the library file is left byte-identical.
-In Mac Settings > Voices, use People to find a saved speaker by name or alias, edit the preferred name, or turn future voice suggestions on or off. Select two profiles to preview a merge and choose which name to keep. Undo Merge is available after reopening the app while the merge can still be safely reversed.
+In Mac Settings > Voices & People, find a saved speaker by name or alias, edit the preferred name, or turn future voice suggestions on or off. Select two profiles to preview a merge and choose which name to keep. Undo Merge is available after reopening the app while the merge can still be safely reversed.
 
 #### Live speaker embedding jobs (headless)
 

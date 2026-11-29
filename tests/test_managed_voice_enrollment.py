@@ -11,6 +11,10 @@ import pytest
 from scarecrow.managed_voice_enrollment import ManagedVoiceEnrollment
 from scarecrow.speaker_identities import SpeakerIdentityStore
 from scarecrow.speaker_library import EMBEDDING_MODEL_ID, SampleMeta, SpeakerLibrary
+from scarecrow.speaker_library.primitives import (
+    MAX_SAMPLES_PER_PERSON,
+    MIN_REFERENCE_SECONDS,
+)
 from scarecrow.voice_reference_lifecycle import (
     ReferenceLifecycle,
     StaleLifecyclePreview,
@@ -58,7 +62,13 @@ class _Factory:
         return instance
 
 
-def _library_and_people(root, *, target_count: int = 1):
+def _library_and_people(
+    root,
+    *,
+    target_count: int = 1,
+    legacy_target_excess: int = 0,
+    voice_target_reference: bool = False,
+):
     path = root / "known_speakers.json"
     library = SpeakerLibrary.load(path)
     for index in range(target_count):
@@ -68,39 +78,89 @@ def _library_and_people(root, *, target_count: int = 1):
             SampleMeta(
                 session=f"historical-target-{index}",
                 date="2026-01-01",
-                duration_s=8.0,
+                duration_s=10.0,
                 similarity_at_admission=None,
                 embedding_model=EMBEDDING_MODEL_ID,
             ),
         ).ok
+    for index in range(legacy_target_excess):
+        library._speakers["target-member"].append(
+            {
+                "sample_id": f"legacy-over-cap-{index}",
+                "embedding": _unit(0).tolist(),
+                "meta": {
+                    "session": f"historical-over-cap-{index}",
+                    "date": "2025-01-01",
+                    "duration_s": 8.0,
+                    "similarity_at_admission": None,
+                    "embedding_model": EMBEDDING_MODEL_ID,
+                },
+            }
+        )
     assert library.admit(
         "other-member",
         _unit(1),
         SampleMeta(
             session="historical-other",
             date="2026-01-01",
-            duration_s=8.0,
+            duration_s=10.0,
             similarity_at_admission=None,
             embedding_model=EMBEDDING_MODEL_ID,
         ),
     ).ok
     library.save()
+    if voice_target_reference:
+        from scarecrow.diarizer.excerpt_embeddings import (
+            ExcerptEmbedding,
+            ExcerptProvenance,
+        )
+        from scarecrow.voice_reference_store import VoiceReferenceStore
+
+        provenance = ExcerptProvenance(
+            artifact_sha256="c" * 64,
+            source_digest="d" * 64,
+            source_start_frame=0,
+            frame_count=160000,
+            sample_rate=16000,
+            channels=1,
+            overlap_policy="no_overlap",
+            model_id="synthetic-model",
+            model_revision="synthetic-revision",
+            config_digest="e" * 64,
+            extraction_kind="excerpt",
+            preprocessing_rev="synthetic-preprocessing",
+            scoring_rev="synthetic-scoring",
+            pcm_spec="scarecrow.canonical_pcm.v1",
+        )
+        VoiceReferenceStore(root / "voice_references.json").remember(
+            "target-voice-reference",
+            "Target",
+            remember_on=True,
+            confirmed=True,
+            embedding=ExcerptEmbedding((1.0, 0.0), provenance),
+        )
     identities = SpeakerIdentityStore(root)
-    target_id = identities.create_person(
-        "Target", members=[{"source": "known_speakers", "member_id": "target-member"}]
-    )
+    target_members = [{"source": "known_speakers", "member_id": "target-member"}]
+    if voice_target_reference:
+        target_members.append(
+            {"source": "voice_references", "member_id": "target-voice-reference"}
+        )
+    target_id = identities.create_person("Target", members=target_members)
     other_id = identities.create_person(
         "Other", members=[{"source": "known_speakers", "member_id": "other-member"}]
     )
     return target_id, other_id
 
 
-def _bound_passage(root, recording_id, person_id, tone_hz):
+def _bound_passage(
+    root, recording_id, person_id, tone_hz, *, frame_count: int = 160000
+):
     store, evidence, _person, recording_id, entry_id = seed_voice_evidence_recording(
         root,
         recording_id=recording_id,
         person_id=person_id,
         tone_hz=tone_hz,
+        frame_count=frame_count,
     )
     document = store.load_document(recording_id)
     evidence.bind_passage(
@@ -113,16 +173,29 @@ def _bound_passage(root, recording_id, person_id, tone_hz):
     return store, evidence, {"recording_id": recording_id, "entry_id": entry_id}
 
 
-def _case(root, *, target_count: int = 1):
-    target_id, other_id = _library_and_people(root, target_count=target_count)
+def _case(
+    root,
+    *,
+    target_count: int = 1,
+    legacy_target_excess: int = 0,
+    voice_target_reference: bool = False,
+    enrollment_frame_count: int = 160000,
+    holdout_frame_count: int = 160000,
+):
+    target_id, other_id = _library_and_people(
+        root,
+        target_count=target_count,
+        legacy_target_excess=legacy_target_excess,
+        voice_target_reference=voice_target_reference,
+    )
     store, evidence, enrollment = _bound_passage(
-        root, "enrollment-source", target_id, 440.0
+        root, "enrollment-source", target_id, 440.0, frame_count=enrollment_frame_count
     )
     _positive_store, _positive_evidence, positive = _bound_passage(
-        root, "positive-holdout", target_id, 455.0
+        root, "positive-holdout", target_id, 455.0, frame_count=holdout_frame_count
     )
     _negative_store, _negative_evidence, negative = _bound_passage(
-        root, "negative-holdout", other_id, 880.0
+        root, "negative-holdout", other_id, 880.0, frame_count=holdout_frame_count
     )
     factory = _Factory()
     lifecycle = ReferenceLifecycle(root, evidence=evidence)
@@ -267,7 +340,7 @@ def test_enrollment_refuses_missing_label_partition_before_inference(tmp_path):
     assert factory.instances == []
 
 
-def test_enrollment_refuses_full_member_capacity_without_inference(tmp_path):
+def test_enrollment_requires_ten_seconds_but_shorter_holdouts_remain_usable(tmp_path):
     (
         target_id,
         store,
@@ -278,7 +351,79 @@ def test_enrollment_refuses_full_member_capacity_without_inference(tmp_path):
         enrollment,
         positive,
         negative,
-    ) = _case(tmp_path, target_count=64)
+    ) = _case(
+        tmp_path,
+        enrollment_frame_count=int(9.999 * 16000),
+        holdout_frame_count=8 * 16000,
+    )
+    service = ManagedVoiceEnrollment(
+        store,
+        evidence=evidence,
+        lifecycle=lifecycle,
+        embedder_factory=factory,
+        active_recording=lambda _recording_id: False,
+    )
+
+    refused = service.preview(target_id, enrollment, [positive, negative])
+
+    assert refused["can_apply"] is False
+    assert refused["reason"] == "duration_below_10s", refused
+    assert factory.instances == [], "reject too-short enrollment before inference"
+
+    exact_minimum = int(MIN_REFERENCE_SECONDS * 16000)
+    minimum_root = tmp_path / "minimum"
+    minimum_root.mkdir()
+    (
+        minimum_person,
+        minimum_store,
+        minimum_evidence,
+        minimum_lifecycle,
+        _minimum_service,
+        minimum_factory,
+        minimum_enrollment,
+        minimum_positive,
+        minimum_negative,
+    ) = _case(
+        minimum_root,
+        enrollment_frame_count=exact_minimum,
+        holdout_frame_count=8 * 16000,
+    )
+    minimum_service = ManagedVoiceEnrollment(
+        minimum_store,
+        evidence=minimum_evidence,
+        lifecycle=minimum_lifecycle,
+        embedder_factory=minimum_factory,
+        active_recording=lambda _recording_id: False,
+    )
+    accepted = minimum_service.preview(
+        minimum_person, minimum_enrollment, [minimum_positive, minimum_negative]
+    )
+    assert accepted["can_apply"] is True, accepted
+
+
+@pytest.mark.parametrize("legacy_target_excess", [0, 3])
+def test_enrollment_refuses_full_member_capacity_without_inference(
+    tmp_path, legacy_target_excess
+):
+    (
+        target_id,
+        store,
+        evidence,
+        lifecycle,
+        _service,
+        factory,
+        enrollment,
+        positive,
+        negative,
+    ) = _case(
+        tmp_path,
+        target_count=MAX_SAMPLES_PER_PERSON,
+        legacy_target_excess=legacy_target_excess,
+    )
+    existing = SpeakerLibrary.load(tmp_path / "known_speakers.json")
+    assert len(existing._speakers["target-member"]) == (
+        MAX_SAMPLES_PER_PERSON + legacy_target_excess
+    )
     service = ManagedVoiceEnrollment(
         store,
         evidence=evidence,
@@ -287,6 +432,41 @@ def test_enrollment_refuses_full_member_capacity_without_inference(tmp_path):
         active_recording=lambda _recording_id: False,
     )
     result = service.preview(target_id, enrollment, [positive, negative])
+    assert result["can_apply"] is False
+    assert result["reason"] == "capacity_full", result
+    assert factory.instances == []
+
+
+def test_enrollment_refuses_aggregate_capacity_across_person_members(tmp_path):
+    (
+        target_id,
+        store,
+        evidence,
+        lifecycle,
+        _service,
+        factory,
+        enrollment,
+        positive,
+        negative,
+    ) = _case(
+        tmp_path,
+        target_count=MAX_SAMPLES_PER_PERSON - 1,
+        voice_target_reference=True,
+    )
+    assert (
+        lifecycle.enrollment_target(target_id)["person_sample_count"]
+        == MAX_SAMPLES_PER_PERSON
+    )
+    service = ManagedVoiceEnrollment(
+        store,
+        evidence=evidence,
+        lifecycle=lifecycle,
+        embedder_factory=factory,
+        active_recording=lambda _recording_id: False,
+    )
+
+    result = service.preview(target_id, enrollment, [positive, negative])
+
     assert result["can_apply"] is False
     assert result["reason"] == "capacity_full", result
     assert factory.instances == []

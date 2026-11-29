@@ -16,14 +16,14 @@ and 0.55. These scores are not probabilities. Different live recognition paths
 can impose additional requirements. More references can improve coverage but
 can also increase wrong-person matches, so count alone is not a quality measure.
 
-The per-person storage ceiling is 64 references. This is a resource bound, not an
-enrollment target. Legacy admission evicts the most redundant older reference
-only at that ceiling. Schema-2 exact-reference admission refuses when full.
+Each person can save up to 10 voice clips. Each new clip must contain at least
+10 seconds of speech. Previously saved profiles and their recovery history
+remain readable, including profiles already above the limit. Managed enrollment
+requires room for another clip before it can add one.
+
 Legacy library edits use `SpeakerLibrary.commit` to reload and save under the
 library lock. Managed edits use `ReferenceLifecycle` to coordinate the library,
 identity records and private recovery data. Both reject stale replacements.
-An older running backend must be refreshed before publishing a library that
-exceeds its previous five-reference limit.
 
 Schema-2 migration and qualification are separate features. Do not describe the
 schema-1 excerpt imports as schema-2 qualified references or migrate implicitly.
@@ -40,21 +40,15 @@ Distinguish three quantities:
   cluster embedding. It does not establish a clean contiguous excerpt duration
   or show that every second contributed equally to that vector.
 
-Use 60 seconds of clean reference speech as the current collection target,
-with separate calls represented where available. This is not an accuracy
-guarantee, a model-specific optimum, or a reason to discard other useful audio.
-Retain full clean turns rather than cutting them into arbitrary tiny samples.
-Do not count overlapping people, silence, duplicate excerpts or unresolved
-speaker labels toward clean coverage. Existing metadata-only durations must not
-be represented as audited speech-only measurements.
+Keep clean speech from separate calls where possible. Ten clips is a storage
+limit. Recognition quality depends on the speaker, recording conditions and
+performance on separate calls. Exclude overlapping speakers, silence and
+duplicate excerpts when assessing coverage. Older aggregate durations cannot
+establish how much clean speech an individual clip contains.
 
-The target is informed by [NIST SRE24 enrollment conditions, section 2.3](https://www.nist.gov/system/files/documents/2024/06/11/NIST_2024_Speaker_Recognition_Evaluation_Plan.pdf),
-which evaluate 10, 30 and 60 seconds of speech with one- and three-segment
-enrollment. NIST specifies evaluation conditions, not a universal optimum.
-[WeSpeaker's model guidance](https://github.com/wenet-e2e/wespeaker/blob/master/docs/pretrained.md)
-notes that LM models can perform better on longer audio, for example over three
-seconds. It does not prescribe reference count or total enrollment duration.
-The earlier five- and ten-reference recommendations have no validated basis.
+NIST evaluates one and three segments at several durations. WeSpeaker also
+notes the effect of excerpt length. The 10-clip policy is a Scarecrow product
+choice. [NIST evaluation, section 2.3](https://www.nist.gov/system/files/documents/2024/06/11/NIST_2024_Speaker_Recognition_Evaluation_Plan.pdf), [WeSpeaker guidance](https://github.com/wenet-e2e/wespeaker/blob/master/docs/pretrained.md).
 
 ## Local maintenance imports
 
@@ -96,11 +90,12 @@ data. No further manual labeling is required unless an ambiguity needs review.
 
 ## Manage references in Mac Settings
 
-Open **Settings > Voices & People**, find the person, and choose **Manage References**.
-An exact reference can play its verified segment when the original audio is available.
+Open **Settings > Voices & People**, find the person, and choose **Voice Clips…**.
+Choose **Play** to hear the saved passage. If the exact clip is unavailable but its source recording is still in the library, **Open Recording** opens that transcript.
 An older reference is a record of speech associated with this person before
-Scarecrow verified exact samples. Scarecrow keeps it for history and excludes
-it from voice matching.
+Scarecrow verified exact samples. The stored identity and any known source
+recording remain available. The older library can use its stored speaker vector
+for suggestions. Managed enrollment needs an exact passage for a new clip.
 
 Scarecrow finds corrected passages linked to saved people. It suggests examples
 from three separate recordings for the enrollment
@@ -111,7 +106,7 @@ never chooses the speaker. If a part is missing, the page says which recording
 or link is needed instead of showing unfiltered lists or selecting an arbitrary
 first passage.
 
-For a passage whose speaker you recognize, open **Link a turn to a saved person**. Choose the saved person explicitly, review the exact recording
+For a passage whose speaker you recognize, open **Set the speaker for a passage**. Choose the saved person explicitly, review the exact recording
 and time range, then confirm. This saves the speaker link for future comparisons. A stale or renamed turn is
 refused and the evidence list reloads.
 

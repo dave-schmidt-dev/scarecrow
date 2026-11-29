@@ -15,7 +15,7 @@ def prov(**kw) -> ExcerptProvenance:
         artifact_sha256="a" * 64,
         source_digest="b" * 64,
         source_start_frame=100,
-        frame_count=1600,
+        frame_count=160000,
         sample_rate=16000,
         channels=1,
         overlap_policy="no_overlap",
@@ -48,6 +48,159 @@ def test_names_persist_when_artifact_missing_and_admission_unavailable(store):
     assert result.name_persisted and not result.reference_created
     assert VoiceReferenceStore(store.path).names() == {"S1": "Ada"}
     assert store.pending_count() == 0
+
+
+def test_short_source_keeps_confirmed_name_without_storing_reference(store):
+    result = store.remember(
+        "S1",
+        "Ada",
+        remember_on=True,
+        confirmed=True,
+        embedding=emb(frame_count=159999),
+    )
+
+    assert (result.status, result.reason) == ("unavailable", "duration_below_10s")
+    assert result.name_persisted and not result.reference_created
+    assert store.names() == {"S1": "Ada"}
+    assert store.reference("S1") is None
+
+    exact_minimum = store.remember(
+        "S2",
+        "Bea",
+        remember_on=True,
+        confirmed=True,
+        embedding=emb(frame_count=160000),
+    )
+    assert exact_minimum.reference_created
+
+
+@pytest.mark.parametrize(
+    ("existing_count", "expected_reason"),
+    [(9, "created"), (10, "capacity_full")],
+)
+def test_managed_person_capacity_counts_saved_voice_references(
+    tmp_path, existing_count, expected_reason
+):
+    from scarecrow.speaker_identities import SpeakerIdentityStore
+
+    store = VoiceReferenceStore(tmp_path / "voice_references.json")
+    member_ids = []
+    for index in range(existing_count):
+        label = f"Old {index}"
+        result = store.remember(
+            label,
+            "Ada",
+            remember_on=True,
+            confirmed=True,
+            embedding=emb(artifact_sha256=f"{index + 1:064x}"),
+        )
+        assert result.reference_created
+        member_ids.append(label)
+    store.record_name("Target", "Ada")
+    people = SpeakerIdentityStore(tmp_path)
+    people.create_person(
+        preferred_name="Ada",
+        members=[
+            {"source": "voice_references", "member_id": label}
+            for label in [*member_ids, "Target"]
+        ],
+    )
+
+    result = store.remember(
+        "Target",
+        "Ada",
+        remember_on=True,
+        confirmed=True,
+        embedding=emb(artifact_sha256="f" * 64),
+    )
+
+    assert result.reason == expected_reason
+    assert result.name_persisted
+    assert result.reference_created is (existing_count == 9)
+    assert (store.reference("Target") is not None) is (existing_count == 9)
+
+
+def test_managed_person_capacity_includes_known_speaker_samples(tmp_path):
+    import numpy as np
+
+    from scarecrow.speaker_identities import SpeakerIdentityStore
+    from scarecrow.speaker_library import SampleMeta, SpeakerLibrary
+    from scarecrow.speaker_library.primitives import EMBEDDING_MODEL_ID
+
+    library = SpeakerLibrary.load(tmp_path / "known_speakers.json")
+    for index in range(10):
+        result = library.commit(
+            lambda current, n=index: current.admit(
+                "Legacy",
+                np.ones(256, dtype=np.float64),
+                SampleMeta(
+                    session=f"legacy-{n}",
+                    date="2026-11-28",
+                    duration_s=10.0,
+                    similarity_at_admission=None,
+                    embedding_model=EMBEDDING_MODEL_ID,
+                ),
+            )
+        )
+        assert result.ok
+
+    store = VoiceReferenceStore(tmp_path / "voice_references.json")
+    store.record_name("Target", "Ada")
+    SpeakerIdentityStore(tmp_path).create_person(
+        preferred_name="Ada",
+        members=[
+            {"source": "known_speakers", "member_id": "Legacy"},
+            {"source": "voice_references", "member_id": "Target"},
+        ],
+    )
+
+    result = store.remember(
+        "Target",
+        "Ada",
+        remember_on=True,
+        confirmed=True,
+        embedding=emb(artifact_sha256="f" * 64),
+    )
+
+    assert (result.status, result.reason) == ("unavailable", "capacity_full")
+    assert result.name_persisted and not result.reference_created
+    assert store.reference("Target") is None
+
+
+def test_reassign_checks_target_person_capacity_before_moving_reference(tmp_path):
+    from scarecrow.speaker_identities import SpeakerIdentityStore
+
+    store = VoiceReferenceStore(tmp_path / "voice_references.json")
+    members = []
+    for index in range(10):
+        label = f"Member {index}"
+        store.remember(
+            label,
+            "Ada",
+            remember_on=True,
+            confirmed=True,
+            embedding=emb(artifact_sha256=f"{index + 1:064x}"),
+        )
+        members.append({"source": "voice_references", "member_id": label})
+    store.record_name("Target", "Ada")
+    store.record_name("External", "Bea")
+    SpeakerIdentityStore(tmp_path).create_person(
+        preferred_name="Ada",
+        members=[*members, {"source": "voice_references", "member_id": "Target"}],
+    )
+    store.remember(
+        "External",
+        "Bea",
+        remember_on=True,
+        confirmed=True,
+        embedding=emb(artifact_sha256="e" * 64),
+    )
+
+    with pytest.raises(ReferenceError, match="ten saved clips"):
+        store.reassign("External", "Target", confirmed=True)
+
+    assert store.reference("External") is not None
+    assert store.reference("Target") is None
 
 
 def test_remember_off_or_unconfirmed_persists_name_only(store):

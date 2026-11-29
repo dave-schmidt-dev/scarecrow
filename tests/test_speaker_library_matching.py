@@ -1,8 +1,9 @@
-"""Sample eviction policy and match-tier scoring."""
+"""Sample admission limits and match-tier scoring."""
 
 from __future__ import annotations
 
 import json
+from dataclasses import asdict
 from pathlib import Path
 
 import numpy as np
@@ -11,165 +12,83 @@ from scarecrow.speaker_library import (
     EMBEDDING_DIM,
     EMBEDDING_MODEL_ID,
     MAX_SAMPLES_PER_PERSON,
-    AdmitResult,
     SpeakerLibrary,
 )
+from scarecrow.speaker_library.primitives import _make_sample_id
 from tests._speaker_library_support import _admit_ok, _meta, _rng, _vec
 
 # ---------------------------------------------------------------------------
-# 4. Best-of-N eviction (D8)
+# Admission limit and preservation of historical profiles
 # ---------------------------------------------------------------------------
 
 
-def test_more_than_five_references_survive_commit_reload(tmp_path: Path) -> None:
-    """A new call must not discard earlier references at the old five limit."""
+def test_ten_references_admit_and_eleventh_is_refused_without_loss(
+    tmp_path: Path,
+) -> None:
     path = tmp_path / "ks.json"
     lib = SpeakerLibrary.load(path)
-    samples = []
-    for i in range(12):
-        vector = _vec(9100 + i)
+    sample_ids = []
+    for i in range(MAX_SAMPLES_PER_PERSON):
         result = lib.commit(
-            lambda fresh, i=i, vector=vector: fresh.admit(
-                "Recurring caller", vector, _meta(session=f"call-{i}")
+            lambda fresh, i=i: fresh.admit(
+                "Recurring caller", _vec(9100 + i), _meta(session=f"call-{i}")
             )
         )
         assert result.ok and result.evicted_sample_id is None
-        samples.append(result.sample_id)
+        sample_ids.append(result.sample_id)
+
+    refused = lib.commit(
+        lambda fresh: fresh.admit(
+            "Recurring caller", _vec(9200), _meta(session="eleventh-call")
+        )
+    )
+    assert not refused.ok and refused.reason == "capacity_full"
     loaded = SpeakerLibrary.load(path)
     assert loaded.available
-    assert [s["sample_id"] for s in loaded._speakers["Recurring caller"]] == samples
+    assert [s["sample_id"] for s in loaded._speakers["Recurring caller"]] == sample_ids
     assert loaded.match(_vec(9100))[0].score > 0.999
 
 
-def test_eviction_length_stays_at_n(tmp_path: Path) -> None:
-    """Admitting N+1 samples keeps length at N."""
+def test_duplicate_at_capacity_is_still_reported_as_duplicate(tmp_path: Path) -> None:
     lib = SpeakerLibrary.load(tmp_path / "ks.json")
-    for i in range(MAX_SAMPLES_PER_PERSON + 1):
-        r = lib.admit("Irene", _vec(100 + i), _meta(session=f"s{i}"))
-        assert r.ok
-    assert lib.stats()["samples_per_speaker"]["Irene"] == MAX_SAMPLES_PER_PERSON
+    vectors = [_vec(100 + i) for i in range(MAX_SAMPLES_PER_PERSON)]
+    for i, vector in enumerate(vectors):
+        assert lib.admit("Irene", vector, _meta(session=f"s{i}")).ok
+    duplicate = lib.admit("Irene", vectors[0], _meta(session="s0"))
+    assert duplicate.reason == "duplicate"
+    assert len(lib._speakers["Irene"]) == MAX_SAMPLES_PER_PERSON
 
 
-def test_eviction_never_evicts_just_admitted(tmp_path: Path) -> None:
-    """The most recently admitted sample must never be the one evicted."""
-    lib = SpeakerLibrary.load(tmp_path / "ks.json")
-    admitted_ids: list[str] = []
-    for i in range(MAX_SAMPLES_PER_PERSON + 1):
-        r = lib.admit("Jack", _vec(200 + i), _meta(session=f"s{i}"))
-        assert r.ok
-        admitted_ids.append(r.sample_id)
-
-    last_admitted_id = admitted_ids[-1]
-    remaining_ids = {s["sample_id"] for s in lib._speakers["Jack"]}
-    assert last_admitted_id in remaining_ids, (
-        "Last admitted sample must survive eviction"
-    )
-
-
-def test_eviction_removes_most_redundant(tmp_path: Path) -> None:
-    """Evict the sample with the highest mean cosine to others (most redundant).
-
-    Fill all but one slot with near-identical clones plus one unique outlier.
-    Admit another clone to trigger eviction. One of the earlier clones must be
-    evicted (the outlier is least redundant and must survive).
-    """
-    rng = _rng(42)
-    base = rng.standard_normal(EMBEDDING_DIM).astype(np.float64)
-    base /= np.linalg.norm(base)
-
-    lib = SpeakerLibrary.load(tmp_path / "ks.json")
-    clone_ids: list[str] = []
-
-    # Fill all but one slot with near-identical vectors.
-    for i in range(MAX_SAMPLES_PER_PERSON - 1):
-        noise = rng.standard_normal(EMBEDDING_DIM).astype(np.float64) * 0.01
-        v = base + noise
-        r = lib.admit("Kim", v, _meta(session=f"clone-{i}"))
-        assert r.ok
-        clone_ids.append(r.sample_id)
-
-    # 1 unique outlier (orthogonalish direction)
-    outlier_direction = rng.standard_normal(EMBEDDING_DIM).astype(np.float64)
-    # Make it orthogonal to base
-    outlier_direction -= np.dot(outlier_direction, base) * base
-    outlier_direction /= np.linalg.norm(outlier_direction)
-    r_outlier = lib.admit("Kim", outlier_direction * 0.7, _meta(session="outlier"))
-    assert r_outlier.ok
-    outlier_id = r_outlier.sample_id
-
-    # Trigger eviction after filling capacity.
-    extra_noise = rng.standard_normal(EMBEDDING_DIM).astype(np.float64) * 0.01
-    v_new = base + extra_noise
-    r_trigger = lib.admit("Kim", v_new, _meta(session="trigger"))
-    assert r_trigger.ok
-    assert r_trigger.evicted_sample_id is not None
-
-    evicted_id = r_trigger.evicted_sample_id
-    remaining_ids = {s["sample_id"] for s in lib._speakers["Kim"]}
-
-    # The outlier must survive (least redundant)
-    assert outlier_id in remaining_ids, "Outlier (least redundant) must not be evicted"
-    # One of the clones was evicted
-    assert evicted_id in clone_ids, "A clone (most redundant) must have been evicted"
-
-
-def test_eviction_tiebreaker_smaller_sample_id(tmp_path: Path) -> None:
-    """Tiebreaker: when mean-similarity ties, evict the lex-smallest sample_id.
-
-    Fill capacity with identical clone vectors. Every candidate has the same
-    mean-to-others score. Admitting another different vector triggers
-    eviction among the clones; tiebreaker must pick the clone with the
-    lexicographically smallest sample_id.
-    """
-    lib = SpeakerLibrary.load(tmp_path / "ks.json")
-
-    # Admit MAX_SAMPLES_PER_PERSON identical clone vectors — fills to capacity.
-    # Different session names → different sample_ids despite identical embeddings.
-    base_v = _vec(300)
-    sessions = [f"clone-{i}" for i in range(MAX_SAMPLES_PER_PERSON)]
-    clone_ids: list[str] = []
-    for sess in sessions:
-        r = lib.admit("Leo", base_v.copy(), _meta(session=sess))
-        assert r.ok, f"Expected ok for clone {sess}"
-        assert r.evicted_sample_id is None, (
-            "No eviction expected while filling to capacity"
+def test_above_cap_historical_profile_loads_and_survives_new_admission(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "ks.json"
+    lib = SpeakerLibrary.load(path)
+    historical_samples = []
+    for i in range(13):
+        vector = _vec(9300 + i)
+        metadata = _meta(session=f"old-{i}")
+        historical_samples.append(
+            {
+                "sample_id": _make_sample_id("Historical", metadata.session, vector),
+                "embedding": vector.tolist(),
+                "meta": asdict(metadata),
+            }
         )
-        clone_ids.append(r.sample_id)
+    # Seed a formerly valid 13-sample profile without using the new admission API.
+    lib._speakers["Historical"] = historical_samples
+    lib.save()
 
-    assert lib.stats()["samples_per_speaker"]["Leo"] == MAX_SAMPLES_PER_PERSON
-
-    # Admit another distinct vector, triggering eviction among the clones.
-    r6 = lib.admit("Leo", _vec(301), _meta(session="sf"))
-    assert r6.ok
-    evicted = r6.evicted_sample_id
-
-    # The just-admitted (r6.sample_id) must not be evicted
-    assert evicted != r6.sample_id
-
-    # All clones have identical mean-to-others scores; tiebreaker must evict the
-    # lexicographically smallest sample_id among them.
-    smallest_clone_id = sorted(clone_ids)[0]
-    assert evicted == smallest_clone_id, (
-        f"Expected lexicographically smallest clone id to be evicted; "
-        f"got {evicted!r}, smallest was {smallest_clone_id!r}"
-    )
-
-
-def test_eviction_result_sample_id_reported(tmp_path: Path) -> None:
-    """AdmitResult.evicted_sample_id is set on the triggering admit."""
-    lib = SpeakerLibrary.load(tmp_path / "ks.json")
-    results: list[AdmitResult] = []
-    for i in range(MAX_SAMPLES_PER_PERSON + 1):
-        r = lib.admit("Mia", _vec(400 + i), _meta(session=f"s{i}"))
-        assert r.ok
-        results.append(r)
-
-    # All but the last should have no eviction
-    for r in results[:-1]:
-        assert r.evicted_sample_id is None
-
-    # The last triggers eviction
-    assert results[-1].evicted_sample_id is not None
+    reloaded = SpeakerLibrary.load(path)
+    assert reloaded.available
+    before = list(reloaded._speakers["Historical"])
+    result = reloaded.admit("Historical", _vec(9400), _meta(session="new"))
+    assert result.reason == "capacity_full"
+    assert reloaded._speakers["Historical"] == before
+    reloaded.save()
+    preserved = SpeakerLibrary.load(path)
+    assert preserved.available
+    assert preserved._speakers["Historical"] == before
 
 
 # ---------------------------------------------------------------------------

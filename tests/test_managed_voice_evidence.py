@@ -13,6 +13,64 @@ from scarecrow.session_layout import ARCHIVE_SPANS, ARCHIVE_TURN_SPANS
 from tests._managed_voice_evidence_fixture import seed_voice_evidence_recording
 
 
+def test_candidate_slot_preserves_only_enrollable_clip_with_duplicate_recording():
+    from scarecrow.managed_voice_evidence_people import _candidate_slot
+
+    rows = [
+        {"recording_id": "repeated-recording", "can_enroll": False},
+        {"recording_id": "repeated-recording", "can_enroll": False},
+        *(
+            {"recording_id": f"recording-{index}", "can_enroll": False}
+            for index in range(22)
+        ),
+    ]
+
+    keep_long, long_slot = _candidate_slot(
+        rows, "repeated-recording", 24, can_enroll=True
+    )
+    assert keep_long and long_slot is not None
+    rows[long_slot] = {"recording_id": "repeated-recording", "can_enroll": True}
+
+    keep_short, short_slot = _candidate_slot(
+        rows, "new-recording", 24, can_enroll=False
+    )
+    assert keep_short and short_slot is not None
+    rows[short_slot] = {"recording_id": "new-recording", "can_enroll": False}
+
+    assert len(rows) == 24
+    assert len({row["recording_id"] for row in rows}) == 24
+    assert sum(row["can_enroll"] for row in rows) == 1
+    assert any(row["recording_id"] == "repeated-recording" for row in rows)
+
+
+@pytest.mark.parametrize("incoming_can_enroll", [False, True])
+def test_candidate_slot_uses_duplicate_eligible_slot_for_new_recording(
+    incoming_can_enroll,
+):
+    from scarecrow.managed_voice_evidence_people import _candidate_slot
+
+    rows = [
+        {"recording_id": "repeated-recording", "can_enroll": True},
+        {"recording_id": "repeated-recording", "can_enroll": True},
+        *(
+            {"recording_id": f"recording-{index}", "can_enroll": True}
+            for index in range(22)
+        ),
+    ]
+
+    keep, slot = _candidate_slot(
+        rows, "new-recording", 24, can_enroll=incoming_can_enroll
+    )
+
+    assert keep and slot is not None
+    rows[slot] = {
+        "recording_id": "new-recording",
+        "can_enroll": incoming_can_enroll,
+    }
+    assert len({row["recording_id"] for row in rows}) == 24
+    assert any(row["can_enroll"] for row in rows)
+
+
 def _bind(store, evidence, person_id, recording_id, entry_id):
     document = store.load_document(recording_id)
     return evidence.bind_passage(
@@ -208,6 +266,130 @@ def test_person_evidence_uses_explicit_bindings_not_display_names(tmp_path):
     assert result["unlinked"] == []
 
 
+def test_person_evidence_eligibility_uses_exact_audio_frames_at_ten_seconds(tmp_path):
+    store, evidence, target, short_id, short_entry = seed_voice_evidence_recording(
+        tmp_path,
+        recording_id="synthetic-just-under-ten-seconds",
+        person_id=None,
+        frame_count=159999,
+        seed=1,
+    )
+    _bind(store, evidence, target, short_id, short_entry)
+
+    _store, _evidence, _person, exact_id, exact_entry = seed_voice_evidence_recording(
+        tmp_path,
+        recording_id="synthetic-exactly-ten-seconds",
+        person_id=target,
+        frame_count=160000,
+        seed=2,
+    )
+    _bind(store, evidence, target, exact_id, exact_entry)
+
+    result = evidence.person_evidence(target)
+    candidates = {row["recording_id"]: row for row in result["same_speaker"]}
+
+    assert candidates[short_id]["duration_seconds"] == 10.0
+    assert candidates[short_id]["can_enroll"] is False
+    assert candidates[exact_id]["duration_seconds"] == 10.0
+    assert candidates[exact_id]["can_enroll"] is True
+
+
+def test_person_evidence_keeps_enrollment_ready_turn_after_recent_results_fill(
+    tmp_path, monkeypatch
+):
+    from types import SimpleNamespace
+
+    import scarecrow.managed_voice_evidence_people as people
+    from scarecrow.managed_voice_evidence import ManagedVoiceEvidence
+    from scarecrow.recording_document_store import RecordingDocumentStore
+    from scarecrow.speaker_identities import get_identity_store
+
+    target = get_identity_store(tmp_path).create_person("Target Person")
+    other = get_identity_store(tmp_path).create_person("Other Person")
+    store = RecordingDocumentStore(tmp_path)
+    evidence = ManagedVoiceEvidence(store)
+    recording_ids = [f"synthetic-recording-{index:03}" for index in range(79)]
+    documents = {}
+    for index, recording_id in enumerate(recording_ids):
+        folder = tmp_path / recording_id
+        folder.mkdir()
+        (folder / "transcript.jsonl").write_text("", encoding="utf-8")
+        if index >= 55:
+            person_id = target
+        elif index >= 31:
+            person_id = other
+        elif index >= 1:
+            person_id = None
+        else:
+            person_id = target
+
+        entry_id = "line_0"
+        source_hash = f"{index + 1:064x}"
+        run_id = f"run-{index}"
+        segment_id = f"segment-{index}"
+        cluster_label = "SPEAKER_00"
+        entry = SimpleNamespace(
+            entry_type="transcript",
+            is_deleted=False,
+            source="sys",
+            entry_id=entry_id,
+            line_index=0,
+            run_id=run_id,
+            segment_id=segment_id,
+            cluster_label=cluster_label,
+            text=f"Synthetic passage {index}",
+        )
+        document = SimpleNamespace(
+            has_conflict=False,
+            is_read_only=False,
+            correction_state_available=True,
+            revision=1,
+            source_sha256=source_hash,
+            entries=[entry],
+            feature_metadata={},
+            entry_voice_overrides={
+                entry_id: {
+                    "provenance": "human",
+                    "confirm_whole_entry": True,
+                    "entry_id": entry_id,
+                    "source_sha256": source_hash,
+                    "source": "sys",
+                    "run_id": run_id,
+                    "segment_id": segment_id,
+                    "cluster_label": cluster_label,
+                    "name": "Synthetic speaker",
+                    "library_person_id": person_id,
+                    "remember": True,
+                }
+            },
+        )
+        documents[recording_id] = document
+
+    monkeypatch.setattr(people, "_recording_names", lambda _root: recording_ids)
+    monkeypatch.setattr(store, "load_document", documents.__getitem__)
+
+    def geometry(_store, recording_id, _document, _entry, _checks):
+        eligible = recording_id == recording_ids[0]
+        duration = 10.0 if eligible else 9.0
+        return {
+            "start_seconds": 0.0,
+            "end_seconds": duration,
+            "duration_seconds": duration,
+            "can_enroll": eligible,
+        }, None
+
+    monkeypatch.setattr(people, "_geometry", geometry)
+
+    result = evidence.person_evidence(target)
+
+    assert result["scanned_recordings"] == 79
+    assert len(result["same_speaker"]) == 24
+    assert result["same_speaker"][-1]["recording_id"] == recording_ids[0]
+    assert result["same_speaker"][-1]["can_enroll"] is True
+    assert len(result["different_speaker"]) == 24
+    assert len(result["unlinked"]) == 30
+
+
 def test_person_evidence_explains_missing_and_unlinked_turns(tmp_path):
     store, evidence, target, recording_id, entry_id = seed_voice_evidence_recording(
         tmp_path, recording_id="synthetic-only", title="Only recording"
@@ -328,6 +510,7 @@ def test_person_evidence_keeps_passage_alternatives_and_recording_diversity(
                 "start_seconds": 0.0,
                 "end_seconds": 10.0,
                 "duration_seconds": 10.0,
+                "can_enroll": True,
             },
             None,
         )

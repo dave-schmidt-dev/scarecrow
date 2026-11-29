@@ -37,7 +37,7 @@ def _unique_object(pairs: list[tuple[str, object]]) -> dict:
     return result
 
 
-def _source_members(root: Path) -> list[tuple[str, str, str, int]]:
+def _source_members(root: Path) -> list[tuple[str, str, str, int, str]]:
     """Read names and stable member keys from both existing local libraries."""
     voice_path = root / "voice_references.json"
     try:
@@ -66,7 +66,7 @@ def _source_members(root: Path) -> list[tuple[str, str, str, int]]:
             RuntimeErrorCode.UNAVAILABLE,
             "The saved speaker catalog is larger than Settings can show.",
         )
-    known: list[tuple[str, str, str, int]] = []
+    known: list[tuple[str, str, str, int, str]] = []
     for member_id, count in sample_counts.items():
         if not isinstance(member_id, str) or not isinstance(count, int) or count < 1:
             continue
@@ -80,7 +80,9 @@ def _source_members(root: Path) -> list[tuple[str, str, str, int]]:
                     RuntimeErrorCode.UNAVAILABLE,
                     "A saved speaker identity exceeds the supported Settings limits.",
                 )
-            known.append(("known_speakers", member_id, name.strip(), count))
+            known.append(
+                ("known_speakers", member_id, name.strip(), count, "legacy_samples")
+            )
 
     if info is None:
         raw_references = {"names": {}, "references": {}}
@@ -155,7 +157,7 @@ def _source_members(root: Path) -> list[tuple[str, str, str, int]]:
             RuntimeErrorCode.UNAVAILABLE,
             "The saved speaker catalog is larger than Settings can show.",
         )
-    voice_references: list[tuple[str, str, str, int]] = []
+    voice_references: list[tuple[str, str, str, int, str]] = []
     for member_id in sorted(reference_labels):
         if (
             not isinstance(member_id, str)
@@ -176,17 +178,35 @@ def _source_members(root: Path) -> list[tuple[str, str, str, int]]:
                     RuntimeErrorCode.UNAVAILABLE,
                     "A saved voice identity exceeds the supported Settings limits.",
                 )
-            count = int(
-                isinstance(reference, dict)
-                and reference.get("state") in {"active", "pending"}
+            status = (
+                reference.get("state", "names_only")
+                if isinstance(reference, dict)
+                else "names_only"
             )
+            count = int(status in {"active", "pending"})
             voice_references.append(
-                ("voice_references", member_id, name.strip(), count)
+                ("voice_references", member_id, name.strip(), count, status)
             )
     return known + voice_references
 
 
-def _person_wire(summary: dict, *, revision: int, undo: dict) -> dict:
+def _source_detail_map(
+    source_members: list[tuple[str, str, str, int, str]],
+) -> dict[tuple[str, str], tuple[int, str]]:
+    """Map source members to current persisted counts and display states."""
+    return {
+        (source, member_id): (count, status)
+        for source, member_id, _name, count, status in source_members
+    }
+
+
+def _person_wire(
+    summary: dict,
+    *,
+    revision: int,
+    undo: dict,
+    source_details: dict[tuple[str, str], tuple[int, str]],
+) -> dict:
     members = summary.get("members", [])
     aliases = summary.get("aliases", [])
     if (
@@ -216,17 +236,18 @@ def _person_wire(summary: dict, *, revision: int, undo: dict) -> dict:
             )
         member_key = f"{source}:{member_id}"
         member_ids.append(member_key)
-        count = member.get("sample_count", 0)
-        if type(count) is not int or count < 0:
+        historical_count = member.get("sample_count", 0)
+        if type(historical_count) is not int or historical_count < 0:
             raise RuntimeCommandError(
                 RuntimeErrorCode.UNAVAILABLE,
                 "A saved person has invalid reference metadata.",
             )
+        count, current_status = source_details.get((source, member_id), (0, "unknown"))
         continuity = member.get("continuity_status", "unknown")
         status = (
-            member.get("reference_state", "unknown")
-            if continuity == "valid"
-            else continuity
+            continuity
+            if continuity in {"disappeared", "evidence_conflict"}
+            else current_status
         )
         if not isinstance(status, str) or status not in {
             "active",
@@ -252,13 +273,7 @@ def _person_wire(summary: dict, *, revision: int, undo: dict) -> dict:
                 "reference_count": count,
             }
         )
-    reference_count = sum(
-        item.get("sample_count", 0)
-        for item in members
-        if isinstance(item, dict)
-        and item.get("continuity_status") == "valid"
-        and type(item.get("sample_count")) is int
-    )
+    reference_count = sum(item["reference_count"] for item in reference_details)
     can_undo = bool(
         undo
         and undo.get("person_id") == summary.get("person_id")
@@ -301,7 +316,7 @@ def _bootstrap_catalog(store, root: Path) -> None:
             "preferred_name": name,
             "expected_evidence": fingerprint_member(root, source, member_id),
         }
-        for source, member_id, name, _count in members
+        for source, member_id, name, _count, _status in members
     ]
     if rows:
         store.ensure_members(rows)
@@ -310,8 +325,15 @@ def _bootstrap_catalog(store, root: Path) -> None:
 def _catalog_people(catalog: dict, root: Path) -> list[dict]:
     revision = catalog["revision"]
     undo = catalog["undo"]
+    source_members = _source_members(root)
+    source_details = _source_detail_map(source_members)
     people = [
-        _person_wire(person, revision=revision, undo=undo)
+        _person_wire(
+            person,
+            revision=revision,
+            undo=undo,
+            source_details=source_details,
+        )
         for person in catalog["people"]
     ]
     linked = {
@@ -319,7 +341,7 @@ def _catalog_people(catalog: dict, root: Path) -> list[dict]:
         for person in catalog["people"]
         for member in person.get("members", [])
     }
-    for source, member_id, name, count in _source_members(root):
+    for source, member_id, name, count, _status in source_members:
         if (source, member_id) in linked:
             continue
         person_id = str(uuid5(NAMESPACE_URL, f"scarecrow-person:{source}:{member_id}"))

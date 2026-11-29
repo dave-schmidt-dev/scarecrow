@@ -15,6 +15,8 @@ from .people_catalog import (
     _bounded_response,
     _catalog_people,
     _person_wire,
+    _source_detail_map,
+    _source_members,
 )
 
 _ACTIONS = {
@@ -153,6 +155,7 @@ def manage_people(recordings_root: Path | str, payload: dict, *, enabled: bool) 
         person_summary = next(
             person for person in catalog["people"] if person["person_id"] == person_id
         )
+        source_details = _source_detail_map(_source_members(root))
         return _bounded_response(
             {
                 "schema": "people_edit_v1",
@@ -161,6 +164,7 @@ def manage_people(recordings_root: Path | str, payload: dict, *, enabled: bool) 
                     person_summary,
                     revision=catalog["revision"],
                     undo=catalog["undo"],
+                    source_details=source_details,
                 ),
             }
         )
@@ -171,9 +175,20 @@ def manage_people(recordings_root: Path | str, payload: dict, *, enabled: bool) 
         # The source is absorbed into the target, which remains the survivor.
         preview = store.merge_preview(target_id, source_id)
         catalog = store.catalog()
+        source_details = _source_detail_map(_source_members(root))
         merged = preview["merged"]
-        target_members = preview["person_1"]["members"]
-        source_members = preview["person_2"]["members"]
+        source_summary = _person_wire(
+            preview["person_2"],
+            revision=catalog["revision"],
+            undo=catalog["undo"],
+            source_details=source_details,
+        )
+        target_summary = _person_wire(
+            preview["person_1"],
+            revision=catalog["revision"],
+            undo=catalog["undo"],
+            source_details=source_details,
+        )
         return _bounded_response(
             {
                 "schema": "people_preview_v1",
@@ -185,21 +200,13 @@ def manage_people(recordings_root: Path | str, payload: dict, *, enabled: bool) 
                     f"{member['source']}:{member['member_id']}"
                     for member in merged["members"]
                 ],
-                "proposed_reference_count": sum(
-                    member.get("sample_count", 0)
-                    for member in [*source_members, *target_members]
+                "proposed_reference_count": (
+                    source_summary["reference_count"]
+                    + target_summary["reference_count"]
                 ),
                 "proposed_suggestions_enabled": merged["suggestions_enabled"],
-                "source_summary": _person_wire(
-                    preview["person_2"],
-                    revision=catalog["revision"],
-                    undo=catalog["undo"],
-                ),
-                "target_summary": _person_wire(
-                    preview["person_1"],
-                    revision=catalog["revision"],
-                    undo=catalog["undo"],
-                ),
+                "source_summary": source_summary,
+                "target_summary": target_summary,
                 "preview_digest": preview["preview_digest"],
             }
         )
@@ -218,6 +225,7 @@ def manage_people(recordings_root: Path | str, payload: dict, *, enabled: bool) 
         summary = next(
             item for item in catalog["people"] if item["person_id"] == target_id
         )
+        source_details = _source_detail_map(_source_members(root))
         return _bounded_response(
             {
                 "schema": "people_merge_v1",
@@ -227,6 +235,7 @@ def manage_people(recordings_root: Path | str, payload: dict, *, enabled: bool) 
                     summary,
                     revision=catalog["revision"],
                     undo=catalog["undo"],
+                    source_details=source_details,
                 ),
             }
         )

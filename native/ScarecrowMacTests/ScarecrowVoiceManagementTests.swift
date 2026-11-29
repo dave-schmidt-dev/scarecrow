@@ -12,6 +12,17 @@ final class ScarecrowVoiceManagementTests: XCTestCase {
         XCTAssertFalse(ScarecrowVoiceReferenceManagementCapability.isAvailable(in: []))
     }
 
+    func testEnrollmentUsesExactFrameEligibilityAtRoundedBoundary() throws {
+        let candidate = ScarecrowPersonEvidenceCandidate(
+            recordingID: "rec-1", entryID: "line_1", durationSeconds: 10, canEnroll: false)
+        let data = try JSONEncoder().encode(candidate)
+        let wire = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertEqual(wire["can_enroll"] as? Bool, false)
+        let decoded = try JSONDecoder().decode(ScarecrowPersonEvidenceCandidate.self, from: data)
+        XCTAssertFalse(decoded.isEligibleForEnrollment)
+        XCTAssertEqual(decoded.selection.entryID, "line_1")
+    }
+
     func testCodableRoundTrip() throws {
         let original = ScarecrowManagedReferencesResponse(
             schema: "managed_references_v1",
@@ -219,6 +230,24 @@ final class ScarecrowVoiceManagementTests: XCTestCase {
         XCTAssertNil(model.playingReferenceID)
         XCTAssertFalse(model.isLoadingReference)
         XCTAssertTrue(bridge.calls.contains { $0.name == ScarecrowVoiceWire.cancelCommand })
+    }
+
+    func testRemovingTenthClipLoadsCandidatesWithoutReopeningProfile() async {
+        let bridge = VoiceManagementTestBridge()
+        bridge.references = (1...10).map {
+            ScarecrowManagedReferenceRow(referenceID: "clip-\($0)", sourceKind: "legacy", playable: false)
+        }
+        let model = ScarecrowVoiceManagementViewModel(client: ScarecrowVoiceClient(transport: bridge))
+        await model.selectPerson(personID: "PersonA")
+        XCTAssertTrue(model.isProfileFull)
+        XCTAssertTrue(bridge.evidenceCalls.isEmpty)
+
+        await model.requestChangePreview(personID: "PersonA", operation: "remove_reference", referenceID: "clip-10")
+        let removed = await model.confirmChange(personID: "PersonA")
+        XCTAssertTrue(removed)
+        XCTAssertEqual(model.references.count, 9)
+        XCTAssertEqual(model.evidence?.personID, "PersonA")
+        XCTAssertEqual(bridge.evidenceCalls, ["PersonA"])
     }
 
     func testRemovingReferenceClearsVerifiedManagedClipBeforeApply() async throws {

@@ -158,6 +158,7 @@ public final class ScarecrowVoiceManagementViewModel: ObservableObject {
 
         if let id = personID {
             await refreshReferences(for: id)
+            guard selectedPersonID == id, !isProfileFull else { return }
             await loadSavedPeople()
             await loadPersonEvidence(personID: id)
         }
@@ -264,7 +265,12 @@ public final class ScarecrowVoiceManagementViewModel: ObservableObject {
                 evidenceSelections = [:]
                 suggestedRoles = []
             } else if selectedPersonID == personID {
+                let wasFull = isProfileFull
                 await refreshReferences(for: personID)
+                if selectedPersonID == personID, wasFull, !isProfileFull {
+                    await loadSavedPeople()
+                    await loadPersonEvidence(personID: personID)
+                }
             }
             await refreshDeletedPeople()
             return true

@@ -15,6 +15,7 @@ public enum ScarecrowVoiceReferenceManagementCapability {
 public struct ScarecrowManagedReferenceRow: Codable, Identifiable, Equatable, Sendable {
     public let referenceID: String
     public let sourceKind: String
+    public let sourceRecordingID: String?
     public let recordingTitle: String?
     /// Canonical source name (`mic` or `sys`); older bridges may send a channel number.
     public let channel: String?
@@ -50,6 +51,7 @@ public struct ScarecrowManagedReferenceRow: Codable, Identifiable, Equatable, Se
         referenceID: String,
         sourceKind: String,
         recordingTitle: String? = nil,
+        sourceRecordingID: String? = nil,
         channel: String? = nil,
         startSeconds: Double? = nil,
         endSeconds: Double? = nil,
@@ -60,6 +62,7 @@ public struct ScarecrowManagedReferenceRow: Codable, Identifiable, Equatable, Se
         self.referenceID = referenceID
         self.sourceKind = sourceKind
         self.recordingTitle = recordingTitle
+        self.sourceRecordingID = sourceRecordingID
         self.channel = channel
         self.startSeconds = startSeconds
         self.endSeconds = endSeconds
@@ -72,6 +75,7 @@ public struct ScarecrowManagedReferenceRow: Codable, Identifiable, Equatable, Se
         case referenceID = "reference_id"
         case sourceKind = "source_kind"
         case recordingTitle = "recording_title"
+        case sourceRecordingID = "source_recording_id"
         case channel
         case startSeconds = "start_seconds"
         case endSeconds = "end_seconds"
@@ -84,6 +88,7 @@ public struct ScarecrowManagedReferenceRow: Codable, Identifiable, Equatable, Se
         let values = try decoder.container(keyedBy: CodingKeys.self)
         referenceID = try values.decode(String.self, forKey: .referenceID)
         sourceKind = try values.decode(String.self, forKey: .sourceKind)
+        sourceRecordingID = try values.decodeIfPresent(String.self, forKey: .sourceRecordingID)
         recordingTitle = try values.decodeIfPresent(String.self, forKey: .recordingTitle)
         if let text = try? values.decodeIfPresent(String.self, forKey: .channel) {
             channel = text

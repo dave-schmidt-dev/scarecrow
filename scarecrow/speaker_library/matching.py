@@ -1,7 +1,8 @@
-"""SpeakerLibrary embedding match/admit/evict."""
+"""SpeakerLibrary embedding match and admit."""
 
 from __future__ import annotations
 
+import math
 from dataclasses import asdict
 
 import numpy as np
@@ -26,14 +27,28 @@ def validate_admission(
     """Reuse legacy admission gates for explicit schema-2 reference ingestion."""
     if not np.isfinite(embedding).all():
         return "non_finite"
-    if meta.duration_s < MIN_DURATION_S:
-        return "duration_below_5s"
+    duration_reason = _duration_admission_reason(meta)
+    if duration_reason is not None:
+        return duration_reason
     if float(np.linalg.norm(embedding)) <= 0.0:
         return "zero_norm"
     if embedding.shape != (EMBEDDING_DIM,):
         return "wrong_dim"
     if meta.embedding_model != model:
         return "model_mismatch"
+    return None
+
+
+def _duration_admission_reason(meta: SampleMeta) -> str | None:
+    """Reject non-finite durations and clips shorter than the shared minimum."""
+    try:
+        duration = float(meta.duration_s)
+    except (TypeError, ValueError, OverflowError):
+        return "invalid_duration"
+    if not math.isfinite(duration):
+        return "invalid_duration"
+    if duration < MIN_DURATION_S:
+        return "duration_below_10s"
     return None
 
 
@@ -144,10 +159,9 @@ class MatchMixin:
         eviction -- and returns ``reason="duplicate"``.  This makes
         re-labeling the same cluster in the same session safe to repeat.
 
-        If the person's sample count exceeds MAX_SAMPLES_PER_PERSON after
-        appending, the highest-mean-similarity-to-others sample is evicted
-        (D8).  The just-admitted sample is never the eviction candidate.
-        Tiebreaker: lexicographically smaller ``sample_id`` is evicted first.
+        A person at MAX_SAMPLES_PER_PERSON is left unchanged and the new sample
+        is refused. Existing profiles above the new limit remain readable and
+        are never silently trimmed.
 
         Args:
             name: Speaker name (case-sensitive).
@@ -185,10 +199,11 @@ class MatchMixin:
             )
 
         # -- Gate: duration
-        if meta.duration_s < MIN_DURATION_S:
+        duration_reason = _duration_admission_reason(meta)
+        if duration_reason is not None:
             return AdmitResult(
                 ok=False,
-                reason="duration_below_5s",
+                reason=duration_reason,
                 sample_id=None,
                 evicted_sample_id=None,
             )
@@ -232,85 +247,26 @@ class MatchMixin:
                 evicted_sample_id=None,
             )
 
+        if len(self._speakers.get(name, [])) >= MAX_SAMPLES_PER_PERSON:
+            return AdmitResult(
+                ok=False,
+                reason="capacity_full",
+                sample_id=None,
+                evicted_sample_id=None,
+            )
+
         sample_dict = {
             "sample_id": sample_id,
             "embedding": embedding.tolist(),
             "meta": asdict(meta),
         }
 
-        if name not in self._speakers:
-            self._speakers[name] = []
-        self._speakers[name].append(sample_dict)
-
-        evicted_id: str | None = None
-
-        if len(self._speakers[name]) > MAX_SAMPLES_PER_PERSON:
-            evicted_id = self._evict_most_redundant(name, just_added_id=sample_id)
-
-        reason = f"ok_evicted:{evicted_id}" if evicted_id is not None else "ok"
-
+        self._speakers.setdefault(name, []).append(sample_dict)
         log.debug(
-            "SpeakerLibrary.admit: admitted sample %s for %r (evicted=%s)",
+            "SpeakerLibrary.admit: admitted sample %s for %r",
             sample_id,
             name,
-            evicted_id,
         )
         return AdmitResult(
-            ok=True, reason=reason, sample_id=sample_id, evicted_sample_id=evicted_id
+            ok=True, reason="ok", sample_id=sample_id, evicted_sample_id=None
         )
-
-    def _evict_most_redundant(self, name: str, just_added_id: str) -> str:
-        """Evict the most redundant sample from *name*'s list.
-
-        Redundancy = mean cosine similarity to all OTHER samples for that
-        person (excluding the sample being scored and the just-added sample
-        from the eviction candidates, per D8).
-
-        Tiebreaker: lexicographically smaller ``sample_id`` is evicted.
-
-        Args:
-            name: Speaker name.
-            just_added_id: sample_id of the most-recently admitted sample
-                (must never be evicted).
-
-        Returns:
-            The ``sample_id`` of the evicted sample.
-        """
-        samples = self._speakers[name]
-        # Normalize all embeddings upfront
-        norms: list[np.ndarray | None] = []
-        for s in samples:
-            raw = np.array(s["embedding"], dtype=np.float64)
-            norms.append(_normalize(raw))
-
-        n = len(samples)
-        # Compute mean similarity for each sample to all OTHER samples
-        mean_sims: list[tuple[float, str, int]] = []
-        for i, sample in enumerate(samples):
-            sid = sample["sample_id"]
-            nv = norms[i]
-            if nv is None:
-                # Zero-norm: treat as maximally redundant (similarity=1.0) so
-                # it gets evicted preferentially — but should not exist since
-                # admit gates it out.
-                mean_sims.append((1.0, sid, i))
-                continue
-            others = [norms[j] for j in range(n) if j != i and norms[j] is not None]
-            if not others:
-                sim = 0.0
-            else:
-                sim = float(np.mean([_cosine_sim(nv, ov) for ov in others]))
-            mean_sims.append((sim, sid, i))
-
-        # Eviction candidates: all except the just-added sample
-        candidates = [
-            (sim, sid, idx) for sim, sid, idx in mean_sims if sid != just_added_id
-        ]
-
-        # Sort: highest mean sim first (most redundant); tiebreak by sample_id ascending
-        candidates.sort(key=lambda x: (-x[0], x[1]))
-
-        _, evict_sid, evict_idx = candidates[0]
-
-        del self._speakers[name][evict_idx]
-        return evict_sid

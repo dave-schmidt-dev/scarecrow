@@ -14,6 +14,7 @@ public struct ScarecrowPersonEvidenceCandidate: Codable, Identifiable, Equatable
     public let startSeconds: Double
     public let endSeconds: Double
     public let durationSeconds: Double
+    public let canEnroll: Bool?
     public let source: String
     public let excerpt: String
     public let personID: String?
@@ -58,6 +59,13 @@ public struct ScarecrowPersonEvidenceCandidate: Codable, Identifiable, Equatable
         return parts.joined(separator: " · ")
     }
 
+    /// Only a turn long enough to become a saved clip is offered for enrollment.
+    /// Shorter turns stay available for the comparison roles.
+    public var isEligibleForEnrollment: Bool {
+        canEnroll ?? (durationSeconds.isFinite
+            && durationSeconds >= ScarecrowPersonEvidenceLimits.minimumEnrollmentSeconds)
+    }
+
     public init(
         recordingID: String,
         entryID: String,
@@ -66,6 +74,7 @@ public struct ScarecrowPersonEvidenceCandidate: Codable, Identifiable, Equatable
         startSeconds: Double = 0,
         endSeconds: Double = 0,
         durationSeconds: Double = 0,
+        canEnroll: Bool? = nil,
         source: String = "sys",
         excerpt: String = "",
         personID: String? = nil,
@@ -80,6 +89,7 @@ public struct ScarecrowPersonEvidenceCandidate: Codable, Identifiable, Equatable
         self.startSeconds = startSeconds
         self.endSeconds = endSeconds
         self.durationSeconds = durationSeconds
+        self.canEnroll = canEnroll
         self.source = source
         self.excerpt = excerpt
         self.personID = personID
@@ -96,6 +106,7 @@ public struct ScarecrowPersonEvidenceCandidate: Codable, Identifiable, Equatable
         case startSeconds = "start_seconds"
         case endSeconds = "end_seconds"
         case durationSeconds = "duration_seconds"
+        case canEnroll = "can_enroll"
         case source
         case excerpt
         case personID = "person_id"
@@ -105,6 +116,35 @@ public struct ScarecrowPersonEvidenceCandidate: Codable, Identifiable, Equatable
     }
 
 
+}
+
+/// One explanation for the profile's clip limits, used once per sheet.
+public enum ScarecrowPersonEvidenceLimits {
+    public static let maximumSavedClips = 10
+    public static let minimumEnrollmentSeconds = 10.0
+
+    public static var explanation: String {
+        "Each new voice clip must be at least \(Int(minimumEnrollmentSeconds)) seconds. "
+            + "A profile can hold up to \(maximumSavedClips) saved clips."
+    }
+
+    public static func fullMessage(savedClipCount: Int) -> String {
+        let needed = max(1, savedClipCount - maximumSavedClips + 1)
+        let removal = needed == 1 ? "Remove one" : "Remove \(needed)"
+        return "Each person can save up to \(maximumSavedClips) clips. \(removal) to add another."
+    }
+
+    public static var enrollmentTooShortMessage: String {
+        "No linked turn is at least \(Int(minimumEnrollmentSeconds)) seconds long. "
+            + "Open Recordings to choose a longer turn, or link another turn."
+    }
+}
+
+/// Stable identifiers for the profile sheet's new states.
+public enum ScarecrowPersonEvidenceID {
+    public static let openRecordings = "scarecrow.voicemanagement.enrollment.openRecordings"
+    public static let full = "scarecrow.voicemanagement.enrollment.full"
+    public static let profileActions = "scarecrow.voicemanagement.profileActions"
 }
 
 /// Bounded person-first evidence from the local speech runtime.
@@ -164,9 +204,9 @@ public enum ScarecrowPersonEvidenceCopy {
     public static func missing(_ code: String) -> String {
         switch code {
         case "no_linked_turns":
-            return "Correct a speaker name in a recording, then link that turn to this person below."
+            return "Correct a speaker name in a recording, then link that turn to this person."
         case "no_usable_linked_turns":
-            return "The linked turns have no usable audio yet. Repair the recording audio, then reload the evidence."
+            return "The linked turns have no usable audio yet. Open Recordings to repair the recording audio, then reload the evidence."
         case "no_second_linked_recording":
             return "To check the match, choose another turn from this person in a different recording."
         case "no_different_speaker_turns":
@@ -217,7 +257,7 @@ public enum ScarecrowEnrollmentEvidenceRole: String, CaseIterable, Identifiable,
 
     public var title: String {
         switch self {
-        case .enrollment: return "Voice sample to add"
+        case .enrollment: return "Voice clip to add"
         case .positiveHoldout: return "Same person, another recording"
         case .negativeHoldout: return "Different saved person"
         }
@@ -226,11 +266,11 @@ public enum ScarecrowEnrollmentEvidenceRole: String, CaseIterable, Identifiable,
     public var explanation: String {
         switch self {
         case .enrollment:
-            return "This turn becomes the new voice reference."
+            return "This passage becomes the new saved clip."
         case .positiveHoldout:
-            return "A turn from this person in another recording."
+            return "A comparison passage from this person in another recording."
         case .negativeHoldout:
-            return "A turn from another saved person in a third recording."
+            return "A comparison passage from another saved person in a third recording."
         }
     }
 
@@ -340,7 +380,7 @@ public enum ScarecrowEnrollmentCopy {
     public static func conflict(_ code: String) -> String {
         switch code {
         case "validation_regression":
-            return "The added reference reduces correct results or increases wrong-person matches."
+            return "The added clip reduces correct results or increases wrong-person matches."
         case "negative_holdout_matches_target":
             return "The different-speaker comparison would match this person."
         case "insufficient_positive_validation":
@@ -363,17 +403,18 @@ public enum ScarecrowEnrollmentCopy {
         "source_recordings_not_independent": "These recordings do not contain independent source audio.",
         "target_member_unavailable": "This person's voice profile is unavailable.",
         "target_member_missing": "This person's voice profile is missing.",
-        "capacity_full": "This profile has reached its voice-reference capacity.",
+        "capacity_full": "This profile has reached its limit of \(ScarecrowPersonEvidenceLimits.maximumSavedClips) clips. Review its saved clips before adding another.",
         "holdout_overlaps_historical_training": "A comparison recording is already part of this profile's training evidence.",
         "enrollment_source_already_in_library": "The enrollment recording is already used by this profile.",
         "library_changed_before_preview": "The saved voice library changed. Preview the enrollment again.",
         "duplicate_evidence": "A selected passage duplicates existing voice evidence.",
-        "target_member_changed_before_preview": "This person's voice references changed. Preview the enrollment again.",
+        "target_member_changed_before_preview": "This person's saved clips changed. Preview the enrollment again.",
         "target_member_identity_mismatch": "This person's saved voice identity changed. Reload before continuing.",
         "stale_preview": "The preview expired or the saved voice library changed. Preview the enrollment again.",
-        "duplicate_or_admission_conflict": "This reference conflicts with existing voice evidence. Reload and preview again.",
-        "duplicate_sample": "This recording would duplicate an existing voice reference.",
-        "duration_below_5s": "The enrollment passage must contain at least five seconds of speech.",
+        "duplicate_or_admission_conflict": "This clip conflicts with existing voice evidence. Reload and preview again.",
+        "duplicate_sample": "This recording already has a saved clip for this person.",
+        "duration_below_5s": "Choose a comparison passage with at least five seconds of speech.",
+        "duration_below_10s": "Choose a voice clip with at least 10 seconds of speech.",
         "duration_over_30s": "The enrollment passage is too long. Select a shorter passage.",
         "empty_audio": "The selected passage has no audio.",
         "silence": "The selected passage contains no measurable speech.",
@@ -389,9 +430,9 @@ public enum ScarecrowEnrollmentCopy {
         "audio_binding_invalid": "The selected audio no longer matches its passage.",
         "audio_non_finite": "The selected audio contains invalid samples.",
         "embedding_dimension_or_values_invalid": "The local voice model returned invalid enrollment data.",
-        "embedding_zero_norm": "The local voice model returned an empty voice reference.",
+        "embedding_zero_norm": "The local voice model returned an empty voice clip.",
         "unsupported_or_unavailable_library": "The saved voice library uses an unsupported format or model.",
-        "legacy_library_evidence_incomplete": "Existing voice references need repair before enrollment.",
+        "legacy_library_evidence_incomplete": "Existing older clips need repair before enrollment.",
         "ambiguous_member_identity": "This person's saved voice identity is ambiguous.",
         "recording_activity_unavailable": "Recording activity could not be checked safely.",
         "recording_active_or_unknown": "Stop recording and processing before enrolling a voice.",

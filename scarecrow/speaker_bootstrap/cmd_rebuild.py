@@ -8,6 +8,8 @@ from pathlib import Path
 from scarecrow import config as _cfg
 from scarecrow.speaker_library import (
     EMBEDDING_MODEL_ID,
+    MAX_SAMPLES_PER_PERSON,
+    MIN_REFERENCE_SECONDS,
     SampleMeta,
     SpeakerLibrary,
     _library_lock,
@@ -16,7 +18,7 @@ from scarecrow.speaker_library.persistence import LibraryUnavailableError
 from scarecrow.voice_reference_lifecycle_storage import read_state, store_guard
 
 from . import calibration_collect
-from .sidecars import _load_diar_sidecar
+from .sidecars import _load_diar_sidecar, _longest_occurrence_duration
 from .usage import _USAGE
 
 _OWNERSHIP_REFUSALS = frozenset(
@@ -182,6 +184,9 @@ def _cmd_rebuild(argv: list[str]) -> int:
                 sample.segment,
                 sample.cluster_label,
             )
+            if duration_s is None:
+                n_rejected += 1
+                continue
 
             session_name = sample.session_name
             date_str = session_name[:10] if len(session_name) >= 10 else session_name
@@ -197,6 +202,13 @@ def _cmd_rebuild(argv: list[str]) -> int:
             result = new_library.admit(sample.name, sample.embedding, meta)
             if result.ok:
                 n_admitted += 1
+            elif result.reason == "capacity_full":
+                print(
+                    "  Rebuild refused: a saved person would exceed the "
+                    "10-reference limit. No library entries were replaced.",
+                    file=sys.stderr,
+                )
+                return 1
             elif result.reason in _OWNERSHIP_REFUSALS:
                 print(
                     "  Rebuild refused: a labeled speaker has ambiguous or "
@@ -207,6 +219,14 @@ def _cmd_rebuild(argv: list[str]) -> int:
                 return 1
             else:
                 n_rejected += 1
+
+        if not _preserves_protected_profiles(existing, new_library):
+            print(
+                "  Rebuild refused: it would replace historical above-cap or "
+                "short samples. No library entries were replaced.",
+                file=sys.stderr,
+            )
+            return 1
 
         n_speakers = new_library.stats()["total_speakers"]
 
@@ -240,12 +260,12 @@ def _compute_cluster_duration(
     channel: str,
     seg: int,
     cluster_label: str,
-) -> float:
-    """Compute duration for one exact source cluster identity.
+) -> float | None:
+    """Return the longest uninterrupted duration for one source cluster.
 
-    Reads the diarization sidecar for ``(session_dir, channel, seg)`` and sums
-    ``(end - start)`` for spans with the exact *cluster_label*. Falls back to
-    the minimum admission gate duration (5.0 s) if the sidecar cannot be loaded.
+    Reads the diarization sidecar for ``(session_dir, channel, seg)`` and
+    measures each span with the exact *cluster_label* independently. Missing
+    sidecars and labels return ``None`` so callers cannot fabricate duration.
 
     This is used exclusively by :func:`_cmd_rebuild` to populate
     :class:`~scarecrow.speaker_library.SampleMeta.duration_s` for rebuilt
@@ -259,15 +279,43 @@ def _compute_cluster_duration(
             source-bound labeled embedding row.
 
     Returns:
-        Total speaking duration in seconds, or ``5.0`` if unresolvable.
+        Raw longest-span seconds, or ``None`` if unresolvable.
     """
     diar_sidecar = _load_diar_sidecar(session_dir, channel, seg)
     if diar_sidecar is None:
-        return 5.0
+        return None
+    durations = [
+        duration
+        for span in diar_sidecar.get("segments", [])
+        if isinstance(span, dict) and span.get("speaker") == cluster_label
+        if (
+            duration := _longest_occurrence_duration(
+                (span.get("start"), span.get("end"))
+            )
+        )
+        is not None
+    ]
+    return max(durations, default=None)
 
-    total = sum(
-        float(s.get("end", 0)) - float(s.get("start", 0))
-        for s in diar_sidecar.get("segments", [])
-        if s.get("speaker") == cluster_label
-    )
-    return max(total, 0.0) if total > 0 else 5.0
+
+def _preserves_protected_profiles(existing, rebuilt) -> bool:
+    """Prevent rebuild from trimming historical over-cap or short samples."""
+    for name, samples in existing._speakers.items():
+        protected = len(samples) > MAX_SAMPLES_PER_PERSON or any(
+            not isinstance(sample.get("meta"), dict)
+            or isinstance(sample["meta"].get("duration_s"), bool)
+            or not isinstance(sample["meta"].get("duration_s"), (int, float))
+            or sample["meta"]["duration_s"] < MIN_REFERENCE_SECONDS
+            for sample in samples
+        )
+        if not protected:
+            continue
+        rebuilt_by_id = {
+            sample.get("sample_id"): sample
+            for sample in rebuilt._speakers.get(name, [])
+        }
+        if any(
+            rebuilt_by_id.get(sample.get("sample_id")) != sample for sample in samples
+        ):
+            return False
+    return True

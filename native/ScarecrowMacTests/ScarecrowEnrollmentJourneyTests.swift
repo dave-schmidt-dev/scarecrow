@@ -10,7 +10,7 @@ final class ScarecrowEnrollmentJourneyTests: XCTestCase {
         let model = ScarecrowVoiceManagementViewModel(client: ScarecrowVoiceClient(transport: bridge))
 
         await model.selectPerson(personID: "PersonA")
-        XCTAssertEqual(model.selection(for: .enrollment), .init(recordingID: "rec-1", entryID: "pass-a"))
+        XCTAssertEqual(model.selection(for: .enrollment), .init(recordingID: "rec-1", entryID: "pass-a-alt"))
         XCTAssertEqual(model.selection(for: .positiveHoldout), .init(recordingID: "rec-2", entryID: "pass-b"))
         XCTAssertEqual(model.selection(for: .negativeHoldout), .init(recordingID: "rec-3", entryID: "pass-c"))
 
@@ -30,7 +30,7 @@ final class ScarecrowEnrollmentJourneyTests: XCTestCase {
         XCTAssertEqual(previewRequest["person_id"] as? String, "PersonA")
         let enrollment = try XCTUnwrap(previewRequest["enrollment"] as? [String: Any])
         XCTAssertEqual(enrollment["recording_id"] as? String, "rec-1")
-        XCTAssertEqual(enrollment["entry_id"] as? String, "pass-a")
+        XCTAssertEqual(enrollment["entry_id"] as? String, "pass-a-alt")
         let holdouts = try XCTUnwrap(previewRequest["holdouts"] as? [[String: Any]])
         XCTAssertEqual(holdouts.count, 2)
         XCTAssertEqual(holdouts[0]["recording_id"] as? String, "rec-2")
@@ -49,12 +49,18 @@ final class ScarecrowEnrollmentJourneyTests: XCTestCase {
 
     func testChangingAnySelectionInvalidatesPreviewAndCannotApplyIt() async throws {
         let bridge = VoiceManagementTestBridge()
+        bridge.evidenceCandidates.append(ScarecrowPersonEvidenceCandidate(
+            recordingID: "rec-6", entryID: "pass-f",
+            recordingTitle: "Short follow-up", startSeconds: 0, endSeconds: 8,
+            durationSeconds: 8, source: "sys", excerpt: "Short comparison",
+            personID: "PersonA", personName: "Target Person", revision: 1
+        ))
         let model = ScarecrowVoiceManagementViewModel(client: ScarecrowVoiceClient(transport: bridge))
         await model.selectPerson(personID: "PersonA")
         await model.requestEnrollmentPreview(personID: "PersonA")
         XCTAssertNotNil(model.enrollmentPreview)
 
-        XCTAssertTrue(model.selectEvidence(recordingID: "rec-1", entryID: "pass-a-alt", for: .enrollment))
+        XCTAssertTrue(model.selectEvidence(recordingID: "rec-6", entryID: "pass-f", for: .positiveHoldout))
         XCTAssertNil(model.enrollmentPreview)
         let applied = await model.confirmEnrollment(personID: "PersonA")
         XCTAssertFalse(applied)
@@ -173,25 +179,25 @@ final class ScarecrowEnrollmentJourneyTests: XCTestCase {
 
             let rendered = try ScarecrowRenderedText.read(
                 host,
-                customWords: ["Comparison", "Reference", "Recording", "Suggested"],
+                customWords: ["Clip", "Comparison", "Recording", "Suggested"],
                 usesLanguageCorrection: true
             ).lowercased()
             let compact = rendered.filter { $0.isLetter || $0.isNumber }
-            XCTAssertTrue(compact.contains("addavoicereference"),
+            XCTAssertTrue(compact.contains("addavoiceclip"),
                           "person-first heading at width \(width): \(rendered)")
-            XCTAssertTrue(compact.contains("voicesampletoadd"), "enrollment role label at width \(width): \(rendered)")
+            XCTAssertTrue(compact.contains("voicecliptoadd"), "enrollment role label at width \(width): \(rendered)")
             XCTAssertTrue(compact.contains("samepersonanotherrecording"), "same-person label at width \(width): \(rendered)")
             XCTAssertTrue(compact.contains("differentsavedperson"), "different-person label at width \(width): \(rendered)")
             XCTAssertTrue(compact.contains("suggested"), "automatic choices are labeled at width \(width): \(rendered)")
             XCTAssertTrue(compact.contains("weeklysyn"), "enrollment recording at width \(width): \(rendered)")
             XCTAssertTrue(compact.contains("planningcall"), "same-person recording at width \(width): \(rendered)")
             XCTAssertTrue(compact.contains("separateinterview"), "different-person recording at width \(width): \(rendered)")
-            XCTAssertTrue(compact.contains("readytoaddthisreference"), "preview result at width \(width): \(rendered)")
+            XCTAssertTrue(compact.contains("readytoaddthisclip"), "preview result at width \(width): \(rendered)")
             XCTAssertTrue(compact.contains("correct34"), "correct counts at width \(width): \(rendered)")
             XCTAssertTrue(compact.contains("wrongperson10"), "wrong-person counts at width \(width): \(rendered)")
             XCTAssertTrue(compact.contains("noconfidentmatch00"), "unmatched counts at width \(width): \(rendered)")
-            XCTAssertTrue(compact.contains("someolderreferencescouldnotbechecked"),
-                          "older-reference limitation at width \(width): \(rendered)")
+            XCTAssertTrue(compact.contains("someolderclipscouldnotbechecked"),
+                          "older-clip limitation at width \(width): \(rendered)")
             XCTAssertTrue(compact.contains("onlytheselectedturns"), "scope of comparison at width \(width): \(rendered)")
         }
     }

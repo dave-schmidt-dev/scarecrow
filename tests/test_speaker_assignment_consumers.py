@@ -119,7 +119,15 @@ def test_review_admission_remember_off_blocks_existing_name(tmp_path, monkeypatc
         session_dir=tmp_path,
         library=fake_library,
         library_usable=True,
-        seg_cluster_info={1: {"A": {"channel": "sys", "duration_s": 10}}},
+        seg_cluster_info={
+            1: {
+                "A": {
+                    "channel": "sys",
+                    "duration_s": 10,
+                    "longest_occurrence": (0, 10),
+                }
+            }
+        },
     )
     monkeypatch.setattr(
         speaker_review, "_admit_pair", lambda **kwargs: admitted.append(kwargs)

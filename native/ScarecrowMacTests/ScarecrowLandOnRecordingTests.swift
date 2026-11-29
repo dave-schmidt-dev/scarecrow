@@ -279,9 +279,11 @@ final class ScarecrowLandOnRecordingTests: XCTestCase {
 
     func testUnlistedFolderDropsTheRequestAndALaterRefreshDoesNotReviveIt() async throws {
         let (library, gate) = try makeLibrary(holding: false, rows: [LandingWire.row(LandingWire.otherFolder, recordedAt: 1)])
-        library.requestOpen(address: LandingWire.folder)
+        var missing = 0
+        library.requestOpen(address: LandingWire.folder) { missing += 1 }
         await settle(library)
         XCTAssertNil(library.openRequest)
+        XCTAssertEqual(missing, 1)
 
         gate.rows = LandingWire.catalogRows
         library.refresh()

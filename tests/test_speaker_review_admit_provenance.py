@@ -42,14 +42,14 @@ def test_admit_uses_segment_specific_embedding_no_cross_segment_selection(
     lib = _make_library(tmp_path)
 
     # SPEAKER_00 and SPEAKER_01 both recur in seg2, each a different person
-    # from their seg1 namesake. All spans clear the 5s admission gate.
+    # from their seg1 namesake. All spans clear the 10s admission gate.
     seg1_segs = [
-        {"start": 0.0, "end": 6.0, "speaker": "SPEAKER_00"},
-        {"start": 6.0, "end": 12.0, "speaker": "SPEAKER_01"},
+        {"start": 0.0, "end": 10.0, "speaker": "SPEAKER_00"},
+        {"start": 10.0, "end": 20.0, "speaker": "SPEAKER_01"},
     ]
     seg2_segs = [
-        {"start": 0.0, "end": 8.0, "speaker": "SPEAKER_00"},
-        {"start": 8.0, "end": 15.0, "speaker": "SPEAKER_01"},
+        {"start": 0.0, "end": 12.0, "speaker": "SPEAKER_00"},
+        {"start": 12.0, "end": 23.0, "speaker": "SPEAKER_01"},
     ]
     _write_sidecar(session_dir, segments=seg1_segs, segment=1)
     _write_sidecar(session_dir, segments=seg2_segs, segment=2)
@@ -79,7 +79,7 @@ def test_admit_uses_segment_specific_embedding_no_cross_segment_selection(
         {"type": "transcript", "elapsed": 2, "text": "hi from seg1", "source": "sys"},
         {
             "type": "transcript",
-            "elapsed": 8,
+            "elapsed": 13,
             "text": "seg1 second speaker",
             "source": "sys",
         },
@@ -248,7 +248,7 @@ def test_admit_typed_name_no_library_suggestion(tmp_path: Path) -> None:
         session_dir,
         labels=["SPEAKER_00"],
         embeddings=[_make_unit_vec(seed=60)],
-        seg1_segments=[{"start": 0.0, "end": 8.0, "speaker": "SPEAKER_00"}],
+        seg1_segments=[{"start": 0.0, "end": 10.0, "speaker": "SPEAKER_00"}],
     )
 
     inp = _ScriptedInput(["Alice"])

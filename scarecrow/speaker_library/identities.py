@@ -310,7 +310,10 @@ class IdentityMixin:
         rid = ref["reference_id"]
         if rid in self._references:
             raise ValueError("duplicate reference")
-        if len(self._speakers[key]) >= MAX_SAMPLES_PER_PERSON:
+        member_refs = self._saved_person_member_refs("known_speakers", key)
+        if member_refs is None:
+            raise ValueError("member is linked to multiple saved people")
+        if self._count_linked_samples(member_refs) >= MAX_SAMPLES_PER_PERSON:
             raise ValueError("reference capacity reached")
         self._speakers[key].append(sample)
         self._references[rid] = ref

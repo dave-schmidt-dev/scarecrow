@@ -14,11 +14,14 @@ from .matching import MatchMixin
 from .persistence import LibraryUnavailableError, PersistenceMixin
 from .primitives import (
     EMBEDDING_MODEL_ID,
+    MAX_SAMPLES_PER_PERSON,
     AdmitResult,
     Match,
     SampleMeta,
     T,
+    _count_person_samples,
     _library_lock,
+    _make_sample_id,
     log,
 )
 
@@ -28,7 +31,7 @@ from .primitives import (
 
 
 class SpeakerLibrary(PersistenceMixin, IdentityMixin, MatchMixin):
-    """Persistent best-of-N voice fingerprint library.
+    """Persistent voice fingerprint library with explicit admission limits.
 
     Backed by a single versioned JSON file at *path*.  All mutating operations
     (admit, evict, prune, set_thresholds) are in-memory until :meth:`save` is
@@ -108,7 +111,12 @@ class SpeakerLibrary(PersistenceMixin, IdentityMixin, MatchMixin):
         """
         self.require_available()
         try:
-            with _library_lock(self._path):
+            from scarecrow.voice_reference_lifecycle_storage import store_guard
+
+            with store_guard(self._path.parent, create=True), _library_lock(self._path):
+                # The root guard serializes People and managed-voice writers;
+                # retain the library lock for legacy writers that only lock this
+                # file. Avoid creating absent source lock files on a plain commit.
                 fresh = SpeakerLibrary.load(
                     self._path, current_model=EMBEDDING_MODEL_ID
                 )
@@ -206,6 +214,41 @@ class SpeakerLibrary(PersistenceMixin, IdentityMixin, MatchMixin):
             current_model=getattr(self, "_current_model_id", EMBEDDING_MODEL_ID),
         )
 
+    def _saved_person_member_refs(
+        self, source: str, member_id: str
+    ) -> list[tuple[str, str]] | None:
+        """Return all source members linked to this library member, if any."""
+        if self._path is None:
+            return [(source, member_id)]
+        from scarecrow.speaker_identities import get_identity_store
+
+        if getattr(self, "_identity_admission_catalog_loaded", False):
+            catalog = self._identity_admission_catalog
+        else:
+            catalog = get_identity_store(self._path.parent).catalog()
+        owners = [
+            person
+            for person in catalog["people"]
+            if any(
+                item["source"] == source and item["member_id"] == member_id
+                for item in person["members"]
+            )
+        ]
+        if len(owners) > 1:
+            return None
+        if not owners:
+            return [(source, member_id)]
+        return [(item["source"], item["member_id"]) for item in owners[0]["members"]]
+
+    def _count_linked_samples(self, member_refs: list[tuple[str, str]]) -> int:
+        """Count samples across linked source stores for one saved person."""
+        voice_references = {}
+        if any(source == "voice_references" for source, _ in member_refs):
+            from scarecrow.voice_reference_lifecycle_model import _voice_data
+
+            voice_references = _voice_data(self._path.parent)["references"]
+        return _count_person_samples(member_refs, self._speakers, voice_references)
+
     def admit(
         self,
         name: str,
@@ -219,6 +262,11 @@ class SpeakerLibrary(PersistenceMixin, IdentityMixin, MatchMixin):
             log.warning("SpeakerLibrary.admit unavailable: %s", self.unavailable_reason)
             return AdmitResult(False, "library_unavailable", None, None)
         if self._schema_version == 1:
+            from .matching import validate_admission
+
+            admission_error = validate_admission(embedding, meta, self._embedding_model)
+            if admission_error is not None:
+                return AdmitResult(False, admission_error, None, None)
             target_person = None
             member_id = explicit_member_id or name
             if self._path is not None:
@@ -273,8 +321,40 @@ class SpeakerLibrary(PersistenceMixin, IdentityMixin, MatchMixin):
                         return AdmitResult(
                             False, "no_eligible_person_member", None, None
                         )
-                elif explicit_member_id is not None:
-                    return AdmitResult(False, "unknown_person_member", None, None)
+                else:
+                    # A saved person's rename can remove a source-member label
+                    # from its searchable aliases without unlinking that member.
+                    # Resolve the legacy key independently so its admission
+                    # still observes the aggregate person capacity.
+                    member_owners = [
+                        person
+                        for person in catalog["people"]
+                        if any(
+                            item["source"] == "known_speakers"
+                            and item["member_id"] == member_id
+                            for item in person["members"]
+                        )
+                    ]
+                    if len(member_owners) > 1:
+                        return AdmitResult(
+                            False, "ambiguous_grouped_member", None, None
+                        )
+                    if member_owners:
+                        target_person = member_owners[0]
+                    elif explicit_member_id is not None:
+                        return AdmitResult(False, "unknown_person_member", None, None)
+            if target_person is not None:
+                sample_id = _make_sample_id(member_id, meta.session, embedding)
+                existing = self._speakers.get(member_id, [])
+                if any(sample["sample_id"] == sample_id for sample in existing):
+                    return AdmitResult(False, "duplicate", sample_id, None)
+                member_refs = [
+                    (item["source"], item["member_id"])
+                    for item in target_person["members"]
+                ]
+                total_samples = self._count_linked_samples(member_refs)
+                if total_samples >= MAX_SAMPLES_PER_PERSON:
+                    return AdmitResult(False, "capacity_full", None, None)
             # The identity catalog stores the member's original evidence as an
             # anchor. New library samples preserve continuity through overlap
             # with that anchor, while merge undo compares the live source
@@ -287,16 +367,81 @@ class SpeakerLibrary(PersistenceMixin, IdentityMixin, MatchMixin):
         reason = validate_admission(embedding, meta, self._embedding_model)
         if reason is not None:
             return AdmitResult(False, reason, None, None)
-        try:
-            key = self.resolve_identity(name)
-        except KeyError:
-            key = self.create_identity(name)
+        target_person = None
+        if self._path is not None:
+            from scarecrow.speaker_identities import get_identity_store
+            from scarecrow.speaker_identity_model import normalize_query
+
+            if getattr(self, "_identity_admission_catalog_loaded", False):
+                catalog = self._identity_admission_catalog
+            else:
+                catalog = get_identity_store(self._path.parent).catalog()
+            normalized_name = normalize_query(name)
+            matching_people = [
+                person
+                for person in catalog["people"]
+                if normalized_name
+                in {
+                    normalize_query(person["person_id"]),
+                    normalize_query(person["preferred_name"]),
+                    *(normalize_query(alias) for alias in person["aliases"]),
+                }
+            ]
+            if len(matching_people) > 1:
+                return AdmitResult(False, "ambiguous_person_name", None, None)
+            if matching_people:
+                target_person = matching_people[0]
+                known_members = [
+                    item
+                    for item in target_person["members"]
+                    if item["source"] == "known_speakers"
+                    and item["continuity_status"] == "valid"
+                ]
+                if explicit_member_id is not None:
+                    selected = [
+                        item
+                        for item in known_members
+                        if item["member_id"] == explicit_member_id
+                    ]
+                    if len(selected) != 1:
+                        return AdmitResult(False, "unknown_person_member", None, None)
+                    key = selected[0]["member_id"]
+                elif len(known_members) == 1:
+                    key = known_members[0]["member_id"]
+                elif len(known_members) > 1:
+                    return AdmitResult(False, "ambiguous_grouped_member", None, None)
+                else:
+                    return AdmitResult(False, "no_eligible_person_member", None, None)
+            elif explicit_member_id is not None:
+                try:
+                    key = self.resolve_identity(explicit_member_id)
+                except KeyError:
+                    return AdmitResult(False, "unknown_person_member", None, None)
+            else:
+                try:
+                    key = self.resolve_identity(name)
+                except KeyError:
+                    key = self.create_identity(name)
+        else:
+            try:
+                key = self.resolve_identity(explicit_member_id or name)
+            except KeyError:
+                key = self.create_identity(explicit_member_id or name)
         for sample in self._speakers[key]:
             if (
                 sample["meta"]["session"] == meta.session
                 and sample["embedding"] == embedding.tolist()
             ):
                 return AdmitResult(False, "duplicate", sample["sample_id"], None)
+        member_refs = (
+            [(item["source"], item["member_id"]) for item in target_person["members"]]
+            if target_person is not None
+            else self._saved_person_member_refs("known_speakers", key)
+        )
+        if member_refs is None:
+            return AdmitResult(False, "ambiguous_grouped_member", None, None)
+        if self._count_linked_samples(member_refs) >= MAX_SAMPLES_PER_PERSON:
+            return AdmitResult(False, "capacity_full", None, None)
         result = super().admit(key, embedding, meta)
         if result.ok:
             sample = next(

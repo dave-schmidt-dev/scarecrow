@@ -18,6 +18,7 @@ from .prior_context.title import read_events, recording_date, recording_title
 from .recording_audio_seek import RecordingAudioSeekProjector
 from .recording_document import RecordingDocumentError
 from .session.archive_spans import ArchiveSpanError
+from .speaker_library.primitives import MIN_REFERENCE_SECONDS
 
 _MAX_SAME_SPEAKER = 24
 _MAX_DIFFERENT_SPEAKER = 24
@@ -137,10 +138,12 @@ def _geometry(
         except (OSError, ValueError, TypeError, KeyError, ArchiveSpanError):
             return None, "audio_unavailable"
     rate = item["sample_rate"]
+    duration_frames = item["end_frame"] - item["start_frame"]
     return {
         "start_seconds": round(item["start_frame"] / rate, 3),
         "end_seconds": round(item["end_frame"] / rate, 3),
-        "duration_seconds": round((item["end_frame"] - item["start_frame"]) / rate, 3),
+        "duration_seconds": round(duration_frames / rate, 3),
+        "can_enroll": duration_frames >= MIN_REFERENCE_SECONDS * rate,
     }, None
 
 
@@ -175,26 +178,64 @@ def _candidate(
     return row
 
 
-def _candidate_slot(rows: list[dict], recording_id: str, limit: int):
-    """Reserve capacity for a passage, preferring new recordings over extras."""
+def _candidate_slot(
+    rows: list[dict],
+    recording_id: str,
+    limit: int,
+    *,
+    can_enroll: bool = False,
+):
+    """Prefer enrollment-ready speech while retaining recording diversity."""
     if len(rows) < limit:
         return True, None
     counts: dict[str, int] = {}
     for row in rows:
         name = row["recording_id"]
         counts[name] = counts.get(name, 0) + 1
+    enrollable_count = sum(row.get("can_enroll") is True for row in rows)
+    if can_enroll:
+        for index in range(len(rows) - 1, -1, -1):
+            row = rows[index]
+            if (
+                row["recording_id"] == recording_id
+                and row.get("can_enroll") is not True
+            ):
+                return True, index
+        for index in range(len(rows) - 1, -1, -1):
+            row = rows[index]
+            if counts[row["recording_id"]] > 1 and row.get("can_enroll") is not True:
+                return True, index
+        for index in range(len(rows) - 1, -1, -1):
+            row = rows[index]
+            if counts[row["recording_id"]] > 1:
+                return True, index
+        if not enrollable_count:
+            return True, len(rows) - 1
+        return False, None
     if recording_id in counts:
         return False, None
     for index in range(len(rows) - 1, -1, -1):
-        if counts[rows[index]["recording_id"]] > 1:
+        row = rows[index]
+        if counts[row["recording_id"]] > 1 and row.get("can_enroll") is not True:
             return True, index
+    if enrollable_count > 1:
+        for index in range(len(rows) - 1, -1, -1):
+            row = rows[index]
+            if counts[row["recording_id"]] > 1:
+                return True, index
     return False, None
 
 
-def _category_saturated(rows: list[dict], limit: int) -> bool:
-    """True once a bounded category is full and contains distinct recordings."""
-    return len(rows) >= limit and len({row["recording_id"] for row in rows}) == len(
-        rows
+def _category_saturated(
+    rows: list[dict], limit: int, *, require_enrollable: bool = False
+) -> bool:
+    """True when a full, diverse result has the evidence its task requires."""
+    return (
+        len(rows) >= limit
+        and len({row["recording_id"] for row in rows}) == len(rows)
+        and (
+            not require_enrollable or any(row.get("can_enroll") is True for row in rows)
+        )
     )
 
 
@@ -306,7 +347,9 @@ class ManagedVoiceEvidencePeopleMixin:
         for recording_id in names:
             if all(
                 (
-                    _category_saturated(same, _MAX_SAME_SPEAKER),
+                    _category_saturated(
+                        same, _MAX_SAME_SPEAKER, require_enrollable=True
+                    ),
                     _category_saturated(different, _MAX_DIFFERENT_SPEAKER),
                     _category_saturated(unlinked, _MAX_UNLINKED),
                 )
@@ -349,9 +392,6 @@ class ManagedVoiceEvidencePeopleMixin:
                     category, limit = same, _MAX_SAME_SPEAKER
                 else:
                     category, limit = different, _MAX_DIFFERENT_SPEAKER
-                keep, replacement = _candidate_slot(category, recording_id, limit)
-                if not keep:
-                    continue
                 if bound_person is not None and decision.get("remember") is not True:
                     target_scope = "same" if bound_person == person_id else "different"
                     if (
@@ -375,6 +415,7 @@ class ManagedVoiceEvidencePeopleMixin:
                                         "start_seconds": 0.0,
                                         "end_seconds": 0.0,
                                         "duration_seconds": 0.0,
+                                        "can_enroll": False,
                                     },
                                     source=entry.source,
                                     excerpt=_one_line(entry.text, _MAX_EXCERPT_CHARS),
@@ -401,6 +442,7 @@ class ManagedVoiceEvidencePeopleMixin:
                                         "start_seconds": 0.0,
                                         "end_seconds": 0.0,
                                         "duration_seconds": 0.0,
+                                        "can_enroll": False,
                                     },
                                     source=entry.source,
                                     excerpt=_one_line(entry.text, _MAX_EXCERPT_CHARS),
@@ -436,6 +478,7 @@ class ManagedVoiceEvidencePeopleMixin:
                                         "start_seconds": 0.0,
                                         "end_seconds": 0.0,
                                         "duration_seconds": 0.0,
+                                        "can_enroll": False,
                                     },
                                     source=entry.source,
                                     excerpt=_one_line(entry.text, _MAX_EXCERPT_CHARS),
@@ -458,6 +501,19 @@ class ManagedVoiceEvidencePeopleMixin:
                             }
                         )
                     continue
+                if category is same:
+                    keep, replacement = _candidate_slot(
+                        category,
+                        recording_id,
+                        limit,
+                        can_enroll=geometry["can_enroll"],
+                    )
+                    if not keep:
+                        continue
+                else:
+                    keep, replacement = _candidate_slot(category, recording_id, limit)
+                    if not keep:
+                        continue
                 row = _candidate(
                     recording_id=recording_id,
                     entry_id=entry.entry_id,

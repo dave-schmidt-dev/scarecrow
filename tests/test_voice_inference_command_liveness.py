@@ -106,10 +106,10 @@ def _runtime(tmp_path, **kw):
         json.dumps({"type": "transcript", "text": "synthetic"}) + "\n"
     )
     path = tmp_path / "synthetic.flac"
-    tone = np.linspace(-0.1, 0.1, 24000, dtype=np.float32)
+    tone = np.linspace(-0.1, 0.1, 176000, dtype=np.float32)
     sf.write(path, tone, 16000, format="FLAC")
     span = SyntheticSourceSpan(
-        path, hashlib.sha256(path.read_bytes()).hexdigest(), 17, 8000
+        path, hashlib.sha256(path.read_bytes()).hexdigest(), 17, 160000
     )
     runtime = RuntimeCoordinator(
         recordings_root=tmp_path, voice_clip_test_provider=lambda *_: span, **kw

@@ -15,7 +15,7 @@ def _prov(artifact: str) -> ExcerptProvenance:
         artifact_sha256=artifact * 64,
         source_digest="b" * 64,
         source_start_frame=0,
-        frame_count=1600,
+        frame_count=160000,
         sample_rate=16000,
         channels=1,
         overlap_policy="no_overlap",

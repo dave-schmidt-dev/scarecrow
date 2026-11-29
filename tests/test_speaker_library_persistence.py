@@ -10,6 +10,7 @@ import stat
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 from scarecrow.speaker_library import (
     EMBEDDING_DIM,
@@ -123,7 +124,7 @@ def test_admit_gate_duration_below_minimum(tmp_path: Path) -> None:
     v = _vec(10)
     result = lib.admit("Dan", v, _meta(duration_s=MIN_DURATION_S - 0.01))
     assert not result.ok
-    assert result.reason == "duration_below_5s"
+    assert result.reason == "duration_below_10s"
     assert result.sample_id is None
 
 
@@ -132,6 +133,17 @@ def test_admit_gate_duration_exactly_minimum_accepted(tmp_path: Path) -> None:
     v = _vec(11)
     result = lib.admit("Dan", v, _meta(duration_s=MIN_DURATION_S))
     assert result.ok
+
+
+@pytest.mark.parametrize("duration", [float("nan"), float("inf"), -float("inf")])
+def test_admit_gate_rejects_non_finite_duration(
+    tmp_path: Path, duration: float
+) -> None:
+    lib = SpeakerLibrary.load(tmp_path / "ks.json")
+    result = lib.admit("Dan", _vec(12), _meta(duration_s=duration))
+    assert not result.ok
+    assert result.reason == "invalid_duration"
+    assert not lib._speakers.get("Dan")
 
 
 def test_admit_gate_zero_norm(tmp_path: Path) -> None:

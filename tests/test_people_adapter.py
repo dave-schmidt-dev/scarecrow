@@ -278,6 +278,107 @@ def test_merge_preview_keeps_wire_source_target_order_and_target_survives(tmp_pa
         runtime.shutdown()
 
 
+def test_people_reads_use_fresh_grouped_samples_without_rewriting_fingerprints(
+    tmp_path,
+):
+    _saved_people_fixture(tmp_path)
+    runtime = _new_runtime(tmp_path)
+    identity_path = tmp_path / "speaker_identities.json"
+    library_path = tmp_path / "known_speakers.json"
+    voice_path = tmp_path / "voice_references.json"
+    try:
+        people = _request(runtime, "people_list")["people"]
+        known_avery = next(
+            person
+            for person in people
+            if person["preferred_name"] == "Avery"
+            and "known_speakers:Avery" in person["member_identities"]
+        )
+        voice_avery = next(
+            person
+            for person in people
+            if person["preferred_name"] == "Avery"
+            and "voice_references:Avery" in person["member_identities"]
+        )
+        jordan = next(
+            person for person in people if person["preferred_name"] == "Jordan"
+        )
+        grouped = _request(
+            runtime,
+            "people_preview",
+            source_person_id=voice_avery["person_id"],
+            target_person_id=known_avery["person_id"],
+        )
+        _request(
+            runtime,
+            "people_merge",
+            source_person_id=voice_avery["person_id"],
+            target_person_id=known_avery["person_id"],
+            preview_digest=grouped["preview_digest"],
+            confirmed=True,
+        )
+
+        identity_before_reads = identity_path.read_bytes()
+        original_sample_id = json.loads(library_path.read_text())["speakers"]["Avery"][
+            0
+        ]["sample_id"]
+        library = SpeakerLibrary.load(library_path)
+        added = library.commit(lambda fresh: _admit_ok(fresh, "Avery", 93))
+        assert added.ok
+        library_before_reads = library_path.read_bytes()
+        voice_before_reads = voice_path.read_bytes()
+
+        updated = _request(runtime, "people_list")["people"]
+        [avery] = [
+            person
+            for person in updated
+            if person["person_id"] == known_avery["person_id"]
+        ]
+        assert avery["reference_count"] == 2
+        references = {
+            (item["source"], item["member_id"]): item for item in avery["references"]
+        }
+        assert references[("known_speakers", "Avery")]["reference_count"] == 2
+        assert references[("voice_references", "Avery")]["reference_count"] == 0
+        assert identity_path.read_bytes() == identity_before_reads
+        assert library_path.read_bytes() == library_before_reads
+        assert voice_path.read_bytes() == voice_before_reads
+
+        preview = _request(
+            runtime,
+            "people_preview",
+            source_person_id=jordan["person_id"],
+            target_person_id=avery["person_id"],
+        )
+        assert preview["target_summary"]["reference_count"] == 2
+        assert preview["source_summary"]["reference_count"] == 1
+        assert preview["proposed_reference_count"] == 3
+        assert identity_path.read_bytes() == identity_before_reads
+        assert library_path.read_bytes() == library_before_reads
+        assert voice_path.read_bytes() == voice_before_reads
+
+        removed = library.commit(lambda fresh: fresh.evict("Avery", original_sample_id))
+        assert removed
+        library_before_reads = library_path.read_bytes()
+        updated = _request(runtime, "people_list")["people"]
+        [avery] = [
+            person
+            for person in updated
+            if person["person_id"] == known_avery["person_id"]
+        ]
+        assert avery["reference_count"] == 1
+        references = {
+            (item["source"], item["member_id"]): item for item in avery["references"]
+        }
+        assert references[("known_speakers", "Avery")]["reference_count"] == 1
+        assert references[("known_speakers", "Avery")]["status"] == "evidence_conflict"
+        assert identity_path.read_bytes() == identity_before_reads
+        assert library_path.read_bytes() == library_before_reads
+        assert voice_path.read_bytes() == voice_before_reads
+    finally:
+        runtime.shutdown()
+
+
 def test_edit_uses_revision_guard_and_controls_future_suggestions(tmp_path):
     _saved_people_fixture(tmp_path)
     runtime = _new_runtime(tmp_path)

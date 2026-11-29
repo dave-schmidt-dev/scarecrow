@@ -24,6 +24,7 @@ from .sidecars import (
     _get_centroid_embedding,
     _load_diar_sidecar,
     _load_emb_sidecar,
+    _longest_occurrence_duration,
 )
 
 # ---------------------------------------------------------------------------
@@ -382,6 +383,17 @@ def label_session(
                 result.segments_provenance[seg_str] = {}
             result.segments_provenance[seg_str][label] = name
 
+            duration_s = _longest_occurrence_duration(info.get("longest_occurrence"))
+            if duration_s is None:
+                log.info(
+                    "No uninterrupted occurrence for %s seg%d %s; "
+                    "confirmed name remains saved",
+                    session_dir.name,
+                    seg,
+                    label,
+                )
+                continue
+
             # Attempt library admission
             emb = _get_centroid_embedding(session_dir, channel, seg, label)
             if emb is None:
@@ -406,7 +418,7 @@ def label_session(
             meta = SampleMeta(
                 session=session_name,
                 date=date_str,
-                duration_s=info["duration_s"],
+                duration_s=duration_s,
                 similarity_at_admission=sim_at_admission,
                 embedding_model=fresh.embedding_model,
             )

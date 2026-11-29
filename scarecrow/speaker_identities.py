@@ -543,7 +543,7 @@ class SpeakerIdentityStore:
         self._save()
         return person
 
-    @_locked
+    @_source_transaction_locked
     def merge_preview(self, person_id_1: str, person_id_2: str) -> dict:
         """Return a vector-free, source-evidence-free merge preview."""
         preview = self._merge_preview(person_id_1, person_id_2)
@@ -581,9 +581,28 @@ class SpeakerIdentityStore:
             raise PeopleError("too many members to merge these people")
 
         evidence_fingerprints = {}
+        canonical_sample_count = 0
+        voice_references = None
+        from scarecrow.speaker_library.primitives import MAX_SAMPLES_PER_PERSON
+
         for m in p1.members + p2.members:
-            evidence_fingerprints[m.key] = fingerprint_member(
-                self.recordings_root, m.source, m.member_id
+            evidence = fingerprint_member(self.recordings_root, m.source, m.member_id)
+            evidence_fingerprints[m.key] = evidence
+            if m.source == "known_speakers":
+                canonical_sample_count += evidence["sample_count"]
+            else:
+                if voice_references is None:
+                    from scarecrow.voice_reference_lifecycle_model import _voice_data
+
+                    voice_references = _voice_data(self.recordings_root)["references"]
+                canonical_sample_count += int(
+                    isinstance(voice_references.get(m.member_id), dict)
+                )
+
+        if canonical_sample_count > MAX_SAMPLES_PER_PERSON:
+            raise PeopleError(
+                f"these people have {canonical_sample_count} existing voice samples "
+                f"combined; a person can have at most {MAX_SAMPLES_PER_PERSON}"
             )
 
         digest_payload = {

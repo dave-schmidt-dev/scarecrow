@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 from typing import Any
 
@@ -57,6 +58,19 @@ def _load_emb_sidecar(session_dir: Path, channel: str, seg: int) -> dict | None:
     except (OSError, json.JSONDecodeError) as exc:
         log.debug("Could not read embeddings sidecar %s: %s", path, exc)
         return None
+
+
+def _longest_occurrence_duration(occurrence: object) -> float | None:
+    """Return raw seconds for one positive finite occurrence, or ``None``."""
+    if not isinstance(occurrence, (tuple, list)) or len(occurrence) != 2:
+        return None
+    start, end = occurrence
+    if any(type(value) not in {int, float} for value in (start, end)):
+        return None
+    duration_s = float(end) - float(start)
+    if not math.isfinite(duration_s) or duration_s <= 0:
+        return None
+    return duration_s
 
 
 # ---------------------------------------------------------------------------
