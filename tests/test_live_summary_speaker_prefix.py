@@ -147,3 +147,190 @@ def test_attributed_items_ignore_decorative_names():
     )
     assert parsed is not None
     assert parsed["key_points"] == ["[S:a]: proposed a date"]
+
+
+ROSTER_NAMES = {"ls:7": "Dave", "ls:8": "Riley", "ls:w": "Will", "ls:m": "Mark"}
+
+
+def _pass_a_action(item):
+    payload = {
+        "overview_add": "",
+        "key_points": [],
+        "decisions": [],
+        "action_items": [item],
+        "open_questions": [],
+    }
+    parsed = parse_output(
+        json.dumps(payload),
+        speaker_ids=set(ROSTER_NAMES),
+        speaker_names=ROSTER_NAMES,
+    )
+    assert parsed is not None
+    [text] = parsed["action_items"]
+    return text
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        "Dave [S:ls:7] to rescind the offer",
+        "Dave Dave to rescind the offer",
+        "Dave Dave: to rescind the offer",
+    ],
+)
+def test_attributed_leading_bare_name_becomes_marker_without_doubling(item):
+    stored = _pass_a_action(item)
+    assert stored == "[S:ls:7]: to rescind the offer"
+    assert _pass_a_action(stored) == stored
+    display = _substitute_names(
+        {"action_items": [{"text": stored}]}, ROSTER_NAMES, lambda sid: sid
+    )
+    [rendered] = display["action_items"]
+    assert "Dave Dave" not in rendered["text"]
+    assert rendered["text"] == "Dave: to rescind the offer"
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        "Will will ship Friday",
+        "Mark mark the dates",
+        "Dave to rescind the offer",
+        "Dave Johnson joins Friday",
+    ],
+)
+def test_attributed_single_bare_name_and_ordinary_words_stay_text(item):
+    assert _pass_a_action(item) == item
+
+
+def test_later_marker_after_its_own_name_is_named_once():
+    stored = _pass_a_action("[S:ls:8] asked Dave [S:ls:7] to rescind the offer")
+    assert stored == "[S:ls:8]: asked Dave to rescind the offer"
+
+
+def test_render_collapses_marker_after_identical_name_only():
+    sections = {
+        "action_items": [
+            "Dave [S:ls:7] to rescind the offer",
+            "Riley [S:ls:7] to review",
+        ]
+    }
+    display = _substitute_names(sections, ROSTER_NAMES, lambda sid: sid)
+    assert display["action_items"] == [
+        "Dave to rescind the offer",
+        "Riley Dave to review",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("[S:ls:mic]: Budget is due Friday", "Budget is due Friday"),
+        ("[S:ls:mic] to send the draft", "to send the draft"),
+        ("Review [S:ls:mic] notes", "Review notes"),
+        ("Sent by [S:ls:mic].", "Sent by."),
+        ("Ask [S:ls:mic], then proceed", "Ask, then proceed"),
+        ("[S:ls:mic], [S:ls:7]: Budget agreed", "Dave: Budget agreed"),
+        ("[S:ls:7], [S:ls:mic]: Budget agreed", "Dave: Budget agreed"),
+    ],
+)
+def test_unnamed_marker_is_dropped_never_shown_raw(text, expected):
+    display = _substitute_names(
+        {"key_points": [text], "overview": text}, ROSTER_NAMES, lambda sid: sid
+    )
+    assert display["key_points"] == [expected]
+    assert display["overview"] == expected
+    assert "[S:" not in json.dumps(display)
+
+
+def test_pre_roster_source_marker_resolves_to_single_homed_member(tmp_path):
+    from scarecrow.live_speaker_labels import append_op
+    from tests._live_summary_scheduler_rig import (
+        FakeChild,
+        append_event,
+        make_session,
+        scheduler_for,
+        sidecar,
+        transcript_event,
+        wait_for,
+    )
+    from tests.test_live_summary import words
+
+    directory = make_session(tmp_path)
+    append_event(directory, transcript_event(words(6), "mic"))
+    append_event(directory, transcript_event(words(6), "sys"))
+    entries = [("line_0", "mic"), ("line_1", "sys")]
+    append_op(
+        directory,
+        {
+            "op": "roster",
+            "members": [
+                {"id": "ls:7", "name": "Dave", "home": "mic"},
+                {"id": "ls:8", "name": "Riley", "home": "sys"},
+            ],
+        },
+        entries=entries,
+    )
+    scheduler, _ = scheduler_for(FakeChild(), refresh_interval=3600)
+    scheduler.begin(directory)
+    sections = {
+        "overview": "",
+        "key_points": ["[S:ls:mic]: Budget is due Friday"],
+        "decisions": ["[S:ls:sys]: Ship Monday"],
+        "action_items": ["[S:ls:mic] to send the draft"],
+        "open_questions": [],
+    }
+    try:
+        wait_for(lambda: len(scheduler._entries) == 2)
+        _, canonical = scheduler._name_index()
+        assert canonical("ls:mic") == "ls:7"
+        assert canonical("ls:sys") == "ls:8"
+        scheduler._publish(sections, sections, "ok")
+        display = sidecar(directory)["sections"]
+        # Key points publish content-first, so the resolved label is hidden.
+        assert display["key_points"] == ["Budget is due Friday"]
+        assert display["decisions"] == ["Riley: Ship Monday"]
+        assert display["action_items"] == ["Dave to send the draft"]
+        assert "[S:" not in json.dumps(display)
+    finally:
+        scheduler.end()
+
+
+def test_source_marker_stays_unmapped_when_two_members_share_its_home(tmp_path):
+    from scarecrow.live_speaker_labels import append_op
+    from tests._live_summary_scheduler_rig import (
+        FakeChild,
+        append_event,
+        make_session,
+        scheduler_for,
+        transcript_event,
+        wait_for,
+    )
+    from tests.test_live_summary import words
+
+    directory = make_session(tmp_path)
+    append_event(directory, transcript_event(words(6), "mic"))
+    entries = [("line_0", "mic")]
+    append_op(
+        directory,
+        {
+            "op": "roster",
+            "members": [
+                {"id": "ls:7", "name": "Dave", "home": "mic"},
+                {"id": "ls:9", "name": "Sam", "home": "mic"},
+            ],
+        },
+        entries=entries,
+    )
+    scheduler, _ = scheduler_for(FakeChild(), refresh_interval=3600)
+    scheduler.begin(directory)
+    try:
+        wait_for(lambda: len(scheduler._entries) == 1)
+        names, canonical = scheduler._name_index()
+        assert canonical("ls:mic") == "ls:mic"
+        rendered = _substitute_names(
+            {"key_points": ["[S:ls:mic]: Budget is due Friday"]}, names, canonical
+        )
+        assert rendered["key_points"] == ["Budget is due Friday"]
+    finally:
+        scheduler.end()

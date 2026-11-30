@@ -121,6 +121,9 @@ extension ScarecrowLocalRecorderViewModel {
         requestedAnnotationEpoch = nil
         appliedAnnotationRevision = 0
         annotationSessionID = nil
+        // The removed-line notice and Undo target belong to the ended session's transcript.
+        removedLines = []
+        lastHumanOpID = nil
         resetTranscriptFormat()
         resetLiveSummaryTransport()
         liveSummary = nil
@@ -319,7 +322,13 @@ extension ScarecrowLocalRecorderViewModel {
                 // correction's re-ask carries it forward (Corrections included).
                 adoptReviewRequest(decision)
             } else if decision.kind.caseInsensitiveCompare("speaker") == .orderedSame {
-                if let prefill = decision.prefill?.trimmingCharacters(in: .whitespacesAndNewlines), !prefill.isEmpty {
+                // A confident voice match outranks the participant list's position-order guess,
+                // as in the terminal prompt.
+                if let match = decision.suggestion,
+                   match.confidence.caseInsensitiveCompare("looks like") == .orderedSame,
+                   !match.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    decisionText = match.name
+                } else if let prefill = decision.prefill?.trimmingCharacters(in: .whitespacesAndNewlines), !prefill.isEmpty {
                     decisionText = prefill
                 } else {
                     decisionText = decision.options.first.flatMap {

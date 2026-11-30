@@ -410,7 +410,7 @@ final class ScarecrowMacParityTests: XCTestCase {
             micLevel: nil, systemLevel: nil, elapsed: nil, decision: request))
 
         XCTAssertEqual(model.pendingDecision, request)
-        XCTAssertEqual(model.decisionText, "Alice Smith")
+        XCTAssertEqual(model.decisionText, "Alice", "A confident voice match outranks the participant-order guess")
         XCTAssertEqual(model.pendingDecision?.suggestion?.displayLabel, "Looks like Alice (0.95)")
 
         model.acceptSpeakerSuggestion()
@@ -420,6 +420,24 @@ final class ScarecrowMacParityTests: XCTestCase {
         XCTAssertEqual(bridge.decisions.first?.0.id, "spk-1")
         XCTAssertEqual(bridge.decisions.first?.1, "Alice")
         XCTAssertEqual(bridge.decisions.first?.2, true)
+    }
+
+    func testWeakVoiceMatchKeepsTheParticipantPrefill() {
+        let bridge = ParityBridge()
+        let model = ScarecrowLocalRecorderViewModel(bridge: bridge)
+        let request = ScarecrowBridgeDecisionRequest(
+            id: "spk-2",
+            kind: "speaker",
+            prompt: "Identify speaker 2",
+            options: ["Alice", "Bob"],
+            suggestion: .init(name: "Alice", confidence: "possibly", score: 0.6),
+            prefill: "Bob")
+
+        bridge.emit(.init(
+            name: "decision_request", state: .processing, text: nil, source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: nil, decision: request))
+
+        XCTAssertEqual(model.decisionText, "Bob")
     }
 
     /// Segment banners are no longer a full-width special case -- every event

@@ -70,8 +70,17 @@ class LiveSummaryRosterMixin:
             if bound is not None:
                 placeholder_members[str(speaker_id)] = bound[0]
 
+        # Items written before the roster keep source defaults (``ls:mic``);
+        # each maps to the one member homed on that source, if exactly one.
+        source_members = {}
+        for source in ("mic", "sys"):
+            homed = [m["id"] for m in members if m.get("home") == source]
+            if len(homed) == 1:
+                source_members[f"ls:{source}"] = homed[0]
+
         def canonical(speaker_id: str) -> str:
             current = base_canonical(speaker_id)
+            current = source_members.get(current, current)
             return placeholder_members.get(current, current)
 
         return names, canonical

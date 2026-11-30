@@ -280,7 +280,8 @@ def test_publish_content_first_keeps_named_subjects_and_stored_ids(
     assert "attribution" not in possessive
     assert canonical_possessive["text"] == "Avery's class begins Monday."
     assert "attribution" not in canonical_possessive
-    assert unmapped["text"] == "[S:missing] Unmapped item."
+    # An unnamed marker is dropped at render, never shown raw.
+    assert unmapped["text"] == "Unmapped item."
     assert "attribution" not in unmapped
     assert point == {"id": "item-6", "text": "A key distinction is confidentiality."}
     assert legacy == {"id": "item-7", "text": "The exam is Friday."}
@@ -370,7 +371,7 @@ def test_substitute_names_keeps_legacy_default_without_attribution_metadata():
         ("[S:a]: 'Read chapter four.'", "Avery: 'Read chapter four.'"),
         ("[S:a]: > Read chapter four.", "Avery: > Read chapter four."),
         ("[S:a]: Review Avery's notes.", "Review Avery's notes."),
-        ("[S:missing]: The exam is Friday.", "[S:missing]: The exam is Friday."),
+        ("[S:missing]: The exam is Friday.", "The exam is Friday."),
         ("Unknown: The exam is Friday.", "Unknown: The exam is Friday."),
     ],
 )

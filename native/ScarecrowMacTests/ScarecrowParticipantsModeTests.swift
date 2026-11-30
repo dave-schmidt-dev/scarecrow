@@ -369,6 +369,18 @@ final class ScarecrowParticipantsModeTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(model.captureSpeakerTurns).count, 0)
     }
 
+    func testEndedSessionClearsTheRemovedLineNotice() async throws {
+        let bridge = RosterScriptBridge(sessionID: sessionID)
+        let model = makeModel(bridge)
+        try mount(model, [("line_0", "mic", "One", nil)])
+        try roster(model)
+        await model.removeLine("line_0")
+        XCTAssertEqual(model.removedLines.count, 1)
+        model.resetSessionTelemetry()
+        XCTAssertEqual(model.removedLines, [], "The notice must not outlive its transcript")
+        XCTAssertNil(model.lastHumanOpID)
+    }
+
     func testSplitPartCannotBeRemovedAndItsPopoverSendsNothing() async throws {
         XCTAssertTrue(turn("line_5").canRemoveLine)
         XCTAssertFalse(turn("line_5~1", parent: "line_5").canRemoveLine)

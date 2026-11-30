@@ -14,7 +14,11 @@ from scarecrow.atomic_io import atomic_write_text
 from scarecrow.live_summary_context import (
     strip_leading_speaker_prefix as _strip_leading_speaker_prefix,
 )
-from scarecrow.live_summary_sections import _PLACEHOLDER, _replace_placeholders
+from scarecrow.live_summary_sections import (
+    _PLACEHOLDER,
+    _ends_with_word,
+    _replace_placeholders,
+)
 
 log = logging.getLogger(__name__)
 
@@ -273,9 +277,43 @@ def _name_later_markers(text: str, speaker_names: Mapping[str, str]) -> str:
         if match.start() < prefix_end and identity not in kept:
             kept.add(identity)
             return match.group(0)
-        return str(speaker_names.get(identity) or "")
+        name = str(speaker_names.get(identity) or "").strip()
+        before = text[: match.start()]
+        stem = before.rstrip()
+        if name and stem != before and _ends_with_word(stem, name):
+            return ""  # "Dave [S:dave]" names the speaker once
+        return name
 
     return _tidy(_PLACEHOLDER.sub(resolve, text))
+
+
+def _leading_bare_name_marker(
+    text: str, speaker_ids: set[str], speaker_names: Mapping[str, str]
+) -> str:
+    """Turn a leading bare roster name into that speaker's marker.
+
+    Covers only the shapes that would otherwise store or render the name
+    twice: ``Dave [S:dave] ...`` and ``Dave Dave ...``. A single bare name
+    stays text (it may start a full name such as "Dave Johnson"). Names match
+    case-sensitively and must map to one selected speaker, so ordinary words
+    such as "will" or "mark" stay text.
+    """
+    if _PLACEHOLDER.match(text.lstrip()):
+        return text
+    for identity in sorted(speaker_ids):
+        name = str(speaker_names.get(identity) or "").strip()
+        if not name or _speaker_label_ids(name, speaker_names) != [identity]:
+            continue
+        escaped = re.escape(name)
+        repeat = re.match(
+            r"^\s*" + escaped + r"\s*(?:\[S:" + re.escape(identity) + r"\]|"
+            r"\s" + escaped + r"(?=[\s:]|$))\s*:?\s*(?P<body>.*)$",
+            text,
+            re.DOTALL,
+        )
+        if repeat is not None:
+            return f"[S:{identity}] {repeat.group('body')}"
+    return text
 
 
 def _canonicalize_pass_a_text(
@@ -300,6 +338,8 @@ def _canonicalize_pass_a_text(
     speaker_names = speaker_names or {}
     if any(identity not in speaker_ids for identity in _PLACEHOLDER.findall(text)):
         text = _strip_unmapped_markers(text, speaker_ids)
+    if speaker_names:
+        text = _leading_bare_name_marker(text, speaker_ids, speaker_names)
     normalized_markers = _normalize_leading_speaker_markers(text)
     if normalized_markers is not None:
         text = normalized_markers[0]

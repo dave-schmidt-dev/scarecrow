@@ -284,13 +284,47 @@ def append_new_items(
 def _replace_placeholders(
     text: str, names: Mapping[str, str], canonical: Callable[[str], str]
 ) -> str:
-    """Replace ``[S:<id>]`` markers with the current fold display names."""
+    """Replace ``[S:<id>]`` markers with the current fold display names.
 
-    def resolve(match: re.Match[str]) -> str:
+    A marker with no current name is dropped with its separator, never shown
+    raw. A named marker directly after the same whole-word name collapses
+    into it, so ``Dave [S:dave] to ...`` renders ``Dave to ...``.
+    """
+    out: list[str] = []
+    cursor = 0
+    for match in _PLACEHOLDER.finditer(text):
         sid = match.group(1)
-        return names.get(canonical(sid)) or names.get(sid) or match.group(0)
+        name = str(names.get(canonical(sid)) or names.get(sid) or "").strip()
+        before = text[cursor : match.start()]
+        cursor = match.end()
+        if name:
+            stem = before.rstrip()
+            if stem != before and _ends_with_word(stem, name):
+                out.append(stem)
+            else:
+                out.append(before + name)
+            continue
+        # Unnamed: drop the marker with the comma before it, or else the
+        # colon and spacing after it.
+        trailing = re.match(r"\s*(?::\s*|,\s*(?=\[S:))?", text[cursor:])
+        comma = re.search(r"\s*,\s*$", before)
+        if comma is not None:
+            before = before[: comma.start()]
+        elif trailing is not None:
+            cursor += trailing.end()
+        if cursor >= len(text) or text[cursor] in ".,;!?":
+            before = before.rstrip()
+        out.append(before)
+    out.append(text[cursor:])
+    return "".join(out)
 
-    return _PLACEHOLDER.sub(resolve, text)
+
+def _ends_with_word(text: str, word: str) -> bool:
+    """True when ``text`` ends with ``word`` as a whole word."""
+    if not text.endswith(word):
+        return False
+    start = len(text) - len(word)
+    return start == 0 or not (text[start - 1].isalnum() or text[start - 1] in "_'")
 
 
 def _substitute_names(

@@ -15,6 +15,9 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 
 ### Fixed
 
+- The "Line removed" notice no longer stays on screen after a recording ends.
+- The speaker decision box starts with a confident voice match instead of the participant list's position-order guess.
+- The live summary no longer shows raw speaker codes such as `[S:ls:mic]` after participants are added mid-call, and no longer doubles a name ("Dave Dave").
 - Mac updates unregister the previous app before moving it so its backup does not compete with the installed copy at launch.
 - Mac 0.8.2 lets you move a recording received from your iPhone to Trash directly from the Mac Library, even if processing was interrupted.
 - iOS 0.4.1 automatically checks the paired Mac for results even when another recording is waiting for retry.
