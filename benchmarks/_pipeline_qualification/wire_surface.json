@@ -46,6 +46,10 @@
         [
           "MAX_SESSION_START_BYTES",
           16384
+        ],
+        [
+          "POSSIBLE_NAME_MARGIN",
+          0.1
         ]
       ]
     },
