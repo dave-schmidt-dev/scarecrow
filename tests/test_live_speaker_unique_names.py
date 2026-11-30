@@ -50,7 +50,7 @@ def test_library_match_reuses_human_name_after_detector_restart(tmp_path, librar
     state = _Session(tmp_path, queue.Queue())
     state.entry_sources = dict(ENTRIES)
     detector._session = state
-    detector._library_name = lambda *_: library_name
+    detector._library_name = lambda *_, **__: library_name
     detector._emit_detect(state, "second", "sys", np.eye(32)[0])
     detector._emit_detect(state, "third", "mic", np.eye(32)[1])
     ops = read_ops(tmp_path)[0]

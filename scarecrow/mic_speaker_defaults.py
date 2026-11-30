@@ -170,3 +170,49 @@ def select_high_library_name(matches, preferred_names=()) -> str | None:
             if isinstance(name, str):
                 return name
     return best_name
+
+
+# A ``low``-tier match (between the library's low and high thresholds, a
+# "Possibly X" suggestion) names a voice only when it leads every other saved
+# person by this much.
+POSSIBLE_NAME_MARGIN = 0.10
+
+
+def select_library_name(
+    matches, preferred_names=(), *, allow_possible: bool = False
+) -> str | None:
+    """Name from a high-tier match, or a possible (``low`` tier) one that leads.
+
+    Args:
+        matches: Library matches, best first.
+        preferred_names: Configured mic names preferred among tied high matches.
+        allow_possible: Accept a ``low``-tier best match when it leads the best
+            match of every other name by ``POSSIBLE_NAME_MARGIN``. Callers pass
+            True only for voices built from several lines, never one embedding.
+
+    Returns:
+        The selected name, or None when no match is confident enough.
+    """
+    name = select_high_library_name(matches, preferred_names)
+    if name is not None or not allow_possible or not matches:
+        return name
+    best = matches[0]
+    best_name = getattr(best, "name", None)
+    if getattr(best, "tier", None) != "low" or not isinstance(best_name, str):
+        return None
+    key = canonical_speaker_name(best_name)
+    try:
+        best_score = float(best.score)
+        runner_up = max(
+            (
+                float(match.score)
+                for match in matches[1:]
+                if canonical_speaker_name(getattr(match, "name", None)) != key
+            ),
+            default=float("-inf"),
+        )
+    except (AttributeError, TypeError, ValueError):
+        return None
+    if not math.isfinite(best_score) or best_score - runner_up < POSSIBLE_NAME_MARGIN:
+        return None
+    return best_name

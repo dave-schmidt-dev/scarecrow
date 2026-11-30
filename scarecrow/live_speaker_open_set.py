@@ -46,9 +46,7 @@ from scarecrow.live_speaker_suggestions import (
     _library_fingerprint,
     _LibrarySnapshot,
 )
-from scarecrow.mic_speaker_defaults import (
-    select_high_library_name,
-)
+from scarecrow.mic_speaker_defaults import select_library_name
 from scarecrow.recording_document import RecordingDocumentError
 from scarecrow.speaker_library.primitives import EMBEDDING_MODEL_ID
 
@@ -163,7 +161,9 @@ class OpenSetDetection(SpeakerSuggestions):
                     # Preserve the existing owner-library fast path: a high-tier
                     # match is independent identity evidence, not novelty guesswork.
                     library_candidate = _Cluster(vector, anchor_entry_id=entry_id)
-                    library_name = self._library_name(state, library_candidate, source)
+                    library_name = self._library_name(
+                        state, library_candidate, source, established=False
+                    )
                     if library_name:
                         name = library_name
                         library_candidate.speaker_id = state.name_speakers.get(name)
@@ -449,9 +449,19 @@ class OpenSetDetection(SpeakerSuggestions):
         return snapshot
 
     def _library_name(
-        self, state: _Session, cluster: _Cluster, source: str
+        self,
+        state: _Session,
+        cluster: _Cluster,
+        source: str,
+        *,
+        established: bool = True,
     ) -> str | None:
-        """Owner-library name for a ``high`` tier match of the centroid only."""
+        """Owner-library name for the centroid.
+
+        A ``high`` tier match always names it. A voice built from several lines
+        (``established``) may also be named by a clearly leading ``low``-tier
+        match; a single first-sight embedding may not.
+        """
         try:
             library = self._usable_library(state)
             if library is None:
@@ -472,4 +482,4 @@ class OpenSetDetection(SpeakerSuggestions):
             if source == "mic" and cluster.speaker_id is None
             else ()
         )
-        return select_high_library_name(matches, preferences)
+        return select_library_name(matches, preferences, allow_possible=established)

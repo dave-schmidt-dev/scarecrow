@@ -197,6 +197,7 @@ def _library_name(
     source="mic",
     speaker_id=None,
     library_available=True,
+    established=True,
 ):
     session = Session(
         base_dir=tmp_path,
@@ -212,6 +213,7 @@ def _library_name(
             detector._session,
             SimpleNamespace(centroid=np.ones(4), speaker_id=speaker_id),
             source,
+            established=established,
         )
     finally:
         detector.end()
@@ -248,6 +250,25 @@ def test_missing_or_ambiguous_profile_cannot_claim_default(tmp_path) -> None:
         )
         is None
     )
+
+
+def test_clearly_leading_possible_match_names_an_established_voice(tmp_path):
+    leading = [Match("Rey", 0.63, "low"), Match("Justin", 0.51, "none")]
+    assert _library_name(tmp_path, leading, [], source="sys") == "Rey"
+    # One first-sight embedding still needs a high-tier match.
+    assert _library_name(tmp_path, leading, [], source="sys", established=False) is None
+    # Another profile of the same person is not a rival.
+    same_person = [*leading[:1], Match(" rey ", 0.6, "low"), leading[1]]
+    assert _library_name(tmp_path, same_person, [], source="sys") == "Rey"
+
+
+def test_close_or_weak_possible_match_stays_unnamed(tmp_path) -> None:
+    close = [Match("Rey", 0.63, "low"), Match("Justin", 0.56, "low")]
+    assert _library_name(tmp_path, close, [], source="sys") is None
+    weak = [Match("Rey", 0.5, "none")]
+    assert _library_name(tmp_path, weak, [], source="sys") is None
+    alone = [Match("Rey", 0.56, "low")]
+    assert _library_name(tmp_path, alone, [], source="sys") == "Rey"
 
 
 def test_mic_defaults_keep_sys_roster_closed_but_open_unrostered_mic() -> None:
