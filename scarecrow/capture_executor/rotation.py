@@ -5,6 +5,7 @@ from __future__ import annotations
 import time
 from dataclasses import replace
 
+from scarecrow import thread_priority
 from scarecrow.capture_lifecycle import OperationKind, OperationToken
 from scarecrow.capture_resources import ResourceState
 
@@ -226,6 +227,7 @@ class RotationMixin:
         raise error
 
     def _poll_loop(self) -> None:
+        thread_priority.raise_current_thread_for_capture()
         interval = getattr(self._default_cfg(), "VAD_POLL_INTERVAL_MS", 250) / 1000
         while not self._stop_event.wait(max(0.05, float(interval))):
             # One unexpected error must not end live STT and meters for the

@@ -12,6 +12,7 @@ import ctypes
 import json
 import logging
 import queue
+import threading
 from unittest.mock import patch
 
 import numpy as np
@@ -208,8 +209,9 @@ def test_drop_warnings_repeat_with_running_total(monitored) -> None:
     assert len(_warnings(events)) == 2
 
 
-def test_aec_drops_warn_and_rebuilt_source_counts_from_zero(monitored) -> None:
+def test_aec_drops_warn_and_rebuilt_source_counts_from_zero(monitored, caplog) -> None:
     clock, owner, events = monitored
+    caplog.set_level(logging.WARNING)
 
     class _Aec:
         has_received_callback = True
@@ -230,6 +232,18 @@ def test_aec_drops_warn_and_rebuilt_source_counts_from_zero(monitored) -> None:
     owner._aec_capture = _Aec(drops=1)
     _run(clock, owner, seconds=1.0, signal=True)
     assert _warnings(events)[-1].startswith("Echo-cancelled audio dropped 2 blocks")
+    # Each report is also logged, so a burst can be dated after the session.
+    drop_lines = [
+        r.getMessage()
+        for r in caplog.records
+        if r.getMessage().startswith("Capture drops:")
+    ]
+    assert drop_lines == [
+        "Capture drops: source=aec new=5 total=5 "
+        "(input overflow 1, processing queue full 4)",
+        "Capture drops: source=aec new=2 total=2 "
+        "(input overflow 1, processing queue full 1)",
+    ]
 
 
 def test_aec_callback_counts_queue_drops_and_overflows(aec_env) -> None:
@@ -248,6 +262,22 @@ def test_aec_callback_counts_queue_drops_and_overflows(aec_env) -> None:
         cap._queue = live_queue
     assert cap.drop_counts == {"input_overflow": 1, "queue_full": 2}
     cap.stop()
+
+
+def test_aec_processing_thread_raises_its_priority(aec_env) -> None:
+    """A starved processing thread is what fills the queue under machine load."""
+    raised = threading.Event()
+    with patch(
+        "scarecrow.thread_priority.raise_current_thread_for_capture",
+        side_effect=lambda: raised.set() or True,
+    ):
+        cap = EchoCancelledCapture(cfg=Config(SAMPLE_RATE=16000))
+        cap.start()
+        try:
+            assert raised.wait(2.0)
+            assert cap._processing_thread is not None
+        finally:
+            cap.stop()
 
 
 # --- B14: AEC pause keeps the aggregate but moves no audio --------------------

@@ -145,6 +145,15 @@ class CaptureSignalsMixin:
             for name, value in sorted(counts.items())
             if int(value or 0) > 0
         )
+        # The status line has no timestamp; the log line dates each burst so it
+        # can be matched against slow-STT warnings and machine load afterward.
+        log.warning(
+            "Capture drops: source=%s new=%d total=%d (%s)",
+            source,
+            total - reported,
+            total,
+            detail,
+        )
         plural = "" if total == 1 else "s"
         if source == "aec":
             message = (

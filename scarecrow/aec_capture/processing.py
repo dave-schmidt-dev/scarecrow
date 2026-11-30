@@ -9,6 +9,7 @@ import time
 
 import numpy as np
 
+from scarecrow import thread_priority
 from scarecrow.audio_util import frame_rms
 
 from .components import AECTerminalError, AECTerminalOutcome
@@ -274,6 +275,8 @@ class ProcessingMixin:
                 )
 
     def _processing_loop(self) -> None:
+        # A starved loop fills the bounded queue and drops live audio.
+        thread_priority.raise_current_thread_for_capture()
         q = self._queue
         if q is None:
             return

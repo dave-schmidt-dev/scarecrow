@@ -7,6 +7,8 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 
 ### Changed
 
+- Echo cancellation and live transcription polling run at the highest scheduling priority macOS allows an app, so builds and other heavy work are less likely to make a recording drop live audio. Each drop warning is now also logged with its time.
+
 - Mac 0.12.0 gives each person one Voice Clips menu and opens the source transcript when available. New clips require at least 10 seconds of speech, with a limit of 10 per person. Existing clips and their recovery history are preserved.
 
 - Mac 0.11.0 Settings has a category sidebar on wide windows and a compact selector on smaller windows. Appearance, Recording defaults, Models, Voices & People, Device & transfer, Recordings and Access stay reachable, the last task is remembered, unsent voice drafts survive task changes, and Models readiness grows in the page instead of a fixed inner scroll. Voices no longer says "No saved voices yet" while People lists a saved person.
