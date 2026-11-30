@@ -1,6 +1,7 @@
 """Synthetic regressions for leading speaker labels in live summary items."""
 
 import json
+import unicodedata
 
 import pytest
 
@@ -170,14 +171,7 @@ def _pass_a_action(item):
     return text
 
 
-@pytest.mark.parametrize(
-    "item",
-    [
-        "Dave [S:ls:7] to rescind the offer",
-        "Dave Dave to rescind the offer",
-        "Dave Dave: to rescind the offer",
-    ],
-)
+@pytest.mark.parametrize("item", ["Dave [S:ls:7] to rescind the offer"])
 def test_attributed_leading_bare_name_becomes_marker_without_doubling(item):
     stored = _pass_a_action(item)
     assert stored == "[S:ls:7]: to rescind the offer"
@@ -197,6 +191,12 @@ def test_attributed_leading_bare_name_becomes_marker_without_doubling(item):
         "Mark mark the dates",
         "Dave to rescind the offer",
         "Dave Johnson joins Friday",
+        # A repeated bare name cannot be told from a real name or a question.
+        "Dave Dave to rescind the offer",
+        "Dave Dave: to rescind the offer",
+        "Will Will Smith attend?",
+        "Dave Dave Jr. will send it",
+        "Will Will attend?",
     ],
 )
 def test_attributed_single_bare_name_and_ordinary_words_stay_text(item):
@@ -334,3 +334,153 @@ def test_source_marker_stays_unmapped_when_two_members_share_its_home(tmp_path):
         assert rendered["key_points"] == ["Budget is due Friday"]
     finally:
         scheduler.end()
+
+
+NAMED_FIXTURE = {
+    **ROSTER_NAMES,
+    "ls:f": "Jos\u00e9",
+    "ls:mj": "Mary Jane",
+    "ls:j": "Jane",
+}
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        # Collapse only by identity: the exact name (NFC) or the same marker.
+        ("Dave [S:ls:7] to review", "Dave to review"),
+        ("Jose\u0301 [S:ls:f] to review", "Jos\u00e9 to review"),
+        ("Riley [S:ls:7] [S:ls:7] to review", "Riley Dave to review"),
+        ("[S:ls:8]: [S:ls:7] [S:ls:7] to review", "Riley: Dave to review"),
+        ("Ask [S:ls:7][S:ls:7] to review", "Ask Dave to review"),
+        # Never by case-folded or suffix text.
+        ("dave [S:ls:7] to review", "dave Dave to review"),
+        ("How will [S:ls:w] send the draft?", "How will Will send the draft?"),
+        ("Ask [S:ls:mj] [S:ls:j] to review", "Ask Mary Jane Jane to review"),
+    ],
+)
+def test_render_collapse_is_by_identity_only(text, expected):
+    display = _substitute_names(
+        {"action_items": [{"text": text}]},
+        NAMED_FIXTURE,
+        lambda sid: sid,
+        include_attribution=True,
+    )
+    [rendered] = display["action_items"]
+    assert unicodedata.normalize("NFC", rendered["text"]) == expected
+    assert "[S:" not in json.dumps(display)
+
+
+@pytest.mark.parametrize(
+    ("item", "expected"),
+    [
+        ("[S:ls:8]: [S:ls:7] [S:ls:7] to review", "[S:ls:8]: Dave to review"),
+        ("[S:ls:8]: Ask [S:ls:7][S:ls:7] to review", "[S:ls:8]: Ask Dave to review"),
+        ("[S:ls:8]: How will [S:ls:w] send it?", "[S:ls:8]: How will Will send it?"),
+    ],
+)
+def test_pass_a_later_markers_collapse_by_identity_only(item, expected):
+    assert _pass_a_action(item) == expected
+
+
+def test_pass_a_unmapped_marker_in_leading_list_leaves_no_stray_comma():
+    stored = _pass_a_action("[S:ls:8], [S:x]: Budget agreed")
+    assert stored == "[S:ls:8]: Budget agreed"
+    display = _substitute_names({"decisions": [stored]}, ROSTER_NAMES, lambda sid: sid)
+    assert display["decisions"] == ["Riley: Budget agreed"]
+    assert _pass_a_action("[S:x], [S:ls:8]: Budget agreed") == stored
+
+
+def test_note_item_body_marker_never_published_raw():
+    display = _substitute_names(
+        {"action_items": [{"text": "[S:ls:8]: Ask [S:x] to review"}]},
+        ROSTER_NAMES,
+        lambda sid: sid,
+        include_attribution=True,
+    )
+    [item] = display["action_items"]
+    assert item["text"] == "Riley: Ask to review"
+    assert item["attribution"]["body"] == "Ask to review"
+    named = _substitute_names(
+        {"action_items": [{"text": "[S:ls:8]: Ask [S:ls:7] to review"}]},
+        ROSTER_NAMES,
+        lambda sid: sid,
+        include_attribution=True,
+    )
+    assert named["action_items"][0]["text"] == "Riley: Ask Dave to review"
+    assert "[S:" not in json.dumps(named)
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("Chris, [S:x] said", "Chris, said"),
+        ("The budget, [S:x] said, was final.", "The budget, said, was final."),
+        ("[S:x], [S:y]: Budget agreed", "Budget agreed"),
+    ],
+)
+def test_unnamed_marker_keeps_surrounding_commas_outside_marker_lists(text, expected):
+    display = _substitute_names({"key_points": [text]}, ROSTER_NAMES, lambda s: s)
+    assert display["key_points"] == [expected]
+
+
+def test_configured_mic_owner_keeps_own_marker_under_mic_roster(tmp_path):
+    from scarecrow.live_source_entries import current_source_entries
+    from scarecrow.live_speaker_labels import append_op, read_ops, speaker_entries
+    from scarecrow.live_speaker_roster import roster_op_from_names
+    from scarecrow.live_summary_sections import speaker_name_map
+    from scarecrow.session import Session
+    from tests._live_summary_scheduler_rig import FakeChild, scheduler_for, wait_for
+
+    session = Session(
+        base_dir=tmp_path, name="meeting", mic_speaker_default_identity="Dave"
+    )
+    scheduler = None
+    try:
+        for index, source in enumerate(("mic", "mic", "sys")):
+            assert session.append_event(
+                {
+                    "type": "transcript",
+                    "source": source,
+                    "elapsed": float(index + 1),
+                    "text": "one two three four five six",
+                }
+            )
+        entries = current_source_entries(session.session_dir)
+        # Pin a line to the configured Mic owner, then add a roster whose only
+        # Mic member is someone else.
+        append_op(
+            session.session_dir,
+            {
+                "op": "assign",
+                "entry_id": entries[0].entry_id,
+                "speaker_id": "ls:mic",
+                "scope": "turn",
+            },
+            entries=speaker_entries(entries),
+        )
+        ops, _ = read_ops(session.session_dir)
+        append_op(
+            session.session_dir,
+            roster_op_from_names([("Riley", "mic"), ("Sam", "sys")], ops),
+            entries=speaker_entries(entries),
+        )
+        scheduler, _ = scheduler_for(FakeChild(), refresh_interval=3600)
+        scheduler.begin(session.session_dir)
+        wait_for(lambda: len(scheduler._entries) == 3)
+        names, canonical = scheduler._name_index()
+        assert names["ls:mic"] == "Dave"
+        assert canonical("ls:mic") == "ls:mic"
+        prompt_names = speaker_name_map(names, canonical)
+        assert prompt_names["ls:mic"] == "Dave"
+        assert prompt_names[canonical("ls:sys")] == "Sam"
+        riley = next(sid for sid, name in names.items() if name == "Riley")
+        assert prompt_names[riley] == "Riley"
+        rendered = _substitute_names(
+            {"action_items": ["[S:ls:mic] to send the draft"]}, names, canonical
+        )
+        assert rendered["action_items"] == ["Dave to send the draft"]
+    finally:
+        if scheduler is not None:
+            scheduler.end()
+        session.finalize()

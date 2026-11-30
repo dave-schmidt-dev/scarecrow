@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 
@@ -286,42 +287,64 @@ def _replace_placeholders(
 ) -> str:
     """Replace ``[S:<id>]`` markers with the current fold display names.
 
-    A marker with no current name is dropped with its separator, never shown
-    raw. A named marker directly after the same whole-word name collapses
-    into it, so ``Dave [S:dave] to ...`` renders ``Dave to ...``.
+    A marker with no current name is dropped with its own trailing colon and
+    spacing, never shown raw; a comma before it goes only in a pure marker
+    list (``[S:a], [S:b]:``). A named marker collapses only by identity (see
+    ``_marker_collapses``), so ``Dave [S:dave]`` and ``[S:dave] [S:dave]``
+    render ``Dave`` once.
     """
     out: list[str] = []
     cursor = 0
+    previous_end: int | None = None
+    previous_id: str | None = None
     for match in _PLACEHOLDER.finditer(text):
         sid = match.group(1)
-        name = str(names.get(canonical(sid)) or names.get(sid) or "").strip()
+        identity = str(canonical(sid))
+        name = str(names.get(identity) or names.get(sid) or "").strip()
         before = text[cursor : match.start()]
         cursor = match.end()
         if name:
-            stem = before.rstrip()
-            if stem != before and _ends_with_word(stem, name):
-                out.append(stem)
+            previous_end = match.end()
+            if _marker_collapses(before, name, identity == previous_id):
+                out.append(before.rstrip())
             else:
                 out.append(before + name)
+            previous_id = identity
             continue
-        # Unnamed: drop the marker with the comma before it, or else the
-        # colon and spacing after it.
-        trailing = re.match(r"\s*(?::\s*|,\s*(?=\[S:))?", text[cursor:])
-        comma = re.search(r"\s*,\s*$", before)
-        if comma is not None:
-            before = before[: comma.start()]
-        elif trailing is not None:
+        in_marker_list = previous_end is not None and re.fullmatch(r"\s*,\s*", before)
+        previous_end = match.end()
+        if in_marker_list:
+            before = ""
+        else:
+            trailing = re.match(r"\s*(?::\s*|,\s*(?=\[S:))?", text[cursor:])
             cursor += trailing.end()
-        if cursor >= len(text) or text[cursor] in ".,;!?":
+        if cursor >= len(text) or text[cursor] in ".,;:!?":
             before = before.rstrip()
         out.append(before)
     out.append(text[cursor:])
     return "".join(out)
 
 
+def _marker_collapses(before: str, name: str, same_as_previous: bool) -> bool:
+    """Whether a named marker repeats who the text just named.
+
+    ``before`` is the source text since the previous marker. The marker
+    collapses when it directly follows a marker for the same speaker (with or
+    without whitespace between), or when it follows a space after that
+    speaker's exact name as a whole word. Names compare after NFC
+    normalization only, never case-folded, so "will [S:will]" keeps both.
+    """
+    if same_as_previous and not before.strip():
+        return True
+    stem = before.rstrip()
+    return stem != before and _ends_with_word(stem, name)
+
+
 def _ends_with_word(text: str, word: str) -> bool:
-    """True when ``text`` ends with ``word`` as a whole word."""
-    if not text.endswith(word):
+    """True when ``text`` ends with ``word`` (NFC, case-sensitive) as a word."""
+    text = unicodedata.normalize("NFC", text)
+    word = unicodedata.normalize("NFC", word)
+    if not word or not text.endswith(word):
         return False
     start = len(text) - len(word)
     return start == 0 or not (text[start - 1].isalnum() or text[start - 1] in "_'")

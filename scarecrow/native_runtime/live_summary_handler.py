@@ -82,6 +82,7 @@ def handle_live_summary_snapshot(
         log.warning("Live summary sidecar revision is malformed; using 0")
         revision = 0
     sections = data.get("sections")
+    sections = _resolve_raw_markers(coordinator, sections)
     event = {
         "session_id": session_id,
         "schema": data.get("schema", 1),
@@ -118,6 +119,68 @@ class LiveSummaryMixin:
     ) -> dict[str, object]:
         """Dispatch a live summary snapshot command."""
         return handle_live_summary_snapshot(self, payload)
+
+
+def _resolve_raw_markers(coordinator, sections):
+    """Render ``[S:id]`` markers an older sidecar may still carry.
+
+    Current sidecars hold rendered text and pass through unchanged. A value
+    that still holds a marker is rendered exactly as live publication renders
+    it (``_substitute_names`` with attribution and content-first labels), with
+    names from the live scheduler's current fold, or with no names (every
+    marker dropped) when none is available. A reconnect never shows a raw
+    marker.
+    """
+    from scarecrow.live_summary_sections import (
+        _PLACEHOLDER,
+        _replace_placeholders,
+        _substitute_names,
+    )
+
+    def has_marker(value) -> bool:
+        return bool(_PLACEHOLDER.search(json.dumps(value, ensure_ascii=False)))
+
+    if not isinstance(sections, dict) or not has_marker(sections):
+        return sections
+    names, canonical = {}, lambda speaker_id: speaker_id
+    scheduler = getattr(
+        getattr(coordinator, "capture", None), "live_summary_scheduler", None
+    )
+    name_index = getattr(scheduler, "_name_index", None)
+    if callable(name_index):
+        try:
+            names, canonical = name_index()
+        except Exception:
+            log.warning("Live summary names unavailable; dropping raw markers")
+
+    def render(key, value):
+        if not has_marker(value):
+            return value
+        wrapped = value if isinstance(value, str) else [value]
+        [rendered] = _substitute_names(
+            {key: wrapped},
+            names,
+            canonical,
+            include_attribution=True,
+            content_first=True,
+        ).values()
+        rendered = rendered if isinstance(value, str) else rendered[0]
+        if isinstance(rendered, dict) and isinstance(rendered.get("attribution"), dict):
+            # A marker left only in a stored attribution is dropped or named.
+            rendered["attribution"] = {
+                field: _replace_placeholders(part, names, canonical).strip()
+                if isinstance(part, str)
+                else part
+                for field, part in rendered["attribution"].items()
+            }
+        return rendered
+
+    return {
+        key: [render(key, item) for item in value]
+        if isinstance(value, list)
+        else render(key, value)
+        for key, value in sections.items()
+    }
 
 
 def _emit_format_snapshot(coordinator, session_id):

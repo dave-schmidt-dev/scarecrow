@@ -139,3 +139,93 @@ def test_publisher_retains_full_disk_history_and_writes_bounded_post_stop_seed(
     assert persisted["stored_state"] == original["sections"]
     assert len((tmp_path / "live_summary_seed.json").read_bytes()) < 16000
     assert not list(tmp_path.glob(".*.tmp"))
+
+
+def test_reconnect_replay_resolves_or_drops_raw_markers(tmp_path):
+    original = payload()
+    original["session_id"] = str(tmp_path)
+    original["sections"]["overview"] = "[S:x]: Budget review"
+    original["sections"]["decisions"] = ["[S:ls:8]: Ship [S:x] Monday"]
+    original["sections"]["action_items"] = [
+        {
+            "id": "a",
+            "text": "Riley: Ask [S:x] to review",
+            "t": 1,
+            "attribution": {
+                "speaker_ids": ["ls:8"],
+                "label": "Riley",
+                "body": "Ask [S:x] to review",
+            },
+        },
+        {"id": "b", "text": "[S:ls:8] to send it", "t": 2},
+    ]
+    (tmp_path / "live_summary.json").write_text(json.dumps(original))
+
+    def replay(coordinator):
+        received = []
+        coordinator._capture_session_id = lambda: str(tmp_path)
+        coordinator._emit = lambda name, **part: received.append(part)
+        handle_live_summary_snapshot(coordinator, {})
+        return join(received)
+
+    dropped = replay(SimpleNamespace())
+    assert "[S:" not in json.dumps(dropped)
+    assert dropped["overview"] == "Budget review"
+    assert dropped["action_items"][0]["text"] == "Riley: Ask to review"
+    # As in live publication, attribution is rebuilt from the text only.
+    assert "attribution" not in dropped["action_items"][0]
+    assert dropped["action_items"][1]["text"] == "to send it"
+
+    scheduler = SimpleNamespace(
+        _name_index=lambda: ({"ls:8": "Riley"}, lambda sid: sid)
+    )
+    named = replay(
+        SimpleNamespace(capture=SimpleNamespace(live_summary_scheduler=scheduler))
+    )
+    assert "[S:" not in json.dumps(named)
+    assert named["decisions"] == ["Riley: Ship Monday"]
+    assert named["action_items"][1]["text"] == "Riley to send it"
+
+
+def test_reconnect_replay_leaves_rendered_sidecar_unchanged(tmp_path):
+    original = payload()
+    original["session_id"] = str(tmp_path)
+    (tmp_path / "live_summary.json").write_text(json.dumps(original))
+    received = []
+    coordinator = SimpleNamespace(
+        _capture_session_id=lambda: str(tmp_path),
+        _emit=lambda name, **part: received.append(part),
+    )
+    handle_live_summary_snapshot(coordinator, {})
+    assert join(received) == original["sections"]
+
+
+def test_reconnect_replay_renders_like_live_publication(tmp_path):
+    from scarecrow.live_summary_sections import _substitute_names
+
+    raw = {
+        "overview": "[S:ls:8]: Budget review",
+        "key_points": ["[S:ls:8]: Budget agreed"],
+        "decisions": ["[S:ls:8]: Ship Monday"],
+        "action_items": [{"id": "a", "text": "[S:ls:8] to send it", "t": 1}],
+        "open_questions": [],
+    }
+    original = payload()
+    original["session_id"] = str(tmp_path)
+    original["sections"] = raw
+    (tmp_path / "live_summary.json").write_text(json.dumps(original))
+    names = {"ls:8": "Riley"}
+    scheduler = SimpleNamespace(_name_index=lambda: (names, lambda sid: sid))
+    received = []
+    coordinator = SimpleNamespace(
+        capture=SimpleNamespace(live_summary_scheduler=scheduler),
+        _capture_session_id=lambda: str(tmp_path),
+        _emit=lambda name, **part: received.append(part),
+    )
+    handle_live_summary_snapshot(coordinator, {})
+    live = _substitute_names(
+        raw, names, lambda sid: sid, include_attribution=True, content_first=True
+    )
+    replayed = join(received)
+    assert replayed == {key: live[key] for key in replayed}
+    assert replayed["key_points"] == ["Budget agreed"]

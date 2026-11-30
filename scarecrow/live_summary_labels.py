@@ -16,7 +16,7 @@ from scarecrow.live_summary_context import (
 )
 from scarecrow.live_summary_sections import (
     _PLACEHOLDER,
-    _ends_with_word,
+    _marker_collapses,
     _replace_placeholders,
 )
 
@@ -191,6 +191,9 @@ def _display_attributed_text(
     ):
         return _replace_placeholders(body, names, canonical), None
 
+    # A later marker in the body is rendered too; a raw ``[S:id]`` never
+    # reaches the client.
+    body = _replace_placeholders(body, names, canonical)
     label = ", ".join(labels)
     if len(identities) == 1:
         if not separator and re.match(r"['\u2019]s\b", body, re.IGNORECASE):
@@ -217,7 +220,7 @@ def _display_attributed_text(
                 separator = " "
 
     if not body.strip():
-        return _replace_placeholders(normalized, names, canonical), None
+        return label, None
     rendered = f"{label}{separator}{body}"
     if not include_attribution:
         return rendered, None
@@ -232,13 +235,13 @@ def _tidy(text: str) -> str:
 
 
 def _strip_unmapped_markers(text: str, speaker_ids: set[str]) -> str:
-    """Drop ``[S:id]`` markers for unmapped speakers and keep the summary text."""
-    return _tidy(
-        _PLACEHOLDER.sub(
-            lambda match: match.group(0) if match.group(1) in speaker_ids else "",
-            text,
-        )
-    )
+    """Drop ``[S:id]`` markers for unmapped speakers and keep the summary text.
+
+    Mapped markers stay raw; an unmapped one leaves with its list comma or
+    trailing colon, as at render time, so ``[S:a], [S:x]:`` keeps ``[S:a]:``.
+    """
+    kept = {identity: f"[S:{identity}]" for identity in speaker_ids}
+    return _tidy(_replace_placeholders(text, kept, lambda identity: identity))
 
 
 def _strip_repeated_display_name(
@@ -267,24 +270,33 @@ def _strip_repeated_display_name(
 
 
 def _name_later_markers(text: str, speaker_names: Mapping[str, str]) -> str:
-    """Keep each leading marker once; spell any later or repeated one as a name."""
+    """Keep each leading marker once; spell any later or repeated one as a name.
+
+    A later marker collapses only by identity (``_marker_collapses``): right
+    after a marker for the same speaker, or after that speaker's exact name.
+    """
     body, _ = _strip_leading_speaker_prefix(text)
     prefix_end = len(text) - len(body)
     kept: set[str] = set()
-
-    def resolve(match: re.Match[str]) -> str:
+    out: list[str] = []
+    cursor = 0
+    previous_id: str | None = None
+    for match in _PLACEHOLDER.finditer(text):
         identity = match.group(1)
+        before = text[cursor : match.start()]
+        cursor = match.end()
         if match.start() < prefix_end and identity not in kept:
             kept.add(identity)
-            return match.group(0)
-        name = str(speaker_names.get(identity) or "").strip()
-        before = text[: match.start()]
-        stem = before.rstrip()
-        if name and stem != before and _ends_with_word(stem, name):
-            return ""  # "Dave [S:dave]" names the speaker once
-        return name
-
-    return _tidy(_PLACEHOLDER.sub(resolve, text))
+            out.append(before + match.group(0))
+        else:
+            name = str(speaker_names.get(identity) or "").strip()
+            if name and _marker_collapses(before, name, identity == previous_id):
+                out.append(before.rstrip())
+            else:
+                out.append(before + name)
+        previous_id = identity
+    out.append(text[cursor:])
+    return _tidy("".join(out))
 
 
 def _leading_bare_name_marker(
@@ -292,11 +304,11 @@ def _leading_bare_name_marker(
 ) -> str:
     """Turn a leading bare roster name into that speaker's marker.
 
-    Covers only the shapes that would otherwise store or render the name
-    twice: ``Dave [S:dave] ...`` and ``Dave Dave ...``. A single bare name
-    stays text (it may start a full name such as "Dave Johnson"). Names match
-    case-sensitively and must map to one selected speaker, so ordinary words
-    such as "will" or "mark" stay text.
+    Covers only ``Dave [S:dave] ...``, which would otherwise store the name
+    twice. Bare text such as ``Dave Dave ...`` or ``Will Will Smith ...``
+    stays text: a repeated word cannot be told apart from a real name or a
+    question ("Will Will attend?"). Names match case-sensitively and must map
+    to one selected speaker.
     """
     if _PLACEHOLDER.match(text.lstrip()):
         return text
@@ -304,10 +316,9 @@ def _leading_bare_name_marker(
         name = str(speaker_names.get(identity) or "").strip()
         if not name or _speaker_label_ids(name, speaker_names) != [identity]:
             continue
-        escaped = re.escape(name)
         repeat = re.match(
-            r"^\s*" + escaped + r"\s*(?:\[S:" + re.escape(identity) + r"\]|"
-            r"\s" + escaped + r"(?=[\s:]|$))\s*:?\s*(?P<body>.*)$",
+            r"^\s*" + re.escape(name) + r"\s*\[S:" + re.escape(identity) + r"\]"
+            r"\s*:?\s*(?P<body>.*)$",
             text,
             re.DOTALL,
         )

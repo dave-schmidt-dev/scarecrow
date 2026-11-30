@@ -71,9 +71,13 @@ class LiveSummaryRosterMixin:
                 placeholder_members[str(speaker_id)] = bound[0]
 
         # Items written before the roster keep source defaults (``ls:mic``);
-        # each maps to the one member homed on that source, if exactly one.
+        # each maps to the one member homed on that source, if exactly one,
+        # unless the fold still names that id itself (a configured Mic owner
+        # pinned to a line keeps ``ls:mic`` as their own identity).
         source_members = {}
         for source in ("mic", "sys"):
+            if f"ls:{source}" in state.speakers:
+                continue
             homed = [m["id"] for m in members if m.get("home") == source]
             if len(homed) == 1:
                 source_members[f"ls:{source}"] = homed[0]
