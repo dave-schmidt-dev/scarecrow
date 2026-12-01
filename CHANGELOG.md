@@ -7,6 +7,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 
 ### Changed
 
+- Renumbered the package and its past releases to 0.x (4.1.0 is now 0.5.0, 4.0.1 is 0.4.1, 4.0.0 is 0.4.0, 3.0.0 is 0.3.0, 2.0.0 is 0.2.0). Scarecrow is pre-1.0 and its interfaces may still change.
 - Replaced real names, course codes and recording names in examples, help text and tests with placeholders. Benchmark result reports are now local only, `.env` files are ignored, and a gitleaks secret scan runs before each commit.
 - Aligned mlx and mlx-metal to 0.32.4 to match the shared speech stack. This also moves mlx-vlm to 0.8.0, transformers to 5.24.1 and tokenizers to 0.23.3.
 - The "Line removed" notice with Undo hides itself 15 seconds after the latest removal. The line stays removed.
@@ -68,7 +69,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 - Change history opens immediately and shows the latest edit first, even on long transcripts.
 - Stop hands timed-out speech work to saved audio when its exact range is durable. Gap replay saves each 30-second slice and its retry state, resumes after relaunch, and yields when a new capture starts. Summary generation waits until archived slices finish. Truly unarchived speech gets an explicit incomplete-audio notice; missing range capacity and oversized recovered text keep the summary blocked. Recovered speech appears once in time order in Recordings and summary input, while the original transcript journal stays unchanged.
 
-## [4.1.0] - 2026-11-20
+## [0.5.0] - 2026-11-20
 
 ### Added
 
@@ -85,7 +86,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 - A quiet Mac no longer shows a false “Capture failure: sys delivered no frames” message while the echo-cancelled microphone is healthy.
 - Plain-microphone recordings now recognize pauses over background hum, so the first lines arrive without the 30-second wait.
 
-## [4.0.1] - 2026-11-19
+## [0.4.1] - 2026-11-19
 
 ### Fixed
 
@@ -98,7 +99,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 - Local-model connection tests no longer spend their request deadlines looking up the test server’s owner on a busy Mac.
 - Compression now leaves a recording alone while a temporary file is beside its audio or in its state folder.
 
-## [4.0.0] - 2026-11-19
+## [0.4.0] - 2026-11-19
 
 ### Fixed
 - Automatic titles and on-demand reports now run on recordings longer than about an hour. Admission refused any recording whose frozen snapshot passed 1 MiB, and word timings put most long calls and classes past that (11 of 97 recordings, including the most recent long call). The snapshot limit is now 6 MiB, and the whole frozen job must fit the 8 MiB limit it is read back with. The prompt-based context check still bounds what the model receives; the largest recording on file builds a 45k-token prompt against the 131,072 ceiling.
@@ -515,7 +516,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 - Summarizer GGUF discovery checks candidates by metadata only instead of hashing every multi-GB file (twice) silently; pinned jobs still verify content.
 - Summaries keep legacy speaker names when the edited recording projection is read-only or in source conflict, instead of silently dropping all labels.
 
-## [3.0.0] - 2026-10-08
+## [0.3.0] - 2026-10-08
 
 ### Removed
 - Retired the Textual recording application, layout, snapshots, and default CLI capture startup. Recording uses the native macOS app; `reprocess` and `speakers` maintenance remain available. Textual is now optional for the standalone live-caption prototype.
@@ -523,7 +524,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 ### Changed
 - Mac installation builds reuse the worktree DerivedData cache while temporary signed candidates are cleaned after every attempt. Native Mac marketing version remains 0.2.0, separate from the public CLI/package version.
 
-## [2.0.0] - 2026-10-04
+## [0.2.0] - 2026-10-04
 
 ### Added
 - Native post-session immutable summary admissions, digest-verified recovery and

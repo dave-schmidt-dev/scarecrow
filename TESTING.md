@@ -107,7 +107,7 @@ Textual harness, snapshots and layout tests are retired. Filename-compatible
 `test_app_*` and `test_audio_plane.py` suites now exercise native/shared owners.
 Their retained safety assertions and runner registrations remain.
 
-The public maintenance CLI is 3.0.0. The native Mac marketing version remains 0.2.0.
+The public maintenance CLI version is in `pyproject.toml`; the Mac and iOS marketing versions are in the Xcode project.
 `tests/test_tui_retirement.py` proves default CLI/help import no capture/model/session
 setup, and exercises the actual maintenance launcher/profile with synthetic
 executables. Textual is optional only for the standalone prototype:
