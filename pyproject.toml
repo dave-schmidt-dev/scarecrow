@@ -95,8 +95,8 @@ default-groups = ["dev"]
 # transitive (via parakeet-mlx); constraints pin them without adding them
 # as direct deps. Roll back = revert this block + `uv sync`.
 constraint-dependencies = [
-    "mlx==0.32.0",
-    "mlx-metal==0.32.0",
+    "mlx==0.32.4",
+    "mlx-metal==0.32.4",
     "parakeet-mlx==0.5.2",
     "numpy==2.4.4",
 ]

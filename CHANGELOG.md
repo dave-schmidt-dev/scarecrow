@@ -7,6 +7,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 
 ### Changed
 
+- Aligned mlx and mlx-metal to 0.32.4 to match the shared speech stack. This also moves mlx-vlm to 0.8.0, transformers to 5.24.1 and tokenizers to 0.23.3.
 - The "Line removed" notice with Undo hides itself 15 seconds after the latest removal. The line stays removed.
 
 - Without a participant list, live detection now names a saved voice from a weaker match (0.55 instead of 0.70) once the voice has several lines and that person leads every other saved person by at least 0.10. Close or single-line matches stay suggestions.
