@@ -19,6 +19,10 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 
 - Voice profiles find confirmed passages by speaker and show their recording and time. Older references are grouped separately. People can preview a merge from the source profile and undo it afterward.
 
+### Security
+
+- Dependency patches for known advisories: aiohttp 3.14.4, anyio 4.14.2, brotli 1.2.1, brotlicffi 1.2.1.0, certifi 2026.10.18, filelock 4.0.9, fsspec 2026.6.0, lightning and pytorch-lightning 2.6.6, mako 1.3.12, msgpack 1.2.1, pillow 12.3.0, transformers 5.12.1, urllib3 2.7.0, virtualenv 21.14.10, weasyprint 70.0. Only `uv.lock` changed.
+
 ### Fixed
 
 - Choosing a saved voice name on part of a split line no longer fails with "This turn's source changed; refresh saved voice names."
