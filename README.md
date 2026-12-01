@@ -4,28 +4,24 @@
 
 # Scarecrow
 
-Native macOS recording and transcription, with a maintenance Python CLI.
+A local-first meeting recorder for macOS. Scarecrow records your microphone and system audio, transcribes them live on the Mac's GPU, labels who is speaking, and writes summaries and task lists, without sending audio to a cloud service.
 
-Scarecrow sends batch transcription to the resident speech-stack daemon. You can attach timestamped notes inline by typing prefix commands (`/task`) or plain text. Audio and transcripts are saved per-session.
+> **Status: pre-1.0 personal project.** Scarecrow is built for and tested on one Apple Silicon Mac. Interfaces, file formats and settings still change between releases. It also depends on `speech-stack`, a separate transcription service that is **not yet public**, so the project cannot currently be built outside the author's machine. The code is published for reference.
+
+### What it does
+
+- **Live transcription** of the microphone and system audio (calls, videos), with echo cancellation so your speakers are not transcribed twice.
+- **Speaker labels** during and after recording, with an optional local voice library that recognizes people you have named before.
+- **Notes and tasks** typed inline while recording (`/task`, plain text), saved with timestamps.
+- **Summaries** from local language models, during the recording and after it stops, with links back to the transcript lines they came from.
+- **Daily and weekly reports** across recordings.
+- **iPhone capture** that sends recordings to the Mac over a nearby connection.
+
+Each recording is a folder of audio, transcript and outputs. See [Session files](#session-files).
 
 **Backend:** resident speech-stack daemon running Parakeet TDT 1.1B on Apple Silicon GPU: VAD-based chunking (drains at 1250ms speech pauses), ~0.010x RTF
 
-## Bug Tracking
-
-Bug history is maintained in the local-only, gitignored `HISTORY.md`. It is
-intentionally absent from public clones. Two heading forms are used in practice:
-
-- `### [BUG-<slug>]`: formal bug entries. The pre-commit hook enforces that any such entry marked `- Status: squashed` must include a `- Regression test:` line referencing a test path (`tests/`) or test node (`::`).
-- `### [bug] <description>`: lightweight bug entries (lowercase); not enforced by the hook but follow the same documentation conventions.
-
-The project is closed-loop: [`INVARIANTS.md`](INVARIANTS.md) holds the system contracts (INV-1…INV-9 and INV-11…INV-18; INV-10 is retired; INV-9: exactly one live CoreAudio Process Tap per session, added 2026-08-07) and [`ledger.yaml`](ledger.yaml) tracks their gate-test coverage. A bug entry in an invariant's `area:` should cite it as `inv: INV-<id>` alongside `| files:` so the harvest tool can map it.
-
-Future fixes in a maintainer checkout must follow these rules:
-
-- Add a bug entry under the current date in `HISTORY.md` whenever a bug is found, investigated, worked around, or fixed.
-- A bug is not considered squashed until a regression test exists for the exact failing logic path and that test passes.
-- Do not rely on heavily mocked alternate paths to declare a bug fixed.
-- Record temporary mitigations as workarounds until the root cause is actually fixed.
+The rest of this README is maintainer documentation: contracts, architecture and development workflow.
 
 ## Recording reader compatibility
 
@@ -71,7 +67,9 @@ only the selected GGUF, while summary jobs keep the admitted asset and generatio
 
 ## Requirements
 
+- A Mac with Apple Silicon
 - Python 3.12+
+- [`speech-stack`](#setup) checked out beside this repository (not yet public)
 - [uv](https://docs.astral.sh/uv/) (recommended)
 - macOS with microphone access
 - PDF reports use WeasyPrint. On Apple Silicon macOS, install Homebrew GLib (`brew install glib`); Scarecrow automatically sets `DYLD_FALLBACK_LIBRARY_PATH=/opt/homebrew/lib` at launch when the variable is not already set, so WeasyPrint can find Homebrew's libraries. `uv sync` installs the Python dependencies.
@@ -79,7 +77,7 @@ only the selected GGUF, while summary jobs keep the admitted asset and generatio
 ## Setup
 
 ```bash
-git clone <repo-url> && cd scarecrow
+git clone https://github.com/dave-schmidt-dev/scarecrow.git && cd scarecrow
 python3 scripts/setup.py   # checks prereqs, installs deps, shows launch options
 ```
 
@@ -167,7 +165,7 @@ CLI/package **0.5.0** (released 2026-11-20; pre-1.0) identifies the repository r
 reserve monotonically increasing integer build numbers (`CURRENT_PROJECT_VERSION`,
 consuming the number on each build attempt) with persistent state in `.build/mac_build_number`. Install from the canonical
 checkout. Linked worktrees are rejected to prevent duplicate counters.
-A repository release is not an installed-app qualification: what the installed build still needs from the owner is tracked in `TASKS.md` (Awaiting milestone check), and final shipment validation is pending for each installed candidate.
+A repository release is not an installed-app qualification: what the installed build still needs from the maintainer is tracked in the maintainer's local task list, and final shipment validation is pending for each installed candidate.
 
 Schema 1 reads preserve their bytes. Accepted mutations write schema 2. Edit
 receipt retries must match the exact original request intent. Original recording
@@ -353,7 +351,7 @@ After Stop, the post-stop summary remains authoritative and receives a bounded r
 
 The post-stop model selection is frozen when Capture starts and applies only to that recording. Processing qualifies and immutably admits that exact asset on a background worker, with visible progress and the original failure reason while Capture commands remain responsive. When no model was selected at Start, post-stop resolution uses the configured Gemma 4 26B summarizer; it does not inherit the separate live-summary model. Recovery of another native recording uses that recording's protected marker selection or the normal default path. Pinned native recovery without a checkpoint reads the marker and audio/control metadata without synthesizing a legacy version-1 checkpoint; existing version-1 checkpoints retain the explicit-admission error. Intentional legacy reprocessing checks for an explicitly qualified selection before transcript/audio validation, default-model discovery or full-file hashing, so it returns promptly when that selection is absent.
 
-Gate counts and receipts for the build 13-15 remediation are in `HISTORY.md` (2026-10-11); candidate-bound status is in `.logs/live-walkthrough-2026-10-10/delivery.json` and `.logs/owner-build13-repair-2026-10-11/`. Synthetic checks do not establish real interview speaker accuracy, and GGUF header inspection does not establish a full-file hash or model load.
+Gate counts and receipts for the build 13-15 remediation are kept in the maintainer's local records. Synthetic checks do not establish real interview speaker accuracy, and GGUF header inspection does not establish a full-file hash or model load.
 
 ### Local catalog references
 
@@ -612,7 +610,7 @@ uv run python scripts/debug_retention.py --root <recordings-dir> --apply
 
 While a session is recording, a `.active` liveness marker (owner PID + the owner's process start time) sits in its directory; during phase-2 post-processing (compress → diarize → summarize → render) it is additionally stamped with the current stage via `Session.stamp_active_phase()`. `cleanup.py` and `report.py` skip any session whose `.active` marker still names the original live process (PID plus matching process start time, so a reused PID cannot protect a crashed session). Unreadable markers fail safe toward protection. On a clean finalize the marker is removed; if phase 2 is interrupted (crash, `kill -9`, power loss) it is left behind with the stage it died in, and Scarecrow surfaces every stale-PID marker it finds at the next launch so a half-processed session isn't lost silently. Running `scarecrow reprocess <session-dir>` explicitly against that legacy session clears the marker on success and retains it on failure. In the Mac app, use the explicit action shown on the selected row in Recordings. Legacy **Reprocess** starts a fresh run; native **Recover** targets the selected session and can admit and resume its pinned job. Neither runs automatically at launch. Live or unreadable ownership remains protected, and unavailable recordings keep their reason visible. It is gitignored (`*.active`).
 
-After explicit recovery, the Mac shows checking progress while admission validates the recording. Start, repeated recovery and recordings-folder changes stay unavailable until admission succeeds or fails; a failed admission leaves its reason visible. Candidate-specific integration, review and installation state is recorded in `.logs/live-walkthrough-2026-10-10/delivery.json` and receipts under `.logs/owner-launch-ready-2026-10-11/`. Owner launch and live-recording acceptance remains separate.
+After explicit recovery, the Mac shows checking progress while admission validates the recording. Start, repeated recovery and recordings-folder changes stay unavailable until admission succeeds or fails; a failed admission leaves its reason visible. Owner launch and live-recording acceptance remains separate.
 
 **Permissions:** session directories and the recordings root are created owner-only (`0o700`); the speaker library (`known_speakers.json`) and `.logs/scarecrow.log` are created owner-only (`0o600`). New destination Obsidian `Reports/` directories are owner-only (`0o700`), and copied report/summary files are owner-only (`0o600`). Existing vault directory modes are left alone. Startup idempotently re-applies these modes to the recordings root and the speaker library if either already exists from before this hardening landed.
 
@@ -721,6 +719,23 @@ Separately, opt-in hardware-touching diagnostics live under `scripts/repro_*.py`
 `scripts/hw_app_routing_probe.py` is the opt-in REAL-ROUTE M1 host spike (`docs/real-route-plan.md`). It answers one question: does setting `tdsc` with bundle IDs on a live, mic-clocked tap actually filter audio on this Mac? It is audible, opens the microphone and needs System Audio Recording permission for the invoking terminal, so it refuses without `--i-understand` and refuses while any recording is live (INV-9). Run it from the repo root with `uv run python scripts/hw_app_routing_probe.py --i-understand`. It creates its own aggregate, plays generated tones from disposable player apps, steps All / include(player) / include(other) / exclude(player) / restore-All, and writes a JSON receipt to `.logs/real-route/` with a PASS/FAIL line per exit criterion. Scratch audio is deleted on exit; nothing touches the recordings library or saved preferences. Unlike the `repro_*` scripts it grades itself. It does not open `ROUTING_HOST_GATE_OPEN`.
 
 `scripts/hw_pause_mic_release.py` is the opt-in hardware check that Pause releases the microphone. It starts a real recording in a scratch folder, plays a quiet tone, then pauses and resumes several times. For each cycle it records how fast this process let go of the microphone and how fast audio came back. Two cycles resume with nothing playing: they check that the raw microphone carries the recording, that no echo-cancellation alarm fires, that echo cancellation returns when the tone starts, and that the microphone and system files stay correctly placed on the shared timeline. Its probes live in `scripts/_hw_pause_mic_checks.py`. It opens the microphone and refuses while a recording is live or the microphone is already in use. Run it from the repo root with `uv run python scripts/hw_pause_mic_release.py --cycles 5 --long-pause 30`. It writes a JSON result to `.logs/` and exits non-zero on any failed cycle.
+
+### Bug tracking
+
+Bug history is maintained in the local-only, gitignored `HISTORY.md`. It is
+intentionally absent from public clones. Two heading forms are used in practice:
+
+- `### [BUG-<slug>]`: formal bug entries. The pre-commit hook enforces that any such entry marked `- Status: squashed` must include a `- Regression test:` line referencing a test path (`tests/`) or test node (`::`).
+- `### [bug] <description>`: lightweight bug entries (lowercase); not enforced by the hook but follow the same documentation conventions.
+
+The project is closed-loop: [`INVARIANTS.md`](INVARIANTS.md) holds the system contracts (INV-1…INV-9 and INV-11…INV-18; INV-10 is retired; INV-9: exactly one live CoreAudio Process Tap per session, added 2026-08-07) and [`ledger.yaml`](ledger.yaml) tracks their gate-test coverage. A bug entry in an invariant's `area:` should cite it as `inv: INV-<id>` alongside `| files:` so the harvest tool can map it.
+
+Future fixes in a maintainer checkout must follow these rules:
+
+- Add a bug entry under the current date in `HISTORY.md` whenever a bug is found, investigated, worked around, or fixed.
+- A bug is not considered squashed until a regression test exists for the exact failing logic path and that test passes.
+- Do not rely on heavily mocked alternate paths to declare a bug fixed.
+- Record temporary mitigations as workarounds until the root cause is actually fixed.
 
 ### Dependency bumps
 
@@ -1365,7 +1380,7 @@ app-only `ScarecrowMac` scheme and sets `CONFIGURATION_BUILD_DIR` to its
 temporary candidate root while `.build/native-ui-derived-data` persists for reuse. Shared, iOS and normal Mac gates use the existing exclusive Apple UI test lock to serialize cache access. Shared, iOS and Mac runtime products are staged under `$TMPDIR`; transient products and each gate invocation's explicit XCTest result bundle are removed on success, failure, timeout or signal, while the existing DerivedData cache survives. `tests/test_xcodebuild_derived_data_policy.py`
 rejects scripted invocations that omit the derived-data flag.
 
-Follow the [Apple Development & Testing Permissions Guide](../apple_developer/documents/apple-development-permissions.md) for stable development signing, responsible-process permission diagnosis, and temporary execution staging. Reuse one project-local build cache per worktree, stage owned Shared, iOS and Mac runtime products under `$TMPDIR`, and clean transient products on every exit. Keep the existing signed identity of each requesting app, helper, or test host; do not use TCC resets or blanket Full Disk Access as default test fixes.
+Use a stable Apple development signing identity, diagnose permission prompts by the responsible process, and stage temporary executables outside the repository. Reuse one project-local build cache per worktree, stage owned Shared, iOS and Mac runtime products under `$TMPDIR`, and clean transient products on every exit. Keep the existing signed identity of each requesting app, helper, or test host; do not use TCC resets or blanket Full Disk Access as default test fixes.
 
 The native iOS gate reuses the shared **iPhone 18 Pro** on the newest standard
 iOS 27.x simulator runtime. The exclusive Apple test lock serializes access.
@@ -1456,9 +1471,9 @@ scripts/build_install_mac_app.sh
 It runs the version and recording checks before the build, so an active
 recording or untied versions fail in seconds rather than after compiling.
 
-**Keep `/Applications` current.** `/Applications/ScarecrowMac.app` is the only copy to launch or bind to; the OpenLogi action ring opens it by that path. To use a change, reinstall with `scripts/build_install_mac_app.sh`. Never copy a build there by hand. Xcode, worktree and side-worker builds leave extra `ScarecrowMac.app` copies in `~/Library/Developer/Xcode/DerivedData` and `build/`, and LaunchServices may open one of those instead. After a delivery:
+**Keep `/Applications` current.** `/Applications/ScarecrowMac.app` is the only copy to launch or bind to. To use a change, reinstall with `scripts/build_install_mac_app.sh`. Never copy a build there by hand. Xcode, worktree and agent-clone builds leave extra `ScarecrowMac.app` copies in `~/Library/Developer/Xcode/DerivedData` and `build/`, and LaunchServices may open one of those instead. After a delivery:
 
-1. Delete DerivedData folders whose `info.plist` `WorkspacePath` no longer exists (removed worktrees and side-worker clones). Keep the canonical checkout's own cache.
+1. Delete DerivedData folders whose `info.plist` `WorkspacePath` no longer exists (removed worktrees and agent clones). Keep the canonical checkout's own cache.
 2. Unregister (`lsregister -u <path>`) and delete any other `ScarecrowMac.app` copy outside `/Applications`, including the Debug product in the kept cache.
 3. Check: `mdfind "kMDItemCFBundleIdentifier == 'com.zerodelta.scarecrow.mac'"` lists only `/Applications/ScarecrowMac.app`.
 
@@ -1526,7 +1541,7 @@ extend the matching regression test in the same change.
 
 ### Commit discipline
 
-Changes that affect **observable behavior** (audio quality, native rendering, hardware/device interaction) are not committed until they have been validated in a live `--debug` hardware session. Hermetic (non-observable) changes commit once the test suite is green. Roadmap and future work live in `TASKS.md`, never in scattered notes or memory files.
+Changes that affect **observable behavior** (audio quality, native rendering, hardware/device interaction) are not committed until they have been validated in a live `--debug` hardware session. Hermetic (non-observable) changes commit once the test suite is green. Roadmap and future work live in the maintainer's local `TASKS.md` (gitignored), never in scattered notes or memory files.
 
 ### Milestone verification
 
@@ -2064,3 +2079,7 @@ tests/test_service_job_snapshots.py, tests/test_service_endpoint_peer_auth.py, n
 ScarecrowModelConnectionTests.
 
 Saved speaker corrections automatically refresh an existing summary through the local archive model owner. Rapid corrections are combined and generation waits while capture is busy. Previous summary versions remain available. A failed refresh keeps the speaker edit and reports that Regenerate summary can retry.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

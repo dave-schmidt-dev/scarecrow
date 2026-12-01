@@ -7,6 +7,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 
 ### Changed
 
+- The README now opens with what Scarecrow does, its pre-1.0 status and the not-yet-public `speech-stack` dependency. Maintainer process moved under Development, and links to local-only files were removed.
 - Renumbered the package and its past releases to 0.x (4.1.0 is now 0.5.0, 4.0.1 is 0.4.1, 4.0.0 is 0.4.0, 3.0.0 is 0.3.0, 2.0.0 is 0.2.0). Scarecrow is pre-1.0 and its interfaces may still change.
 - Replaced real names, course codes and recording names in examples, help text and tests with placeholders. Benchmark result reports are now local only, `.env` files are ignored, and a gitleaks secret scan runs before each commit.
 - Aligned mlx and mlx-metal to 0.32.4 to match the shared speech stack. This also moves mlx-vlm to 0.8.0, transformers to 5.24.1 and tokenizers to 0.23.3.
