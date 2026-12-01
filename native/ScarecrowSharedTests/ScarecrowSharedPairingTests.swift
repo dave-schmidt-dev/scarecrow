@@ -146,8 +146,8 @@ extension ScarecrowSharedTests {
         XCTAssertNil(ScarecrowNearbyPairingOffer.normalizedDisplayName(" \n\t "))
         XCTAssertEqual(
             ScarecrowNearbyPairingOffer.normalizedDisplayName(
-                "  Dave\u{0007}\u{202E}’s\u{2066} iPhone  "),
-            "Dave’s iPhone")
+                "  Owner\u{0007}\u{202E}’s\u{2066} iPhone  "),
+            "Owner’s iPhone")
 
         let legacy = try ScarecrowNearbyPairRecord.make(
             peerInstallID: identity.installID,
@@ -162,7 +162,7 @@ extension ScarecrowSharedTests {
         let phoneIdentity = ScarecrowInstallIdentity.make()
         let macIdentity = ScarecrowInstallIdentity.make()
         let phone = try ScarecrowNearbyPairingSession(
-            role: .phone, identity: phoneIdentity, displayName: "Dave’s iPhone")
+            role: .phone, identity: phoneIdentity, displayName: "Owner’s iPhone")
         let mac = try ScarecrowNearbyPairingSession(
             role: .mac, identity: macIdentity, displayName: "Studio Mac")
         let confirmation = try phone.confirmation(for: mac.offer, role: .phone)
@@ -183,7 +183,7 @@ extension ScarecrowSharedTests {
         let phoneIdentity = ScarecrowInstallIdentity.make()
         let macIdentity = ScarecrowInstallIdentity.make()
         let phone = try ScarecrowNearbyPairingSession(
-            role: .phone, identity: phoneIdentity, displayName: "Dave’s iPhone")
+            role: .phone, identity: phoneIdentity, displayName: "Owner’s iPhone")
         let mac = try ScarecrowNearbyPairingSession(
             role: .mac, identity: macIdentity, displayName: "Studio Mac")
         var legacyJSON = try XCTUnwrap(
@@ -273,7 +273,7 @@ extension ScarecrowSharedTests {
         let phoneIdentity = ScarecrowInstallIdentity.make()
         let macIdentity = ScarecrowInstallIdentity.make()
         let phone = try ScarecrowNearbyPairingSession(
-            role: .phone, identity: phoneIdentity, displayName: "Dave’s iPhone")
+            role: .phone, identity: phoneIdentity, displayName: "Owner’s iPhone")
         let mac = try ScarecrowNearbyPairingSession(
             role: .mac, identity: macIdentity, displayName: "Studio Mac")
         let phoneConfirmation = try phone.confirmation(for: mac.offer, role: .phone)
@@ -297,7 +297,7 @@ extension ScarecrowSharedTests {
         let phoneIdentity = ScarecrowInstallIdentity.make()
         let macIdentity = ScarecrowInstallIdentity.make()
         let phone = try ScarecrowNearbyPairingSession(
-            role: .phone, identity: phoneIdentity, displayName: "Dave’s iPhone")
+            role: .phone, identity: phoneIdentity, displayName: "Owner’s iPhone")
         let mac = try ScarecrowNearbyPairingSession(
             role: .mac, identity: macIdentity, displayName: "Studio Mac")
         let transcript = try phone.transcript(with: mac.offer)

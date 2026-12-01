@@ -145,9 +145,9 @@ def test_title_abbreviation_does_not_hide_a_note_name() -> None:
 
 
 def test_short_common_words_never_become_roster_names() -> None:
-    tasks = ["Make sure the Date field is set", "Ask Mike to Make the call"]
+    tasks = ["Make sure the Date field is set", "Ask Mira to Make the call"]
 
-    result = reconcile_task_names(tasks, roster=["Mike Ferris", "Dave Ortiz"])
+    result = reconcile_task_names(tasks, roster=["Mira Ferris", "Dave Ortiz"])
 
     assert result.tasks == tasks
     assert result.substitutions == []

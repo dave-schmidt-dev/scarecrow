@@ -330,7 +330,7 @@ def test_operator_notices_reach_the_event_lane(tmp_path) -> None:
 
     assert runtime.dispatch(command("context", text="Q3 planning")).ok
     assert runtime.dispatch(command("task", text="")).ok
-    assert runtime.dispatch(command("speaker", text="mic:Dave sys:Mike,Justin")).ok
+    assert runtime.dispatch(command("speaker", text="mic:Dave sys:Mira,Jordan")).ok
     assert runtime.dispatch(command("mute", source="mic", muted=True)).ok
     assert runtime.dispatch(command("gain", source="mic", preset="high")).ok
     assert runtime.dispatch(command("pause")).ok
@@ -345,8 +345,8 @@ def test_operator_notices_reach_the_event_lane(tmp_path) -> None:
     assert lane == [
         "[CONTEXT] Q3 planning",
         "\u2691 [TASK] moment flagged",
-        "[SPEAKERS] mic:Dave sys:Mike,Justin",
-        "Speakers set \u2014 mic: Dave | sys: Mike, Justin",
+        "[SPEAKERS] mic:Dave sys:Mira,Jordan",
+        "Speakers set \u2014 mic: Dave | sys: Mira, Jordan",
         "Mic muted",
         "Mic gain \u2192 high",
         "Recording paused",

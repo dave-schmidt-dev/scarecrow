@@ -66,21 +66,21 @@ extension ScarecrowiOSTests {
             defaults: defaults,
             client: client,
             defaultDisplayName: "iPhone")
-        model.setLocalDisplayName("  Dave\u{202E}’s iPhone  ")
-        XCTAssertEqual(model.localDisplayName, "Dave’s iPhone")
+        model.setLocalDisplayName("  Owner\u{202E}’s iPhone  ")
+        XCTAssertEqual(model.localDisplayName, "Owner’s iPhone")
         XCTAssertEqual(
             defaults.string(forKey: ScarecrowiOSNearbyViewModel.localDisplayNameDefaultsKey),
-            "Dave’s iPhone")
+            "Owner’s iPhone")
 
         let restored = ScarecrowiOSNearbyViewModel(
             keychain: keychain,
             defaults: defaults,
             client: client,
             defaultDisplayName: "Generic iPhone")
-        XCTAssertEqual(restored.localDisplayName, "Dave’s iPhone")
+        XCTAssertEqual(restored.localDisplayName, "Owner’s iPhone")
         restored.startPairing()
         for _ in 0..<20 where client.receivedDisplayName == nil { await Task.yield() }
-        XCTAssertEqual(client.receivedDisplayName, "Dave’s iPhone")
+        XCTAssertEqual(client.receivedDisplayName, "Owner’s iPhone")
     }
 
     func testFieldSignalVisibleFixturesCoverEveryRequiredState() {

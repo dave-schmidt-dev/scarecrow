@@ -39,12 +39,12 @@ final class ScarecrowRecoveryCatalogTests: XCTestCase {
         let session = root.appendingPathComponent("2026-10-22_18-44-54")
         try makeCompleteLegacySession(session, marker: Data("{\"note\":\"recording-stage\"}\n".utf8))
         try write(
-            "{\"type\": \"note\", \"tag\": \"NAME\", \"text\": \"ITN540\", \"annotation_id\": \"a\"}\n",
+            "{\"type\": \"note\", \"tag\": \"NAME\", \"text\": \"CS540\", \"annotation_id\": \"a\"}\n",
             to: session.appendingPathComponent("transcript.jsonl"))
 
         let row = try XCTUnwrap(ScarecrowMacRecordingCatalog(recordingsDirectory: root).load().first)
         XCTAssertEqual(row.processingState, .interruptedRecording)
-        XCTAssertEqual(row.displayTitle, "ITN540", "A Stop that never finished must not lose the typed Name")
+        XCTAssertEqual(row.displayTitle, "CS540", "A Stop that never finished must not lose the typed Name")
     }
 
     func testNativeLiveMalformedIncompleteAndProtectedRowsCannotUseLegacyRecovery() throws {

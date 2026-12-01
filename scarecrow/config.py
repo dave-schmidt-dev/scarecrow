@@ -249,7 +249,7 @@ class Config:
     BATCH_INTERVAL: int = 5
 
     # Mic VAD — tuned via multi-session WER sweep (2026-04-05)
-    # See benchmarks/vad_sweep_2026-04-05.md for full results
+    # Chosen from a local VAD sweep (2026-04-05; report kept out of the repo)
     MIC_GAIN: float = 1.0  # input gain multiplier (1.0 = no change)
     # Make-up gain while another app's call voice processing quiets the
     # built-in mic (scarecrow/mic_call_mode.py); set live by the capture monitor.

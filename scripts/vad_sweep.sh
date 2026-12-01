@@ -18,11 +18,11 @@ set -euo pipefail
 REPLAY="scripts/replay_test.py"
 RESULTS="benchmarks/vad_sweep_$(date +%Y-%m-%d).md"
 
-# Process Tap benchmark: 2-hour NVCC lecture (clean single speaker, normal volume)
+# Process Tap benchmark: 2-hour college lecture (clean single speaker, normal volume)
 SESSIONS=(
     "benchmarks/sys_vad_benchmark_2026-04-08.flac"
 )
-LABELS=("ITN213 NVCC lecture (Process Tap)")
+LABELS=("CS213 college lecture (Process Tap)")
 
 run_compare() {
     local label="$1"; shift

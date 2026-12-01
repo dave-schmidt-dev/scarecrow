@@ -36,8 +36,8 @@ def _tokenize_speakers_note(text: str) -> list[str]:
        shlex raise ``ValueError``; we fall back to plain whitespace splitting so
        a stray quote never crashes note submission.
     2. Each resulting token is then re-split where a ``mic:``/``sys:`` prefix
-       runs together with prior content (e.g. ``mic:Dave,sys:Mike`` →
-       ``mic:Dave,`` + ``sys:Mike``).  This runs AFTER quotes are consumed, so
+       runs together with prior content (e.g. ``mic:Dave,sys:Mira`` →
+       ``mic:Dave,`` + ``sys:Mira``).  This runs AFTER quotes are consumed, so
        it cannot reach inside a quoted name.
 
     Returns the ordered list of tokens (channel-prefixed or bare).
@@ -80,11 +80,11 @@ def parse_speakers_note(text: str) -> SpeakersInfo:
     """Parse a /speakers note text into structured speaker info.
 
     Syntax:
-        mic:Dave sys:Mike,Justin     → mic=["Dave"], sys=["Mike", "Justin"]
-        mic:Dave,sys:Mike            → mic=["Dave"], sys=["Mike"]   (comma OK)
-        sys:Mike,Justin              → mic=[], sys=["Mike", "Justin"]
+        mic:Dave sys:Mira,Jordan     → mic=["Dave"], sys=["Mira", "Jordan"]
+        mic:Dave,sys:Mira            → mic=["Dave"], sys=["Mira"]   (comma OK)
+        sys:Mira,Jordan              → mic=[], sys=["Mira", "Jordan"]
         mic:Dave                     → mic=["Dave"], sys=[]
-        Dave,Sarah,Mike              → mic=["Dave", "Sarah", "Mike"], sys=[]
+        Dave,Sarah,Mira              → mic=["Dave", "Sarah", "Mira"], sys=[]
         sys:"Dr. Smith",Jane         → mic=[], sys=["Dr. Smith", "Jane"]
         mic:Dave sys:"Dr. Smith"     → mic=["Dave"], sys=["Dr. Smith"]
         "Dr. Smith",Sarah  (bare)    → mic=["Dr. Smith", "Sarah"], sys=[]

@@ -7,6 +7,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 
 ### Changed
 
+- Replaced real names, course codes and recording names in examples, help text and tests with placeholders. Benchmark result reports are now local only, `.env` files are ignored, and a gitleaks secret scan runs before each commit.
 - Aligned mlx and mlx-metal to 0.32.4 to match the shared speech stack. This also moves mlx-vlm to 0.8.0, transformers to 5.24.1 and tokenizers to 0.23.3.
 - The "Line removed" notice with Undo hides itself 15 seconds after the latest removal. The line stays removed.
 

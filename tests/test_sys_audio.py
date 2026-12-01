@@ -480,7 +480,7 @@ def test_sys_finalize_rename_after_durable_close_keeps_complete_wav(
     capture.stop()
     assert capture.is_durably_closed
 
-    session.set_pending_name("justin and tom")
+    session.set_pending_name("jordan and theo")
     original_dir = session.session_dir
     session.finalize_rename()
     assert session.session_dir != original_dir

@@ -138,7 +138,7 @@ def _patch_pipeline(
 
 class TestPrecomputeSuccessful:
     _SPEAKERS_EVENTS: ClassVar[list[dict]] = [
-        {"type": "note", "tag": "SPEAKERS", "text": "sys:Mike,Justin"}
+        {"type": "note", "tag": "SPEAKERS", "text": "sys:Mira,Jordan"}
     ]
 
     def test_produces_sidecars_and_bak_files(
@@ -183,7 +183,7 @@ class TestPrecomputeForce:
         _write_transcript(
             tmp_path,
             _complete_transcript(
-                [{"type": "note", "tag": "SPEAKERS", "text": "sys:Mike"}]
+                [{"type": "note", "tag": "SPEAKERS", "text": "sys:Mira"}]
             ),
         )
         _patch_pipeline(monkeypatch, tmp_path, labels=["SPEAKER_00"])

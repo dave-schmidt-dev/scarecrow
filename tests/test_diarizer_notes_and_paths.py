@@ -24,9 +24,9 @@ from scarecrow.diarizer import (
 
 class TestParseSpeakersNote:
     def test_mic_and_sys(self) -> None:
-        info = parse_speakers_note("mic:Dave sys:Mike,Justin")
+        info = parse_speakers_note("mic:Dave sys:Mira,Jordan")
         assert info.mic_speakers == ["Dave"]
-        assert info.sys_speakers == ["Mike", "Justin"]
+        assert info.sys_speakers == ["Mira", "Jordan"]
 
     def test_deleted_speakers_annotation_is_not_a_diarization_hint(self) -> None:
         events = [
@@ -45,9 +45,9 @@ class TestParseSpeakersNote:
         assert find_last_speakers_note_text(events) is None
 
     def test_sys_only(self) -> None:
-        info = parse_speakers_note("sys:Mike,Justin")
+        info = parse_speakers_note("sys:Mira,Jordan")
         assert info.mic_speakers == []
-        assert info.sys_speakers == ["Mike", "Justin"]
+        assert info.sys_speakers == ["Mira", "Jordan"]
 
     def test_mic_only(self) -> None:
         info = parse_speakers_note("mic:Dave")
@@ -55,20 +55,20 @@ class TestParseSpeakersNote:
         assert info.sys_speakers == []
 
     def test_bare_names_in_person(self) -> None:
-        info = parse_speakers_note("Dave,Sarah,Mike")
-        assert info.mic_speakers == ["Dave", "Sarah", "Mike"]
+        info = parse_speakers_note("Dave,Sarah,Mira")
+        assert info.mic_speakers == ["Dave", "Sarah", "Mira"]
         assert info.sys_speakers == []
 
     def test_bare_names_space_separated(self) -> None:
-        info = parse_speakers_note("Dave Sarah Mike")
-        assert info.mic_speakers == ["Dave", "Sarah", "Mike"]
+        info = parse_speakers_note("Dave Sarah Mira")
+        assert info.mic_speakers == ["Dave", "Sarah", "Mira"]
         assert info.sys_speakers == []
 
     def test_mixed_bare_and_prefix(self) -> None:
         """If mic: prefix is present, bare names are ignored."""
-        info = parse_speakers_note("mic:Dave sys:Mike ExtraName")
+        info = parse_speakers_note("mic:Dave sys:Mira ExtraName")
         assert info.mic_speakers == ["Dave"]
-        assert info.sys_speakers == ["Mike"]
+        assert info.sys_speakers == ["Mira"]
 
     def test_empty_string(self) -> None:
         info = parse_speakers_note("")
@@ -81,13 +81,13 @@ class TestParseSpeakersNote:
         assert info.sys_speakers == []
 
     def test_case_insensitive_prefix(self) -> None:
-        info = parse_speakers_note("MIC:Dave SYS:Mike")
+        info = parse_speakers_note("MIC:Dave SYS:Mira")
         assert info.mic_speakers == ["Dave"]
-        assert info.sys_speakers == ["Mike"]
+        assert info.sys_speakers == ["Mira"]
 
     def test_trailing_comma_ignored(self) -> None:
-        info = parse_speakers_note("sys:Mike,Justin,")
-        assert info.sys_speakers == ["Mike", "Justin"]
+        info = parse_speakers_note("sys:Mira,Jordan,")
+        assert info.sys_speakers == ["Mira", "Jordan"]
 
     def test_bare_names_strips_and_conjunction(self) -> None:
         info = parse_speakers_note("Jordan and Dan")
@@ -99,19 +99,19 @@ class TestParseSpeakersNote:
 
     def test_comma_between_prefixes(self) -> None:
         """A common user mistake: comma directly between mic: and sys: groups."""
-        info = parse_speakers_note("mic:Dave,sys:Mike")
+        info = parse_speakers_note("mic:Dave,sys:Mira")
         assert info.mic_speakers == ["Dave"]
-        assert info.sys_speakers == ["Mike"]
+        assert info.sys_speakers == ["Mira"]
 
     def test_comma_between_prefixes_multi_names(self) -> None:
-        info = parse_speakers_note("mic:Dave,Sarah,sys:Mike,Justin")
+        info = parse_speakers_note("mic:Dave,Sarah,sys:Mira,Jordan")
         assert info.mic_speakers == ["Dave", "Sarah"]
-        assert info.sys_speakers == ["Mike", "Justin"]
+        assert info.sys_speakers == ["Mira", "Jordan"]
 
     def test_reversed_order_no_space(self) -> None:
-        info = parse_speakers_note("sys:Mike,mic:Dave")
+        info = parse_speakers_note("sys:Mira,mic:Dave")
         assert info.mic_speakers == ["Dave"]
-        assert info.sys_speakers == ["Mike"]
+        assert info.sys_speakers == ["Mira"]
 
     # --- Quoted multi-word names (double-quote support) ---
 
@@ -228,15 +228,15 @@ class TestFindLastSpeakersNoteText:
 
 class TestFormatSpeakersConfirmation:
     def test_mic_and_sys(self) -> None:
-        info = SpeakersInfo(mic_speakers=["Dave"], sys_speakers=["Mike", "Justin"])
+        info = SpeakersInfo(mic_speakers=["Dave"], sys_speakers=["Mira", "Jordan"])
         assert (
             format_speakers_confirmation(info)
-            == "Speakers set — mic: Dave | sys: Mike, Justin"
+            == "Speakers set — mic: Dave | sys: Mira, Jordan"
         )
 
     def test_sys_only(self) -> None:
-        info = SpeakersInfo(sys_speakers=["Mike"])
-        assert format_speakers_confirmation(info) == "Speakers set — sys: Mike"
+        info = SpeakersInfo(sys_speakers=["Mira"])
+        assert format_speakers_confirmation(info) == "Speakers set — sys: Mira"
 
     def test_empty(self) -> None:
         info = SpeakersInfo()
@@ -363,23 +363,23 @@ class TestMapSpeakerLabel:
     def test_maps_by_name_when_counts_match(self) -> None:
         result = _map_speaker_label(
             "SPEAKER_00",
-            speaker_names=["Mike", "Justin"],
+            speaker_names=["Mira", "Jordan"],
             all_labels=["SPEAKER_00", "SPEAKER_01"],
         )
-        assert result == "Mike"
+        assert result == "Mira"
 
     def test_maps_second_speaker(self) -> None:
         result = _map_speaker_label(
             "SPEAKER_01",
-            speaker_names=["Mike", "Justin"],
+            speaker_names=["Mira", "Jordan"],
             all_labels=["SPEAKER_00", "SPEAKER_01"],
         )
-        assert result == "Justin"
+        assert result == "Jordan"
 
     def test_generic_label_when_count_mismatch(self) -> None:
         result = _map_speaker_label(
             "SPEAKER_00",
-            speaker_names=["Mike"],  # 1 name, 2 labels
+            speaker_names=["Mira"],  # 1 name, 2 labels
             all_labels=["SPEAKER_00", "SPEAKER_01"],
         )
         assert result == "Speaker A"
@@ -399,24 +399,24 @@ class TestMapSpeakerLabel:
 
 class TestMapSpeakerLabelOverrides:
     def test_overrides_win_over_position_order(self) -> None:
-        # Without overrides: SPEAKER_00 → "Mike" (position 0)
+        # Without overrides: SPEAKER_00 → "Mira" (position 0)
         assert (
             _map_speaker_label(
                 "SPEAKER_00",
-                ["Mike", "Justin"],
+                ["Mira", "Jordan"],
                 ["SPEAKER_00", "SPEAKER_01"],
             )
-            == "Mike"
+            == "Mira"
         )
-        # With overrides: SPEAKER_00 → "Justin" (override wins)
+        # With overrides: SPEAKER_00 → "Jordan" (override wins)
         assert (
             _map_speaker_label(
                 "SPEAKER_00",
-                ["Mike", "Justin"],
+                ["Mira", "Jordan"],
                 ["SPEAKER_00", "SPEAKER_01"],
-                overrides={"SPEAKER_00": "Justin"},
+                overrides={"SPEAKER_00": "Jordan"},
             )
-            == "Justin"
+            == "Jordan"
         )
 
     def test_overrides_partial_falls_back(self) -> None:
@@ -424,22 +424,22 @@ class TestMapSpeakerLabelOverrides:
         assert (
             _map_speaker_label(
                 "SPEAKER_01",
-                ["Mike", "Justin"],
+                ["Mira", "Jordan"],
                 ["SPEAKER_00", "SPEAKER_01"],
                 overrides={"SPEAKER_00": "Renamed"},
             )
-            == "Justin"
+            == "Jordan"
         )
 
     def test_overrides_none_uses_position_order(self) -> None:
         assert (
             _map_speaker_label(
                 "SPEAKER_00",
-                ["Mike"],
+                ["Mira"],
                 ["SPEAKER_00"],
                 overrides=None,
             )
-            == "Mike"
+            == "Mira"
         )
 
 

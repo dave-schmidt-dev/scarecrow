@@ -191,12 +191,12 @@ def test_build_prompt_session_name_as_context() -> None:
 def test_build_prompt_speaker_labels_inline() -> None:
     """Transcript events with speaker field get [Speaker]: prefix."""
     events = [
-        _make_event("transcript", text="Hello there", speaker="Mike"),
-        _make_event("transcript", text="Hi back", speaker="Justin"),
+        _make_event("transcript", text="Hello there", speaker="Mira"),
+        _make_event("transcript", text="Hi back", speaker="Jordan"),
     ]
     system_prompt, user_content, _ = _build_prompt(events)
-    assert "[Mike]: Hello there" in user_content
-    assert "[Justin]: Hi back" in user_content
+    assert "[Mira]: Hello there" in user_content
+    assert "[Jordan]: Hi back" in user_content
     assert "Speaker attribution" in system_prompt
 
 
@@ -236,7 +236,7 @@ def test_build_prompt_no_speaker_attribution_without_labels() -> None:
 def test_build_prompt_speakers_note_suppressed() -> None:
     """SPEAKERS notes should not appear in the prompt."""
     events = [
-        _make_event("note", tag="SPEAKERS", text="mic:Dave sys:Mike"),
+        _make_event("note", tag="SPEAKERS", text="mic:Dave sys:Mira"),
         _make_event("transcript", text="Some speech"),
     ]
     system_prompt, user_content, _ = _build_prompt(events)
@@ -311,7 +311,7 @@ def test_build_prompt_speaker_prefix_excluded_from_word_count() -> None:
         _make_event(
             "transcript",
             text="one two three four five six seven eight nine ten",
-            speaker="Mike",
+            speaker="Mira",
         )
     ]
 
@@ -319,7 +319,7 @@ def test_build_prompt_speaker_prefix_excluded_from_word_count() -> None:
     sp_with, _uc_with, _ = _build_prompt(events_with_speaker)
 
     # Both should use the same prompt scale (same word count for scaling)
-    # The speaker version has "[Mike]: " prefix but word count should match
+    # The speaker version has "[Mira]: " prefix but word count should match
     assert "1-2 short paragraphs" in sp_no  # < 500 words
     assert "1-2 short paragraphs" in sp_with  # should also be < 500 words
 

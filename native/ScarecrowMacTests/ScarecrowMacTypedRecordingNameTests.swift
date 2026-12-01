@@ -13,15 +13,15 @@ final class ScarecrowMacTypedRecordingNameTests: XCTestCase {
             #"{"type": "transcript", "elapsed": 11, "text": "a note about the name"}"#,
             #"{"type": "note", "tag": "NAME", "text": "Draft", "annotation_id": "a"}"#,
             #"{"type": "note", "tag": "NOTE", "text": "not a name", "annotation_id": "b"}"#,
-            #"{"type": "note", "tag": "NAME", "text": " ITN540 ", "annotation_id": "c"}"#,
-        ]), "ITN540")
+            #"{"type": "note", "tag": "NAME", "text": " CS540 ", "annotation_id": "c"}"#,
+        ]), "CS540")
     }
 
     func testUpdatesAndDeletesFollowTheAnnotationHistory() {
         XCTAssertEqual(project([
             #"{"type": "note", "tag": "NAME", "text": "ITN54", "annotation_id": "a"}"#,
-            #"{"type": "annotation_update", "annotation_id": "a", "operation_id": "op1", "text": "ITN540"}"#,
-        ]), "ITN540")
+            #"{"type": "annotation_update", "annotation_id": "a", "operation_id": "op1", "text": "CS540"}"#,
+        ]), "CS540")
         XCTAssertEqual(project([
             #"{"type": "note", "tag": "NAME", "text": "Kept", "annotation_id": "a"}"#,
             #"{"type": "note", "tag": "NAME", "text": "Removed", "annotation_id": "b"}"#,
@@ -52,9 +52,9 @@ final class ScarecrowMacTypedRecordingNameTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: root) }
         let session = root.appendingPathComponent("2026-10-22_18-44-54")
         try FileManager.default.createDirectory(at: session, withIntermediateDirectories: true)
-        try Data((#"{"type": "note", "tag": "NAME", "text": "ITN540", "annotation_id": "a"}"# + "\n").utf8)
+        try Data((#"{"type": "note", "tag": "NAME", "text": "CS540", "annotation_id": "a"}"# + "\n").utf8)
             .write(to: session.appendingPathComponent("transcript.jsonl"))
-        XCTAssertEqual(ScarecrowMacTypedRecordingName.read(session: session), "ITN540")
+        XCTAssertEqual(ScarecrowMacTypedRecordingName.read(session: session), "CS540")
         XCTAssertNil(ScarecrowMacTypedRecordingName.read(session: root.appendingPathComponent("missing")))
     }
 }

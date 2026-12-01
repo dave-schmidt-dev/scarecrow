@@ -380,9 +380,9 @@ final class ScarecrowMacParityTests: XCTestCase {
         bridge.emit(.init(
             name: "speaker_recall", state: .recording, text: nil, source: nil,
             micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil,
-            recallHint: "sys:\"Prof. Davis\",Alex", recallPriorSession: "2026-01-15_session1"))
+            recallHint: "sys:\"Prof. Darby\",Alex", recallPriorSession: "2026-01-15_session1"))
 
-        XCTAssertEqual(model.speakerHints, "sys:\"Prof. Davis\",Alex")
+        XCTAssertEqual(model.speakerHints, "sys:\"Prof. Darby\",Alex")
         XCTAssertEqual(model.speakerRecallNotice, "Recalled from 2026-01-15_session1")
 
         bridge.emit(.init(

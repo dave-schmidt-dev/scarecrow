@@ -176,7 +176,7 @@ class TestEmbeddingsSidecar:
     """diarize_session writes/omits embeddings sidecars correctly."""
 
     _SPEAKERS_EVENTS: ClassVar[list[dict]] = [
-        {"type": "note", "tag": "SPEAKERS", "text": "sys:Mike,Justin"}
+        {"type": "note", "tag": "SPEAKERS", "text": "sys:Mira,Jordan"}
     ]
 
     def _patch_session(
@@ -411,7 +411,7 @@ class TestEmbeddingsSidecar:
         (tmp_path / "audio_sys.wav").touch()
         (tmp_path / "audio_sys_seg2.wav").touch()
 
-        events = [{"type": "note", "tag": "SPEAKERS", "text": "sys:Mike,Justin"}]
+        events = [{"type": "note", "tag": "SPEAKERS", "text": "sys:Mira,Jordan"}]
         result = diarize_session(
             tmp_path,
             n_segments=n_segments,

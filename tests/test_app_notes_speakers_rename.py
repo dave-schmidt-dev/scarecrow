@@ -22,7 +22,7 @@ def _command(owner, name, **payload):
 
 async def test_speakers_command_writes_speakers_note(tmp_path: Path) -> None:
     async with native_pipeline(with_runtime=True, recordings_dir=tmp_path) as owner:
-        assert _command(owner, CommandName.SPEAKER, text="mic:Dave sys:Mike,Justin").ok
+        assert _command(owner, CommandName.SPEAKER, text="mic:Dave sys:Mira,Jordan").ok
         speaker_events = [
             e
             for e in _read_jsonl(owner.session.transcript_path)
@@ -30,7 +30,7 @@ async def test_speakers_command_writes_speakers_note(tmp_path: Path) -> None:
         ]
         assert len(speaker_events) == 1
         assert "mic:Dave" in speaker_events[0]["text"]
-        assert "sys:Mike,Justin" in speaker_events[0]["text"]
+        assert "sys:Mira,Jordan" in speaker_events[0]["text"]
         assert speaker_events[0]["source"] == "native"
 
 
@@ -67,7 +67,7 @@ async def test_mn_finalize_rename_moves_dir_only_after_durable_close() -> None:
         assert original_dir.exists()
         inject_mic_burst(owner, amplitude=8000, loud_chunks=1, silent_chunks=0)
         inject_sys_burst(owner, amplitude=12000, loud_chunks=1, silent_chunks=0)
-        assert _command(owner, CommandName.NAME, text="justin and tom").ok
+        assert _command(owner, CommandName.NAME, text="jordan and theo").ok
         assert session.session_dir == original_dir and original_dir.exists()
         assert mic.is_durably_closed is False
         assert system.is_durably_closed is False
@@ -99,7 +99,7 @@ async def test_mn_finalize_rename_moves_dir_only_after_durable_close() -> None:
         renamed_dir = session.session_dir
         assert renamed_dir != original_dir, "finalize_rename must have moved the dir"
         assert renamed_dir.exists() and not original_dir.exists()
-        assert renamed_dir.name.endswith("_justin-and-tom")
+        assert renamed_dir.name.endswith("_jordan-and-theo")
         assert session.active_marker_path.exists() and owner.post_processing_pending
         owner.complete_postprocessing()
         assert all(

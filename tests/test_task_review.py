@@ -118,8 +118,8 @@ def test_prompt_for_task_review_persists_selection_and_additions(
     responses = iter(
         [
             "e",
-            '2 is verify "combo check" contact info with veterans@marymount.edu',
-            "add Follow up with admissions after benefits review",
+            '2 is verify "combo check" contact info with help@example.edu',
+            "add Follow up with the front desk after schedule review",
             "",
             "a",
         ]
@@ -130,8 +130,8 @@ def test_prompt_for_task_review_persists_selection_and_additions(
         "scarecrow.task_review._refine_tasks_with_feedback",
         return_value=[
             {
-                "text": "Follow up with admissions after benefits review",
-                "normalized": "follow up with admissions after benefits review",
+                "text": "Follow up with the front desk after schedule review",
+                "normalized": "follow up with the front desk after schedule review",
                 "sources": ["reviewed"],
             },
             {
@@ -140,10 +140,8 @@ def test_prompt_for_task_review_persists_selection_and_additions(
                 "sources": ["reviewed"],
             },
             {
-                "text": 'verify "combo check" contact info with veterans@marymount.edu',
-                "normalized": (
-                    "verify combo check contact info with veterans marymount edu"
-                ),
+                "text": 'verify "combo check" contact info with help@example.edu',
+                "normalized": ("verify combo check contact info with help example edu"),
                 "sources": ["reviewed"],
             },
         ],
@@ -156,22 +154,20 @@ def test_prompt_for_task_review_persists_selection_and_additions(
         )
 
     assert selected == [
-        "Follow up with admissions after benefits review",
+        "Follow up with the front desk after schedule review",
         "Send recap",
-        'verify "combo check" contact info with veterans@marymount.edu',
+        'verify "combo check" contact info with help@example.edu',
     ]
     assert rewritten is True
     assert load_reviewed_tasks(tmp_path) == [
-        "Follow up with admissions after benefits review",
+        "Follow up with the front desk after schedule review",
         "Send recap",
-        'verify "combo check" contact info with veterans@marymount.edu',
+        'verify "combo check" contact info with help@example.edu',
     ]
     content = summary.read_text(encoding="utf-8")
     assert "- [ ] Send recap" in content
-    assert "- [ ] Follow up with admissions after benefits review" in content
-    assert (
-        '- [ ] verify "combo check" contact info with veterans@marymount.edu' in content
-    )
+    assert "- [ ] Follow up with the front desk after schedule review" in content
+    assert '- [ ] verify "combo check" contact info with help@example.edu' in content
     assert "Review contract" not in content
 
 

@@ -253,7 +253,7 @@ def test_missing_or_ambiguous_profile_cannot_claim_default(tmp_path) -> None:
 
 
 def test_clearly_leading_possible_match_names_an_established_voice(tmp_path):
-    leading = [Match("Rey", 0.63, "low"), Match("Justin", 0.51, "none")]
+    leading = [Match("Rey", 0.63, "low"), Match("Jordan", 0.51, "none")]
     assert _library_name(tmp_path, leading, [], source="sys") == "Rey"
     # One first-sight embedding still needs a high-tier match.
     assert _library_name(tmp_path, leading, [], source="sys", established=False) is None
@@ -263,7 +263,7 @@ def test_clearly_leading_possible_match_names_an_established_voice(tmp_path):
 
 
 def test_close_or_weak_possible_match_stays_unnamed(tmp_path) -> None:
-    close = [Match("Rey", 0.63, "low"), Match("Justin", 0.56, "low")]
+    close = [Match("Rey", 0.63, "low"), Match("Jordan", 0.56, "low")]
     assert _library_name(tmp_path, close, [], source="sys") is None
     weak = [Match("Rey", 0.5, "none")]
     assert _library_name(tmp_path, weak, [], source="sys") is None

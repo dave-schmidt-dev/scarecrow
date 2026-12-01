@@ -37,6 +37,9 @@ reports/
 # Benchmark data and results
 benchmarks/data/
 benchmarks/kv_eval_results/
+# Result reports cite real sessions; keep them local only.
+benchmarks/*.md
+benchmarks/aec_spike/RESULTS.md
 
 # Caches
 .pytest_cache/
@@ -93,3 +96,8 @@ hydra/
 # Local capture intent and atomic store lock/temp files
 .state/
 .build/
+
+# Secrets
+.env
+.env.*
+!.env.example

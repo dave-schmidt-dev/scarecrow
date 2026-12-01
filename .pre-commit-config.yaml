@@ -13,6 +13,12 @@ repos:
         language: system
         pass_filenames: false
         stages: [pre-commit]
+      - id: gitleaks
+        name: gitleaks
+        entry: gitleaks git --pre-commit --staged --redact --no-banner --exit-code 1
+        language: system
+        pass_filenames: false
+        stages: [pre-commit]
       # scripts/setup.py installs a custom non-stashing pre-push launcher for
       # this entry; never install pre-commit's generated pre-push runner.
       - id: native-publication-gate

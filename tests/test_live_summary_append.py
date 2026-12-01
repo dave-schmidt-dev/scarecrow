@@ -204,7 +204,7 @@ def test_ordinary_appends_reuse_active_context_and_names_without_replay(tmp_path
     scheduler._included_entries = {"old"}
     scheduler._pending_lines = [scheduler._all_lines[1]]
     scheduler._annotation_events = [
-        note_event("Interview between AP and Matt Dinniman.", "ctx", "CONTEXT")
+        note_event("Interview between AP and Sam Author.", "ctx", "CONTEXT")
     ]
     scheduler._speaker_ops = [
         {
@@ -236,8 +236,8 @@ def test_ordinary_appends_reuse_active_context_and_names_without_replay(tmp_path
 
     prompts = pass_a_prompts(child)
     assert len(prompts) == 2
-    assert "Interview between AP and Matt Dinniman." in prompts[0]
-    assert "Interview between AP and Matt Dinniman." in prompts[1]
+    assert "Interview between AP and Sam Author." in prompts[0]
+    assert "Interview between AP and Sam Author." in prompts[1]
     assert "'ls:sys': 'Matt'" in prompts[0]
     assert "'ls:mic': 'AP'" not in prompts[0]
     assert "'ls:mic': 'AP'" in prompts[1]

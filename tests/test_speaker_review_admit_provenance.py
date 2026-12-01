@@ -87,7 +87,7 @@ def test_admit_uses_segment_specific_embedding_no_cross_segment_selection(
 
     # Empty library -> no suggestions -> one manual name per (seg, label),
     # in sorted (seg, label) order: (1,00) (1,01) (2,00) (2,01).
-    inp = _ScriptedInput(["Mike", "Alice", "Priya", "Bob"])
+    inp = _ScriptedInput(["Mira", "Alice", "Priya", "Bob"])
     out = _CapturedOutput()
 
     ok = prompt_for_speaker_review(
@@ -98,7 +98,7 @@ def test_admit_uses_segment_specific_embedding_no_cross_segment_selection(
     lib.save()
     reloaded = SpeakerLibrary.load(tmp_path / "known_speakers.json")
     stats = reloaded.stats()["samples_per_speaker"]
-    assert stats.get("Mike", 0) == 1
+    assert stats.get("Mira", 0) == 1
     assert stats.get("Alice", 0) == 1
     assert stats.get("Priya", 0) == 1
     assert stats.get("Bob", 0) == 1
@@ -106,19 +106,19 @@ def test_admit_uses_segment_specific_embedding_no_cross_segment_selection(
     def _cos(a: np.ndarray, b: np.ndarray) -> float:
         return float(np.dot(a / np.linalg.norm(a), b / np.linalg.norm(b)))
 
-    mike_vec = np.array(reloaded._speakers["Mike"][0]["embedding"])
+    mira_vec = np.array(reloaded._speakers["Mira"][0]["embedding"])
     priya_vec = np.array(reloaded._speakers["Priya"][0]["embedding"])
 
-    # Mike (seg1 SPEAKER_00) admitted with the seg1 embedding, not seg2's.
-    assert _cos(mike_vec, vec_00_seg1) > 0.99
-    assert _cos(mike_vec, vec_00_seg2) < 0.99
+    # Mira (seg1 SPEAKER_00) admitted with the seg1 embedding, not seg2's.
+    assert _cos(mira_vec, vec_00_seg1) > 0.99
+    assert _cos(mira_vec, vec_00_seg2) < 0.99
     # Priya (seg2 SPEAKER_00) admitted with the seg2 embedding, not seg1's.
     assert _cos(priya_vec, vec_00_seg2) > 0.99
     assert _cos(priya_vec, vec_00_seg1) < 0.99
 
     # Per-segment provenance keeps the two SPEAKER_00 occurrences distinct.
     seg_prov = json.loads((session_dir / "speakers_segments.json").read_text())
-    assert seg_prov["segments"]["1"]["SPEAKER_00"] == "Mike"
+    assert seg_prov["segments"]["1"]["SPEAKER_00"] == "Mira"
     assert seg_prov["segments"]["2"]["SPEAKER_00"] == "Priya"
 
     # SPEAKER_00 was named differently in each segment -> conflict -> dropped
@@ -220,7 +220,7 @@ def test_admit_gated_by_duration_mapping_still_written(tmp_path: Path) -> None:
         {"type": "transcript", "elapsed": 4, "text": "bye", "source": "sys"},
     ]
 
-    inp = _ScriptedInput(["Mike", "Justin"])
+    inp = _ScriptedInput(["Mira", "Jordan"])
     out = _CapturedOutput()
 
     ok = prompt_for_speaker_review(
@@ -230,7 +230,7 @@ def test_admit_gated_by_duration_mapping_still_written(tmp_path: Path) -> None:
     assert ok is True
     # Mapping written despite gate rejection
     saved = load_speaker_overrides(session_dir)
-    assert saved == {"SPEAKER_00": "Mike", "SPEAKER_01": "Justin"}
+    assert saved == {"SPEAKER_00": "Mira", "SPEAKER_01": "Jordan"}
     # Library still empty (duration gate blocked admission)
     lib.save()
     reloaded = SpeakerLibrary.load(tmp_path / "known_speakers.json")
@@ -274,10 +274,10 @@ def test_embeddings_sidecar_absent_no_crash_position_order(tmp_path: Path) -> No
     session_dir.mkdir()
 
     events = _make_two_cluster_session(session_dir)  # diarization only, no emb sidecar
-    events.append({"type": "note", "tag": "SPEAKERS", "text": "sys:Justin,Mike"})
+    events.append({"type": "note", "tag": "SPEAKERS", "text": "sys:Jordan,Mira"})
 
     lib = _make_library(tmp_path)
-    _admit_sample(lib, "Justin", _make_unit_vec(seed=70))
+    _admit_sample(lib, "Jordan", _make_unit_vec(seed=70))
 
     inp = _ScriptedInput(["", ""])
     out = _CapturedOutput()
@@ -288,4 +288,4 @@ def test_embeddings_sidecar_absent_no_crash_position_order(tmp_path: Path) -> No
 
     assert ok is True
     saved = load_speaker_overrides(session_dir)
-    assert saved == {"SPEAKER_00": "Justin", "SPEAKER_01": "Mike"}
+    assert saved == {"SPEAKER_00": "Jordan", "SPEAKER_01": "Mira"}

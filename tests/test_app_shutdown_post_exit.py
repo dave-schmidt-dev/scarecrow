@@ -72,7 +72,7 @@ async def test_post_exit_cleanup_calls_diarize_session(tmp_path: Path) -> None:
                 "type": "note",
                 "tag": "SPEAKERS",
                 "elapsed": 0,
-                "text": "mic:Dave sys:Mike",
+                "text": "mic:Dave sys:Mira",
             }
         )
         owner._on_batch_transcript("Hello", 5, source="sys")

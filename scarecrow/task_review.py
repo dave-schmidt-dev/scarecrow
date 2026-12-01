@@ -445,7 +445,7 @@ def prompt_for_task_review(
                     "  Describe task corrections, removals, or additions "
                     "in plain text.\n"
                     "  Examples: `drop 3`, `2 is verify combo check contact info`, "
-                    "`add email Marymount after checking benefits`"
+                    "`add email Example University after checking schedule`"
                 ),
             )
             if feedback_lines is None:

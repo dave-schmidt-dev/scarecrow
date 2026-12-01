@@ -62,7 +62,7 @@ final class ScarecrowCaptureSidebarCollapseTests: XCTestCase {
             id: UUID(), command: "task", text: "Send slides", elapsed: 5.0)
         // 5. Annotation at 12.0s: Speakers
         let speakersAnn = ScarecrowMacSavedAnnotation(
-            id: UUID(), command: "speaker", text: "mic:Dave sys:Mike", elapsed: 12.0)
+            id: UUID(), command: "speaker", text: "mic:Dave sys:Mira", elapsed: 12.0)
 
         // Empty flag rendering checks
         XCTAssertEqual(contextEmpty.categoryTag, "[CONTEXT]")
@@ -81,7 +81,7 @@ final class ScarecrowCaptureSidebarCollapseTests: XCTestCase {
         XCTAssertEqual(noteMid.displayBody, "Team aligned")
 
         XCTAssertEqual(speakersAnn.categoryTag, "[SPEAKERS]")
-        XCTAssertEqual(speakersAnn.displayBody, "mic:Dave sys:Mike")
+        XCTAssertEqual(speakersAnn.displayBody, "mic:Dave sys:Mira")
 
         // Non-flag category with empty text does NOT render "Moment flagged"
         let emptyNote = ScarecrowMacSavedAnnotation(

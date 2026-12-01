@@ -47,11 +47,11 @@ def test_rename_session(tmp_path: Path) -> None:
     session = Session(base_dir=tmp_path)
     old_dir = session.session_dir
 
-    session.rename("Huddle with Mike")
+    session.rename("Huddle with Mira")
 
     assert not old_dir.exists()
     assert session.session_dir.exists()
-    assert "huddle-with-mike" in session.session_dir.name
+    assert "huddle-with-mira" in session.session_dir.name
     assert old_dir.name in session.session_dir.name  # timestamp preserved
     session.finalize()
 

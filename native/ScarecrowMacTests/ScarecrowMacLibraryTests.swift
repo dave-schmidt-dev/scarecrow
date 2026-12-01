@@ -301,13 +301,13 @@ extension ScarecrowMacTests {
         let identity = ScarecrowInstallIdentity.make()
         let pair = try ScarecrowNearbyPairRecord.make(
             peerInstallID: identity.installID,
-            peerDisplayName: "Dave’s iPhone",
+            peerDisplayName: "Owner’s iPhone",
             peerPublicIdentity: identity.publicKeyRaw)
         try keychain.savePair(pair)
         defer { try? keychain.removePair(pair.pairID) }
         XCTAssertEqual(try keychain.selectedPair(), pair)
         let model = ScarecrowMacNearbyViewModel(keychain: keychain)
-        XCTAssertEqual(model.peerDisplayName, "Dave’s iPhone")
+        XCTAssertEqual(model.peerDisplayName, "Owner’s iPhone")
         XCTAssertEqual(model.peerInstallID, identity.installID)
     }
 

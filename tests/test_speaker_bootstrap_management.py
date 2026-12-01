@@ -47,7 +47,7 @@ class TestManagementVerbs:
         """Library with 2 speakers shows correct counts and threshold values."""
         import scarecrow.speaker_bootstrap as sb
 
-        _seed_library(tmp_path, {"Mike": 3, "Alice": 1})
+        _seed_library(tmp_path, {"Mira": 3, "Alice": 1})
 
         original_rdir = sb._cfg.DEFAULT_RECORDINGS_DIR
         sb._cfg.DEFAULT_RECORDINGS_DIR = tmp_path
@@ -58,7 +58,7 @@ class TestManagementVerbs:
 
         assert code == 0
         out = capsys.readouterr().out
-        assert "Mike" in out
+        assert "Mira" in out
         assert "Alice" in out
         assert "3" in out
         assert "1" in out
@@ -76,7 +76,7 @@ class TestManagementVerbs:
         """--json prints library.stats() as valid JSON."""
         import scarecrow.speaker_bootstrap as sb
 
-        _seed_library(tmp_path, {"Mike": 2, "Justin": 3})
+        _seed_library(tmp_path, {"Mira": 2, "Jordan": 3})
 
         original_rdir = sb._cfg.DEFAULT_RECORDINGS_DIR
         sb._cfg.DEFAULT_RECORDINGS_DIR = tmp_path
@@ -89,32 +89,32 @@ class TestManagementVerbs:
         out = capsys.readouterr().out
         parsed = json.loads(out)
         assert parsed["total_speakers"] == 2
-        assert parsed["samples_per_speaker"]["Mike"] == 2
-        assert parsed["samples_per_speaker"]["Justin"] == 3
+        assert parsed["samples_per_speaker"]["Mira"] == 2
+        assert parsed["samples_per_speaker"]["Jordan"] == 3
         assert "T_high" in parsed["thresholds"]
 
     # ------------------------------------------------------------------ #
-    # show — 4. show Mike (2 samples) → table with sample_ids, session    #
+    # show — 4. show Mira (2 samples) → table with sample_ids, session    #
     # ------------------------------------------------------------------ #
 
     def test_show_existing_speaker(
         self, tmp_path: Path, capsys: pytest.CaptureFixture
     ) -> None:
-        """show Mike with 2 samples → table rows with sample_id, session, date."""
+        """show Mira with 2 samples → table rows with sample_id, session, date."""
         import scarecrow.speaker_bootstrap as sb
 
-        _seed_library(tmp_path, {"Mike": 2})
+        _seed_library(tmp_path, {"Mira": 2})
 
         original_rdir = sb._cfg.DEFAULT_RECORDINGS_DIR
         sb._cfg.DEFAULT_RECORDINGS_DIR = tmp_path
         try:
-            code = sb._cmd_show(["Mike"])
+            code = sb._cmd_show(["Mira"])
         finally:
             sb._cfg.DEFAULT_RECORDINGS_DIR = original_rdir
 
         assert code == 0
         out = capsys.readouterr().out
-        assert "Mike" in out
+        assert "Mira" in out
         # Both sample rows printed (indexed [1] and [2])
         assert "[1]" in out
         assert "[2]" in out
@@ -132,7 +132,7 @@ class TestManagementVerbs:
         """Unknown name → exit 1 with 'no samples' message."""
         import scarecrow.speaker_bootstrap as sb
 
-        _seed_library(tmp_path, {"Mike": 1})
+        _seed_library(tmp_path, {"Mira": 1})
 
         original_rdir = sb._cfg.DEFAULT_RECORDINGS_DIR
         sb._cfg.DEFAULT_RECORDINGS_DIR = tmp_path
@@ -146,21 +146,21 @@ class TestManagementVerbs:
         assert "no samples" in out.lower()
 
     # ------------------------------------------------------------------ #
-    # show — 6. show Mike --json → valid JSON list with expected keys      #
+    # show — 6. show Mira --json → valid JSON list with expected keys      #
     # ------------------------------------------------------------------ #
 
     def test_show_json_mode(
         self, tmp_path: Path, capsys: pytest.CaptureFixture
     ) -> None:
-        """show Mike --json → JSON list of 2 samples with required keys."""
+        """show Mira --json → JSON list of 2 samples with required keys."""
         import scarecrow.speaker_bootstrap as sb
 
-        _seed_library(tmp_path, {"Mike": 2})
+        _seed_library(tmp_path, {"Mira": 2})
 
         original_rdir = sb._cfg.DEFAULT_RECORDINGS_DIR
         sb._cfg.DEFAULT_RECORDINGS_DIR = tmp_path
         try:
-            code = sb._cmd_show(["Mike", "--json"])
+            code = sb._cmd_show(["Mira", "--json"])
         finally:
             sb._cfg.DEFAULT_RECORDINGS_DIR = original_rdir
 
@@ -179,32 +179,32 @@ class TestManagementVerbs:
             assert "duration_s" in meta
 
     # ------------------------------------------------------------------ #
-    # prune — 7. prune Mike --yes → all samples removed, no Mike key      #
+    # prune — 7. prune Mira --yes → all samples removed, no Mira key      #
     # ------------------------------------------------------------------ #
 
     def test_prune_all_yes(self, tmp_path: Path, capsys: pytest.CaptureFixture) -> None:
-        """prune Mike --yes removes all Mike samples; library file updated."""
+        """prune Mira --yes removes all Mira samples; library file updated."""
         import scarecrow.speaker_bootstrap as sb
 
-        _seed_library(tmp_path, {"Mike": 2, "Alice": 1})
+        _seed_library(tmp_path, {"Mira": 2, "Alice": 1})
         library_path = tmp_path / "known_speakers.json"
 
         original_rdir = sb._cfg.DEFAULT_RECORDINGS_DIR
         sb._cfg.DEFAULT_RECORDINGS_DIR = tmp_path
         try:
-            code = sb._cmd_prune(["Mike", "--yes"])
+            code = sb._cmd_prune(["Mira", "--yes"])
         finally:
             sb._cfg.DEFAULT_RECORDINGS_DIR = original_rdir
 
         assert code == 0
         data = json.loads(library_path.read_text(encoding="utf-8"))
-        assert "Mike" not in data["speakers"]
+        assert "Mira" not in data["speakers"]
         assert "Alice" in data["speakers"]
         out = capsys.readouterr().out
         assert "removed" in out.lower()
 
     # ------------------------------------------------------------------ #
-    # prune — 8. prune Mike then type 'n' → library unchanged             #
+    # prune — 8. prune Mira then type 'n' → library unchanged             #
     # ------------------------------------------------------------------ #
 
     def test_prune_cancelled(
@@ -213,7 +213,7 @@ class TestManagementVerbs:
         """User types 'n' at confirmation → library unchanged."""
         import scarecrow.speaker_bootstrap as sb
 
-        _seed_library(tmp_path, {"Mike": 2})
+        _seed_library(tmp_path, {"Mira": 2})
         library_path = tmp_path / "known_speakers.json"
         before = json.loads(library_path.read_text(encoding="utf-8"))
 
@@ -222,7 +222,7 @@ class TestManagementVerbs:
         original_rdir = sb._cfg.DEFAULT_RECORDINGS_DIR
         sb._cfg.DEFAULT_RECORDINGS_DIR = tmp_path
         try:
-            code = sb._cmd_prune(["Mike"])
+            code = sb._cmd_prune(["Mira"])
         finally:
             sb._cfg.DEFAULT_RECORDINGS_DIR = original_rdir
 
@@ -242,7 +242,7 @@ class TestManagementVerbs:
         as a decline and return cleanly instead of crashing."""
         import scarecrow.speaker_bootstrap as sb
 
-        _seed_library(tmp_path, {"Mike": 2})
+        _seed_library(tmp_path, {"Mira": 2})
         library_path = tmp_path / "known_speakers.json"
         before = json.loads(library_path.read_text(encoding="utf-8"))
 
@@ -254,7 +254,7 @@ class TestManagementVerbs:
         original_rdir = sb._cfg.DEFAULT_RECORDINGS_DIR
         sb._cfg.DEFAULT_RECORDINGS_DIR = tmp_path
         try:
-            code = sb._cmd_prune(["Mike"])
+            code = sb._cmd_prune(["Mira"])
         finally:
             sb._cfg.DEFAULT_RECORDINGS_DIR = original_rdir
 
@@ -263,7 +263,7 @@ class TestManagementVerbs:
         assert after["speakers"] == before["speakers"]
 
     # ------------------------------------------------------------------ #
-    # prune — 9. prune Mike --sample <real_id> --yes → only that removed  #
+    # prune — 9. prune Mira --sample <real_id> --yes → only that removed  #
     # ------------------------------------------------------------------ #
 
     def test_prune_single_sample(
@@ -272,28 +272,28 @@ class TestManagementVerbs:
         """prune --sample <id> --yes removes only that sample; others intact."""
         import scarecrow.speaker_bootstrap as sb
 
-        _seed_library(tmp_path, {"Mike": 2})
+        _seed_library(tmp_path, {"Mira": 2})
         library_path = tmp_path / "known_speakers.json"
         data = json.loads(library_path.read_text(encoding="utf-8"))
-        samples_before = data["speakers"]["Mike"]
+        samples_before = data["speakers"]["Mira"]
         assert len(samples_before) == 2
         target_id = samples_before[0]["sample_id"]
 
         original_rdir = sb._cfg.DEFAULT_RECORDINGS_DIR
         sb._cfg.DEFAULT_RECORDINGS_DIR = tmp_path
         try:
-            code = sb._cmd_prune(["Mike", "--sample", target_id, "--yes"])
+            code = sb._cmd_prune(["Mira", "--sample", target_id, "--yes"])
         finally:
             sb._cfg.DEFAULT_RECORDINGS_DIR = original_rdir
 
         assert code == 0
         data_after = json.loads(library_path.read_text(encoding="utf-8"))
-        remaining = data_after["speakers"]["Mike"]
+        remaining = data_after["speakers"]["Mira"]
         assert len(remaining) == 1
         assert remaining[0]["sample_id"] != target_id
 
     # ------------------------------------------------------------------ #
-    # prune — 10. prune Mike --sample fakeid --yes → exit 1, unchanged    #
+    # prune — 10. prune Mira --sample fakeid --yes → exit 1, unchanged    #
     # ------------------------------------------------------------------ #
 
     def test_prune_unknown_sample_id(
@@ -302,14 +302,14 @@ class TestManagementVerbs:
         """prune --sample <nonexistent-id> → exit 1 with 'not found'; unchanged."""
         import scarecrow.speaker_bootstrap as sb
 
-        _seed_library(tmp_path, {"Mike": 1})
+        _seed_library(tmp_path, {"Mira": 1})
         library_path = tmp_path / "known_speakers.json"
         before = json.loads(library_path.read_text(encoding="utf-8"))
 
         original_rdir = sb._cfg.DEFAULT_RECORDINGS_DIR
         sb._cfg.DEFAULT_RECORDINGS_DIR = tmp_path
         try:
-            code = sb._cmd_prune(["Mike", "--sample", "deadbeef" * 5, "--yes"])
+            code = sb._cmd_prune(["Mira", "--sample", "deadbeef" * 5, "--yes"])
         finally:
             sb._cfg.DEFAULT_RECORDINGS_DIR = original_rdir
 
@@ -331,7 +331,7 @@ class TestManagementVerbs:
 
         session_dir = tmp_path / "2026-05-01_10-00-00"
         session_dir.mkdir()
-        _write_rebuild_fixture(session_dir, "Mike", n_clusters=2, duration_s=10.0)
+        _write_rebuild_fixture(session_dir, "Mira", n_clusters=2, duration_s=10.0)
 
         original_rdir = sb._cfg.DEFAULT_RECORDINGS_DIR
         sb._cfg.DEFAULT_RECORDINGS_DIR = tmp_path
@@ -344,10 +344,10 @@ class TestManagementVerbs:
         library_path = tmp_path / "known_speakers.json"
         assert library_path.exists()
         data = json.loads(library_path.read_text(encoding="utf-8"))
-        assert "Mike" in data["speakers"]
+        assert "Mira" in data["speakers"]
         # At most 2 samples (may be fewer if gates reject)
-        assert len(data["speakers"]["Mike"]) <= 2
-        assert len(data["speakers"]["Mike"]) >= 1
+        assert len(data["speakers"]["Mira"]) <= 2
+        assert len(data["speakers"]["Mira"]) >= 1
 
         out = capsys.readouterr().out
         assert "rebuilt" in out.lower()
@@ -372,7 +372,7 @@ class TestManagementVerbs:
 
         session = tmp_path / "2026-05-10_10-00-00"
         session.mkdir()
-        _write_rebuild_fixture(session, "Mike", n_clusters=1, duration_s=6.0)
+        _write_rebuild_fixture(session, "Mira", n_clusters=1, duration_s=6.0)
         diar_path = session / "diarization_sys.json"
         if segments is None:
             diar_path.unlink()
@@ -401,25 +401,25 @@ class TestManagementVerbs:
         import scarecrow.speaker_bootstrap as sb
         from scarecrow.speaker_library import _make_sample_id
 
-        library = _seed_library(tmp_path, {"Mike": 1 if history == "short" else 10})
+        library = _seed_library(tmp_path, {"Mira": 1 if history == "short" else 10})
         if history == "short":
-            library._speakers["Mike"][0]["meta"]["duration_s"] = 6.0
+            library._speakers["Mira"][0]["meta"]["duration_s"] = 6.0
         else:
-            extra = copy.deepcopy(library._speakers["Mike"][0])
+            extra = copy.deepcopy(library._speakers["Mira"][0])
             session_name = "2026-01-11_10-00-00"
             extra["meta"]["session"] = session_name
             extra["meta"]["date"] = "2026-01-11"
             extra["sample_id"] = _make_sample_id(
-                "Mike", session_name, np.asarray(extra["embedding"])
+                "Mira", session_name, np.asarray(extra["embedding"])
             )
-            library._speakers["Mike"].append(extra)
+            library._speakers["Mira"].append(extra)
         library.save()
         library_path = tmp_path / "known_speakers.json"
         before = library_path.read_bytes()
 
         session = tmp_path / "2026-05-11_10-00-00"
         session.mkdir()
-        _write_rebuild_fixture(session, "Mike", n_clusters=1, duration_s=10.0)
+        _write_rebuild_fixture(session, "Mira", n_clusters=1, duration_s=10.0)
 
         code = sb._cmd_rebuild(["--recordings-dir", str(tmp_path)])
 
@@ -435,7 +435,7 @@ class TestManagementVerbs:
         for index in range(11):
             session = tmp_path / f"2026-05-{index + 1:02d}_10-00-00"
             session.mkdir()
-            _write_rebuild_fixture(session, "Mike", n_clusters=1, duration_s=10.0)
+            _write_rebuild_fixture(session, "Mira", n_clusters=1, duration_s=10.0)
 
         code = sb._cmd_rebuild(["--recordings-dir", str(tmp_path)])
 

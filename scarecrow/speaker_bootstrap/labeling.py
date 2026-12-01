@@ -195,7 +195,7 @@ def label_session(
     def _name_from_suggestion(sugg: str) -> str:
         """Extract speaker name from a formatted suggestion string."""
         if sugg.startswith("looks like "):
-            # "looks like Mike (0.78)" → "Mike"
+            # "looks like Mira (0.78)" → "Mira"
             rest = sugg[len("looks like ") :]
             paren = rest.rfind(" (")
             return rest[:paren] if paren != -1 else rest

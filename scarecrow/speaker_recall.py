@@ -1,14 +1,14 @@
 """Recall speaker hints from prior same-class sessions.
 
 When the user types a bare ``/sp`` with no arguments in a recurring class
-session (e.g. ITN260), this module looks up the most recent prior session
+session (e.g. CS260), this module looks up the most recent prior session
 sharing the same class tag, reconstructs a speaker-hint string, and returns
 it so the app can prefill the note input.
 
 **Tag matching:** session directories are named
 ``YYYY-MM-DD_HH-MM-SS[_slug]``.  The slug is set via ``/mn``/``/meeting``.
 The *class tag* is the text of the slug before its first ``-``.  For
-example slug ``itn260-week3`` → tag ``itn260``.  Only sessions whose slug's
+example slug ``cs260-week3`` → tag ``cs260``.  Only sessions whose slug's
 leading segment exactly matches the current tag are considered, and the
 current session itself is excluded.
 
@@ -78,8 +78,8 @@ def _extract_tag(session_dir: Path) -> str | None:
         name has no slug (i.e. no underscore after the timestamp prefix).
 
     Examples:
-        ``2026-01-15_10-00-00_itn260-week3`` → ``"itn260"``
-        ``2026-01-15_10-00-00_itn260``       → ``"itn260"``
+        ``2026-01-15_10-00-00_cs260-week3`` → ``"cs260"``
+        ``2026-01-15_10-00-00_cs260``       → ``"cs260"``
         ``2026-01-15_10-00-00``              → ``None``
     """
     name = session_dir.name

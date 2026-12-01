@@ -158,7 +158,7 @@ def test_pass_a_prompt_uses_context_and_fold_names_but_not_tasks(tmp_path):
     append_event(directory, note_event("SECRET_TASK_BODY"))
     append_event(
         directory,
-        note_event("Interview between AP and Matt Dinniman.", "context", tag="CONTEXT"),
+        note_event("Interview between AP and Sam Author.", "context", tag="CONTEXT"),
     )
     append_event(directory, transcript_event(words(75)))
     append_event(directory, transcript_event("a short reply", source="sys"))
@@ -173,7 +173,7 @@ def test_pass_a_prompt_uses_context_and_fold_names_but_not_tasks(tmp_path):
         prompts = pass_a_prompts(child)
         assert prompts
         assert "SECRET_TASK_BODY" not in prompts[0]
-        assert "Interview between AP and Matt Dinniman." in prompts[0]
+        assert "Interview between AP and Sam Author." in prompts[0]
         assert "Alice" in prompts[0]
         assert "Matt" in prompts[0]
         assert "[S:ls:mic]" in prompts[0]
@@ -300,7 +300,7 @@ def test_context_rebase_rewrites_history_with_renameable_ids_and_keeps_task_over
         speaker_label("ls:sys", "Matt", "label-matt"),
     ]
     scheduler._annotation_events = [
-        note_event("Interview between AP and Matt Dinniman.", "ctx", "CONTEXT"),
+        note_event("Interview between AP and Sam Author.", "ctx", "CONTEXT"),
         note_event("Send the follow-up.", "task", "TASK"),
     ]
     original_included = set(scheduler._included_entries)
@@ -308,7 +308,7 @@ def test_context_rebase_rewrites_history_with_renameable_ids_and_keeps_task_over
     scheduler._update_display(scheduler._generation)
 
     assert child.prompts[0][0] == CONTEXT_REBASE_SYSTEM
-    assert "Interview between AP and Matt Dinniman." in child.prompts[0][1]
+    assert "Interview between AP and Sam Author." in child.prompts[0][1]
     assert "How was the convention?" in child.prompts[0][1]
     assert "I met the organizers." in child.prompts[0][1]
     assert "point-1" in child.prompts[0][1]

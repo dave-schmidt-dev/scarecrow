@@ -39,16 +39,16 @@ def test_speaker_recall_returns_prior_same_tag_hint(tmp_path) -> None:
 
     root = tmp_path / "recordings"
     root.mkdir()
-    prior = root / "2026-01-08_10-00-00_itn260-week3"
+    prior = root / "2026-01-08_10-00-00_cs260-week3"
     prior.mkdir()
     save_speaker_overrides(prior, {"SPEAKER_00": "Dr. Smith", "SPEAKER_01": "Jane"})
 
     _owner, runtime = _recall_owner(root)
     started = runtime.dispatch(
-        command("start", session_name="2026-01-15_10-00-00_itn260-week4")
+        command("start", session_name="2026-01-15_10-00-00_cs260-week4")
     )
     assert started.ok
-    assert started.payload["result"] == str(root / "2026-01-15_10-00-00_itn260-week4")
+    assert started.payload["result"] == str(root / "2026-01-15_10-00-00_cs260-week4")
 
     recalled = runtime.dispatch(command("speaker_recall", "recall-1"))
 
@@ -56,7 +56,7 @@ def test_speaker_recall_returns_prior_same_tag_hint(tmp_path) -> None:
     # The leading "/sp " prefix is stripped so a native editor receives names.
     assert recalled.payload == {
         "hint": 'sys:"Dr. Smith",Jane',
-        "prior_session": "2026-01-08_10-00-00_itn260-week3",
+        "prior_session": "2026-01-08_10-00-00_cs260-week3",
     }
 
     # Recall is equally available while paused.
@@ -77,7 +77,7 @@ def test_speaker_recall_without_a_matching_prior_session_is_null(tmp_path) -> No
 
     _owner, runtime = _recall_owner(root)
     assert runtime.dispatch(
-        command("start", session_name="2026-01-15_10-00-00_itn260-week4")
+        command("start", session_name="2026-01-15_10-00-00_cs260-week4")
     ).ok
 
     recalled = runtime.dispatch(command("speaker_recall", "recall-miss"))
@@ -97,7 +97,7 @@ def test_speaker_recall_falls_back_to_raw_note_when_speakers_json_is_malformed(
     """
     root = tmp_path / "recordings"
     root.mkdir()
-    prior = root / "2026-01-08_10-00-00_itn260-week3"
+    prior = root / "2026-01-08_10-00-00_cs260-week3"
     prior.mkdir()
     (prior / "speakers.json").write_text("{not valid json", encoding="utf-8")
     (prior / "transcript.jsonl").write_text(
@@ -110,7 +110,7 @@ def test_speaker_recall_falls_back_to_raw_note_when_speakers_json_is_malformed(
 
     _owner, runtime = _recall_owner(root)
     assert runtime.dispatch(
-        command("start", session_name="2026-01-15_10-00-00_itn260-week4")
+        command("start", session_name="2026-01-15_10-00-00_cs260-week4")
     ).ok
 
     recalled = runtime.dispatch(command("speaker_recall", "recall-malformed"))
@@ -118,7 +118,7 @@ def test_speaker_recall_falls_back_to_raw_note_when_speakers_json_is_malformed(
     assert recalled.ok
     assert recalled.payload == {
         "hint": 'mic:Dave sys:"Dr. Smith"',
-        "prior_session": "2026-01-08_10-00-00_itn260-week3",
+        "prior_session": "2026-01-08_10-00-00_cs260-week3",
     }
 
 

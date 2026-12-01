@@ -331,10 +331,10 @@ final class ScarecrowBridgeClientTests: XCTestCase {
 
     func testSpeakerRecallResponsePopulatesRecalledHintAndPriorSession() throws {
         let event = try XCTUnwrap(ScarecrowBridgeFrameParser.parse(Data(
-            #"{"type":"response","ok":true,"state":"recording","payload":{"hint":"sys:\"Dr. Smith\",Jane","prior_session":"2026-01-08_10-00-00_itn260-week3"}}"#.utf8)))
+            #"{"type":"response","ok":true,"state":"recording","payload":{"hint":"sys:\"Dr. Smith\",Jane","prior_session":"2026-01-08_10-00-00_cs260-week3"}}"#.utf8)))
         XCTAssertEqual(event.name, "speaker_recall")
         XCTAssertEqual(event.recallHint, "sys:\"Dr. Smith\",Jane")
-        XCTAssertEqual(event.recallPriorSession, "2026-01-08_10-00-00_itn260-week3")
+        XCTAssertEqual(event.recallPriorSession, "2026-01-08_10-00-00_cs260-week3")
         XCTAssertEqual(event.success, true)
     }
 
@@ -465,12 +465,12 @@ final class ScarecrowBridgeClientTests: XCTestCase {
 
     func testSpeakerDecisionRequestWithSuggestionAndPrefillParses() throws {
         let event = try XCTUnwrap(ScarecrowBridgeFrameParser.parse(Data(
-            #"{"type":"event","event":"decision_request","state":"processing","payload":{"request_id":"d1","kind":"speaker","prompt":"Name speaker","options":[],"context":{"suggestion":{"name":"Mike","confidence":"looks like","score":0.9412},"prefill":"Justin"}}}"#.utf8)))
+            #"{"type":"event","event":"decision_request","state":"processing","payload":{"request_id":"d1","kind":"speaker","prompt":"Name speaker","options":[],"context":{"suggestion":{"name":"Mira","confidence":"looks like","score":0.9412},"prefill":"Jordan"}}}"#.utf8)))
         XCTAssertEqual(event.decision?.id, "d1")
         XCTAssertEqual(event.decision?.kind, "speaker")
-        XCTAssertEqual(event.decision?.prefill, "Justin")
-        XCTAssertEqual(event.decision?.suggestion, .init(name: "Mike", confidence: "looks like", score: 0.9412))
-        XCTAssertEqual(event.decision?.suggestion?.displayLabel, "Looks like Mike (0.94)")
+        XCTAssertEqual(event.decision?.prefill, "Jordan")
+        XCTAssertEqual(event.decision?.suggestion, .init(name: "Mira", confidence: "looks like", score: 0.9412))
+        XCTAssertEqual(event.decision?.suggestion?.displayLabel, "Looks like Mira (0.94)")
 
         let possiblyEvent = try XCTUnwrap(ScarecrowBridgeFrameParser.parse(Data(
             #"{"type":"event","event":"decision_request","state":"processing","payload":{"request_id":"d2","kind":"speaker","prompt":"Name speaker","options":[],"context":{"suggestion":{"name":"Sarah","confidence":"possibly","score":0.72},"prefill":null}}}"#.utf8)))

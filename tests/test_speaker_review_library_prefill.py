@@ -34,15 +34,15 @@ def test_library_prefill_high_confidence(tmp_path: Path) -> None:
     session_dir.mkdir()
 
     # Build a speaker-00 embedding
-    mike_vec = _make_unit_vec(seed=42)
+    mira_vec = _make_unit_vec(seed=42)
 
-    # Create library with one Mike sample at high similarity
+    # Create library with one Mira sample at high similarity
     lib = _make_library(lib_dir)
-    _admit_sample(lib, "Mike", mike_vec, session="2026-01-01_00-00-00", duration_s=10.0)
+    _admit_sample(lib, "Mira", mira_vec, session="2026-01-01_00-00-00", duration_s=10.0)
     lib.save()
 
-    # Session: SPEAKER_00 embedding very close to mike_vec (same vector → sim=1.0)
-    close_vec = mike_vec.copy()
+    # Session: SPEAKER_00 embedding very close to mira_vec (same vector → sim=1.0)
+    close_vec = mira_vec.copy()
     events = _make_session_with_emb(
         session_dir,
         labels=["SPEAKER_00"],
@@ -66,13 +66,13 @@ def test_library_prefill_high_confidence(tmp_path: Path) -> None:
     )
 
     assert ok is True
-    assert load_speaker_overrides(session_dir) == {"SPEAKER_00": "Mike"}
-    # Prompt should show "looks like Mike"
-    assert any("looks like Mike" in p for p in inp.prompts)
-    # After accept, library should have 2 Mike samples
+    assert load_speaker_overrides(session_dir) == {"SPEAKER_00": "Mira"}
+    # Prompt should show "looks like Mira"
+    assert any("looks like Mira" in p for p in inp.prompts)
+    # After accept, library should have 2 Mira samples
     fresh_lib.save()
     reloaded = SpeakerLibrary.load(lib_dir / "known_speakers.json")
-    assert reloaded.stats()["samples_per_speaker"].get("Mike", 0) == 2
+    assert reloaded.stats()["samples_per_speaker"].get("Mira", 0) == 2
 
 
 def test_library_prefill_low_confidence(tmp_path: Path) -> None:
@@ -86,7 +86,7 @@ def test_library_prefill_low_confidence(tmp_path: Path) -> None:
     ref_vec = _make_unit_vec(seed=10)
     lib = _make_library(lib_dir)
     _admit_sample(
-        lib, "Justin", ref_vec, session="2026-01-01_00-00-00", duration_s=10.0
+        lib, "Jordan", ref_vec, session="2026-01-01_00-00-00", duration_s=10.0
     )
     lib.save()
 
@@ -119,7 +119,7 @@ def test_library_prefill_low_confidence(tmp_path: Path) -> None:
     t_low, t_high = 0.40, actual_score + 0.05
     fresh_lib.set_thresholds(t_high, t_low)
 
-    inp = _ScriptedInput(["Justin"])  # type manually to avoid accepting a "possibly"
+    inp = _ScriptedInput(["Jordan"])  # type manually to avoid accepting a "possibly"
     out = _CapturedOutput()
 
     prompt_for_speaker_review(
@@ -132,7 +132,7 @@ def test_library_prefill_low_confidence(tmp_path: Path) -> None:
     )
 
     output_text = " ".join(inp.prompts)
-    assert "possibly Justin" in output_text
+    assert "possibly Jordan" in output_text
 
 
 def test_no_library_match_falls_back_to_position_order(tmp_path: Path) -> None:
@@ -141,7 +141,7 @@ def test_no_library_match_falls_back_to_position_order(tmp_path: Path) -> None:
     session_dir.mkdir()
 
     events = _make_two_cluster_session(session_dir)
-    events.append({"type": "note", "tag": "SPEAKERS", "text": "sys:Justin,Mike"})
+    events.append({"type": "note", "tag": "SPEAKERS", "text": "sys:Jordan,Mira"})
 
     # Empty library (no matches possible)
     lib = _make_library(tmp_path)
@@ -155,9 +155,9 @@ def test_no_library_match_falls_back_to_position_order(tmp_path: Path) -> None:
 
     assert ok is True
     saved = load_speaker_overrides(session_dir)
-    assert saved == {"SPEAKER_00": "Justin", "SPEAKER_01": "Mike"}
-    assert any("[Justin]" in p for p in inp.prompts)
-    assert any("[Mike]" in p for p in inp.prompts)
+    assert saved == {"SPEAKER_00": "Jordan", "SPEAKER_01": "Mira"}
+    assert any("[Jordan]" in p for p in inp.prompts)
+    assert any("[Mira]" in p for p in inp.prompts)
 
 
 def test_library_absent_file_no_crash(tmp_path: Path) -> None:
@@ -166,7 +166,7 @@ def test_library_absent_file_no_crash(tmp_path: Path) -> None:
     session_dir.mkdir()
 
     events = _make_two_cluster_session(session_dir)
-    events.append({"type": "note", "tag": "SPEAKERS", "text": "sys:Justin,Mike"})
+    events.append({"type": "note", "tag": "SPEAKERS", "text": "sys:Jordan,Mira"})
 
     inp = _ScriptedInput(["", ""])
     out = _CapturedOutput()
@@ -180,7 +180,7 @@ def test_library_absent_file_no_crash(tmp_path: Path) -> None:
 
     assert ok is True
     saved = load_speaker_overrides(session_dir)
-    assert saved == {"SPEAKER_00": "Justin", "SPEAKER_01": "Mike"}
+    assert saved == {"SPEAKER_00": "Jordan", "SPEAKER_01": "Mira"}
 
 
 def test_library_model_mismatch_warns_and_skips_admit(tmp_path: Path) -> None:
@@ -287,14 +287,14 @@ def test_prefill_high_confidence_suggestion_format(tmp_path: Path) -> None:
     session_dir = tmp_path / "2026-05-01_20-00-00"
     session_dir.mkdir()
 
-    mike_vec = _make_unit_vec(seed=90)
+    mira_vec = _make_unit_vec(seed=90)
 
     lib = _make_library(lib_dir)
-    _admit_sample(lib, "Mike", mike_vec, session="2026-01-01_00-00-00", duration_s=10.0)
+    _admit_sample(lib, "Mira", mira_vec, session="2026-01-01_00-00-00", duration_s=10.0)
     lib.save()
 
     # Very similar embedding for high confidence
-    similar_vec = mike_vec + 0.01 * _make_unit_vec(seed=91)
+    similar_vec = mira_vec + 0.01 * _make_unit_vec(seed=91)
     similar_vec /= np.linalg.norm(similar_vec)
 
     events = _make_session_with_emb(
@@ -306,7 +306,7 @@ def test_prefill_high_confidence_suggestion_format(tmp_path: Path) -> None:
 
     fresh_lib = SpeakerLibrary.load(lib_dir / "known_speakers.json")
 
-    inp = _ScriptedInput(["Mike"])  # type manually (not pressing Enter)
+    inp = _ScriptedInput(["Mira"])  # type manually (not pressing Enter)
     out = _CapturedOutput()
 
     prompt_for_speaker_review(
@@ -321,8 +321,8 @@ def test_prefill_high_confidence_suggestion_format(tmp_path: Path) -> None:
     import re
 
     prompt_text = " ".join(inp.prompts)
-    # Should have format: "looks like Mike (N.NN)" with two decimal places
-    assert "looks like Mike" in prompt_text
-    assert re.search(r"looks like Mike \(\d+\.\d{2}\)", prompt_text), (
+    # Should have format: "looks like Mira (N.NN)" with two decimal places
+    assert "looks like Mira" in prompt_text
+    assert re.search(r"looks like Mira \(\d+\.\d{2}\)", prompt_text), (
         f"Format mismatch: {prompt_text!r}"
     )

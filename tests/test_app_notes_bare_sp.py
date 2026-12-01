@@ -15,7 +15,7 @@ def _command(owner, name, **payload):
 
 
 def _prior(base, *, mappings=None):
-    prior = base / "2026-01-14_10-00-00_itn260-week1"
+    prior = base / "2026-01-14_10-00-00_cs260-week1"
     prior.mkdir()
     events = [
         {
@@ -46,7 +46,7 @@ async def test_bare_sp_with_match_prefills_input_and_does_not_write_note(
     async with native_pipeline(
         with_runtime=True,
         recordings_dir=tmp_path,
-        session_name="2026-01-15_10-00-00_itn260-week2",
+        session_name="2026-01-15_10-00-00_cs260-week2",
     ) as owner:
         session = owner.session
         before = session.transcript_path.read_bytes()
@@ -70,7 +70,7 @@ async def test_bare_sp_no_match_clears_input_and_does_not_prefill(
     async with native_pipeline(
         with_runtime=True,
         recordings_dir=tmp_path,
-        session_name="2026-01-15_10-00-00_itn260-week1",
+        session_name="2026-01-15_10-00-00_cs260-week1",
     ) as owner:
         before = owner.session.transcript_path.read_bytes()
         response = _command(owner, CommandName.SPEAKER_RECALL)
@@ -91,7 +91,7 @@ async def test_bare_sp_second_enter_commits_speakers_note(tmp_path: Path) -> Non
     async with native_pipeline(
         with_runtime=True,
         recordings_dir=tmp_path,
-        session_name="2026-01-15_10-00-00_itn260-week2",
+        session_name="2026-01-15_10-00-00_cs260-week2",
     ) as owner:
         recalled = _command(owner, CommandName.SPEAKER_RECALL)
         assert recalled.ok and "Dr. Smith" in recalled.payload["hint"]
@@ -121,7 +121,7 @@ async def test_bare_sp_speakers_json_multiword_round_trips_end_to_end(
     async with native_pipeline(
         with_runtime=True,
         recordings_dir=tmp_path,
-        session_name="2026-01-15_10-00-00_itn260-week2",
+        session_name="2026-01-15_10-00-00_cs260-week2",
     ) as owner:
         recalled = _command(owner, CommandName.SPEAKER_RECALL)
         assert recalled.ok and 'sys:"Dr. Smith"' in recalled.payload["hint"]

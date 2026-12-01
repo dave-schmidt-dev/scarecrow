@@ -241,7 +241,7 @@ Post-call speaker decisions offer clickable names already confirmed in that reco
 
 In the Mac app, post-stop speaker confirmation shows a Play/Stop button beside each quoted line. New recordings use the exact archived turn ranges; older recordings with only diarization timing offer a labeled speaker excerpt. Missing or changed audio stays explicitly unavailable. Playback stops when the quote, decision or destination changes. While work runs, the Processing header shows a 24 px scarecrow threshing an endless wheat row (`ScarecrowThreshingView`, a native Canvas port of `docs/motifs/proposals/2026-11-13-threshing-mid/`; Reduce Motion shows one still). Processing details sit in a collapsed inline disclosure above the review instead of floating over its controls, and speaker decisions scroll within the available space.
 
-When you use the `/speakers` (or `/sp`) command, the Notes label morphs into a live format hint that shows you the expected syntax in real time as you type. The parser is tolerant of the common mistake of running prefixes together (e.g., `mic:Dave,sys:Mike` gets auto-corrected to `mic:Dave sys:Mike`). Multi-word names are supported by double-quoting them so their spaces survive: `/sp sys:"Dr. Smith",Jane` → sys speakers `Dr. Smith` and `Jane`. Commas separate names (a name cannot contain a comma). Only spaces need quoting. An unbalanced quote falls back to plain whitespace splitting rather than erroring.
+When you use the `/speakers` (or `/sp`) command, the Notes label morphs into a live format hint that shows you the expected syntax in real time as you type. The parser is tolerant of the common mistake of running prefixes together (e.g., `mic:Dave,sys:Mira` gets auto-corrected to `mic:Dave sys:Mira`). Multi-word names are supported by double-quoting them so their spaces survive: `/sp sys:"Dr. Smith",Jane` → sys speakers `Dr. Smith` and `Jane`. Commas separate names (a name cannot contain a comma). Only spaces need quoting. An unbalanced quote falls back to plain whitespace splitting rather than erroring.
 
 Bare `/sp` with no arguments recalls speaker hints from your most recent prior session sharing the same class tag (the leading hyphen-segment of the slug) and prefills the input for you to review and commit. If there is no matching prior session it is a no-op: bare `/sp` does not start a nameless diarization pass on its own. To diarize an existing session without upfront names (pyannote auto-detects the cluster count), use `scarecrow reprocess --latest`. Whenever diarization runs, a stdin prompt then walks you through naming each detected speaker cluster:
 
@@ -256,7 +256,7 @@ The system shows you up to 2 longest sample utterances per cluster so you can co
 
 The review prompt is injected safely (stdin/stdout are injectable for testing) and includes a TTY guard to prevent hangs in headless or cron environments.
 
-If you'd rather provide explicit name mappings upfront, the old syntax still works: `/sp mic:Dave sys:Mike,Justin` will use those hints as prefill suggestions during review.
+If you'd rather provide explicit name mappings upfront, the old syntax still works: `/sp mic:Dave sys:Mira,Jordan` will use those hints as prefill suggestions during review.
 
 ### Live speakers in Capture (Mac 0.4.0)
 

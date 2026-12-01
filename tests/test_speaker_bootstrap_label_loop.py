@@ -137,7 +137,7 @@ class TestLabelLoop:
 
         lib = _make_library(tmp_path)
         # User just types the name — no 'p' — auto-play must still fire.
-        inp = _ScriptedInput(["Mike"])
+        inp = _ScriptedInput(["Mira"])
         out = _CapturedOutput()
 
         result = label_session(
@@ -148,7 +148,7 @@ class TestLabelLoop:
         _, start, dur = play_calls[0]
         assert start == pytest.approx(0.0)
         assert dur == pytest.approx(12.0)
-        assert result.flat_speakers_json == {"SPEAKER_00": "Mike"}
+        assert result.flat_speakers_json == {"SPEAKER_00": "Mira"}
 
     def test_explicit_p_replays_snippet(self, tmp_path: Path) -> None:
         """'p' at the prompt replays the snippet after the auto-play already ran."""
@@ -169,7 +169,7 @@ class TestLabelLoop:
 
         lib = _make_library(tmp_path)
         # Auto-play fires once; user presses 'p' to replay; then types name.
-        inp = _ScriptedInput(["p", "Mike"])
+        inp = _ScriptedInput(["p", "Mira"])
         out = _CapturedOutput()
 
         label_session(session_dir, lib, input_fn=inp, output_fn=out, play_fn=_stub_play)
@@ -194,7 +194,7 @@ class TestLabelLoop:
         lib = _make_library(tmp_path)
         # Answer first cluster (SPEAKER_00), then EOF before SPEAKER_01
         # No batch-eligible → goes straight to per-cluster loop
-        inp = _ScriptedInput(["Mike"])  # Only one answer; second raises EOFError
+        inp = _ScriptedInput(["Mira"])  # Only one answer; second raises EOFError
         out = _CapturedOutput()
 
         # commit() (Task 3.1) reloads a fresh instance before saving, so the
@@ -207,7 +207,7 @@ class TestLabelLoop:
         result = label_session(session_dir, lib, input_fn=inp, output_fn=out)
 
         # First cluster labeled, second never reached
-        assert result.segments_provenance.get("1", {}).get("SPEAKER_00") == "Mike"
+        assert result.segments_provenance.get("1", {}).get("SPEAKER_00") == "Mira"
         assert "SPEAKER_01" not in result.segments_provenance.get("1", {})
         # Provenance sidecar was written despite incomplete labeling
         assert (session_dir / _SEG_OVERRIDES_FILENAME).exists()
@@ -287,7 +287,7 @@ class TestLabelLoop:
             def __call__(self, prompt: str = "") -> str:
                 self.calls += 1
                 if self.calls == 1:
-                    return "Mike"
+                    return "Mira"
                 raise KeyboardInterrupt
 
         inp = _CtrlCInput()
@@ -305,7 +305,7 @@ class TestLabelLoop:
         result = label_session(session_dir, lib, input_fn=inp, output_fn=out)
 
         # First cluster labeled, second never decided
-        assert result.segments_provenance.get("1", {}).get("SPEAKER_00") == "Mike"
+        assert result.segments_provenance.get("1", {}).get("SPEAKER_00") == "Mira"
         assert "SPEAKER_01" not in result.segments_provenance.get("1", {})
         # Cluster Ctrl-C was raised on appears in skipped_clusters
         assert (1, "SPEAKER_01") in result.skipped_clusters, (
@@ -337,8 +337,8 @@ class TestLabelLoop:
         )
         lib = _make_library(tmp_path)
         # No batch suggestions (library empty + sys channel, no mic_speaker)
-        # Per-cluster: seg1/SPEAKER_00 → "Mike", seg2/SPEAKER_00 → "Justin"
-        inp = _ScriptedInput(["Mike", "Justin"])
+        # Per-cluster: seg1/SPEAKER_00 → "Mira", seg2/SPEAKER_00 → "Jordan"
+        inp = _ScriptedInput(["Mira", "Jordan"])
         out = _CapturedOutput()
 
         result = label_session(session_dir, lib, input_fn=inp, output_fn=out)
@@ -348,8 +348,8 @@ class TestLabelLoop:
         assert result.flat_speakers_json == {}
         assert _flat_overrides(session_dir) is None
         prov = _provenance(session_dir)
-        assert prov["segments"]["1"]["SPEAKER_00"] == "Mike"
-        assert prov["segments"]["2"]["SPEAKER_00"] == "Justin"
+        assert prov["segments"]["1"]["SPEAKER_00"] == "Mira"
+        assert prov["segments"]["2"]["SPEAKER_00"] == "Jordan"
 
     # ------------------------------------------------------------------ #
     # 7. Multi-segment consistent → flat speakers.json written            #
@@ -366,14 +366,14 @@ class TestLabelLoop:
             labels_per_seg=[["SPEAKER_00"], ["SPEAKER_00"]],
         )
         lib = _make_library(tmp_path)
-        inp = _ScriptedInput(["Mike", "Mike"])
+        inp = _ScriptedInput(["Mira", "Mira"])
         out = _CapturedOutput()
 
         result = label_session(session_dir, lib, input_fn=inp, output_fn=out)
 
         assert result.conflict_warnings == []
-        assert result.flat_speakers_json == {"SPEAKER_00": "Mike"}
-        assert _flat_overrides(session_dir) == {"SPEAKER_00": "Mike"}
+        assert result.flat_speakers_json == {"SPEAKER_00": "Mira"}
+        assert _flat_overrides(session_dir) == {"SPEAKER_00": "Mira"}
 
     # ------------------------------------------------------------------ #
     # 8. Provenance sidecar written — shape check                         #
@@ -418,17 +418,17 @@ class TestLabelLoop:
             emb_duration_s=3.0,
         )
         lib = _make_library(tmp_path)
-        inp = _ScriptedInput(["Mike"])
+        inp = _ScriptedInput(["Mira"])
         out = _CapturedOutput()
 
         result = label_session(session_dir, lib, input_fn=inp, output_fn=out)
 
         # Decision is recorded in provenance
-        assert result.segments_provenance["1"]["SPEAKER_00"] == "Mike"
+        assert result.segments_provenance["1"]["SPEAKER_00"] == "Mira"
         # But no sample admitted (gate rejected)
         assert result.admitted_samples == []
         # Flat speakers.json still written (consistency rule applies)
-        assert result.flat_speakers_json == {"SPEAKER_00": "Mike"}
+        assert result.flat_speakers_json == {"SPEAKER_00": "Mira"}
 
     # ------------------------------------------------------------------ #
     # 10. Batch-accept happy path                                          #

@@ -205,7 +205,7 @@ def test_finalize_rename_after_durable_close_keeps_complete_wav(
 
     # Deferred rename — the real Bug 1 fix path (never session.rename()
     # mid-session).
-    session.set_pending_name("justin and tom")
+    session.set_pending_name("jordan and theo")
     assert session.session_dir == original_dir, (
         "set_pending_name() must not move the dir on its own"
     )

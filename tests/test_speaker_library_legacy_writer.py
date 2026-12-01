@@ -309,13 +309,13 @@ def test_schema1_cli_reads_preserve_identity_bytes(
 def test_accepted_name_keeps_schema1_identity_and_noop_bytes(tmp_path: Path) -> None:
     from scarecrow.speaker_review import review_speakers_with_decisions
     from tests.test_speaker_review_decisions import (
-        _library_with_mike,
+        _library_with_mira,
         _one_cluster_session,
         _ScriptedDecisions,
     )
 
-    path, vector = _library_with_mike(tmp_path)
-    original = json.loads(path.read_bytes())["speakers"]["Mike"][0]
+    path, vector = _library_with_mira(tmp_path)
+    original = json.loads(path.read_bytes())["speakers"]["Mira"][0]
     session = tmp_path / "2026-06-01_11-00-00"
     events = _one_cluster_session(session, vector.copy())
     library = SpeakerLibrary.load(path)
@@ -323,13 +323,13 @@ def test_accepted_name_keeps_schema1_identity_and_noop_bytes(tmp_path: Path) -> 
         session,
         1,
         events,
-        request_decision=_ScriptedDecisions(["Mike"]),
+        request_decision=_ScriptedDecisions(["Mira"]),
         library=library,
     )
     data = json.loads(path.read_bytes())
     assert data["version"] == 1
-    assert data["speakers"]["Mike"][0] == original
-    assert len(data["speakers"]["Mike"]) == 2
+    assert data["speakers"]["Mira"][0] == original
+    assert len(data["speakers"]["Mira"]) == 2
     before = path.read_bytes()
     library.save()
     assert path.read_bytes() == before

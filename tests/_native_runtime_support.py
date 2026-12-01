@@ -330,7 +330,7 @@ _SYS_AMPLITUDE = 16000  # int16 -> peak ~0.488
 _HALLUCINATION_AMPLITUDE = 24000  # int16 -> peak ~0.732
 _PEAK_TOLERANCE = 0.03  # buckets are ~0.24 apart -- generous margin
 
-_MIC_TEXT = "mike check one two"
+_MIC_TEXT = "mira check one two"
 _SYS_TEXT = "system playback marker"
 _HALLUCINATION_TEXT = "you"  # real Transcriber._HALLUCINATION_BLACKLIST entry
 

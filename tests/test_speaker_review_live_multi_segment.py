@@ -213,7 +213,7 @@ def test_partial_live_review_still_pending(tmp_path: Path) -> None:
     )
 
     # First cluster named, second raises EOFError (Ctrl+D) -- partial abort.
-    inp = _ScriptedInput(["Mike"])
+    inp = _ScriptedInput(["Mira"])
     out = _CapturedOutput()
 
     ok = prompt_for_speaker_review(session_dir, 1, events, input_fn=inp, output_fn=out)

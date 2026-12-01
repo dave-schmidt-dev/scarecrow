@@ -447,7 +447,7 @@ final class ScarecrowCaptureRenderTests: XCTestCase {
 
     func testSpeakerChipNamesRemainWholeInSingleAndParagraphRows() async throws {
         let model = CaptureFakeBridge.model(CaptureFakeBridge())
-        for (name, speakerID) in [("AP", "ap"), ("Matt Dinniman", "matt")] {
+        for (name, speakerID) in [("AP", "ap"), ("Sam Author", "sam")] {
             let first = ScarecrowSpeakerTurn(id: "named-1", elapsed: 1, source: "sys", text: "First part.",
                                              speakerID: speakerID, speakerName: name)
             let second = ScarecrowSpeakerTurn(id: "named-2", elapsed: 2, source: "sys", text: "Second part.",

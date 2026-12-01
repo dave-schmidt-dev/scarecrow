@@ -288,7 +288,7 @@ def _build_prompt(
         system_prompt += (
             "\n\nSpeaker attribution: The transcript uses speaker labels from "
             "automatic diarization. Attribute statements and commitments to "
-            'specific speakers. Write naturally: "Mike proposed X" not '
+            'specific speakers. Write naturally: "Mira proposed X" not '
             '"[Speaker A] proposed X".'
         )
         if has_auto_speakers:

@@ -27,15 +27,15 @@ from tests._speaker_review_support import (
 
 def test_prompt_writes_mappings_for_user_typed_names(tmp_path: Path) -> None:
     events = _make_two_cluster_session(tmp_path)
-    inp = _ScriptedInput(["Mike", "Justin"])
+    inp = _ScriptedInput(["Mira", "Jordan"])
     out = _CapturedOutput()
 
     ok = prompt_for_speaker_review(tmp_path, 1, events, input_fn=inp, output_fn=out)
 
     assert ok is True
     assert load_speaker_overrides(tmp_path) == {
-        "SPEAKER_00": "Mike",
-        "SPEAKER_01": "Justin",
+        "SPEAKER_00": "Mira",
+        "SPEAKER_01": "Jordan",
     }
 
 
@@ -62,7 +62,7 @@ def test_prompt_skips_all_returns_false(tmp_path: Path) -> None:
 def test_prompt_prefills_from_sp_note(tmp_path: Path) -> None:
     events = _make_two_cluster_session(tmp_path)
     events.append(
-        {"type": "note", "tag": "SPEAKERS", "text": "mic:Dave sys:Mike,Justin"}
+        {"type": "note", "tag": "SPEAKERS", "text": "mic:Dave sys:Mira,Jordan"}
     )
     inp = _ScriptedInput(["", ""])  # Enter twice → accept suggestions
     out = _CapturedOutput()
@@ -71,17 +71,17 @@ def test_prompt_prefills_from_sp_note(tmp_path: Path) -> None:
 
     assert ok is True
     assert load_speaker_overrides(tmp_path) == {
-        "SPEAKER_00": "Mike",
-        "SPEAKER_01": "Justin",
+        "SPEAKER_00": "Mira",
+        "SPEAKER_01": "Jordan",
     }
     # Suggestions should appear in the prompt brackets
-    assert any("[Mike]" in p for p in inp.prompts)
-    assert any("[Justin]" in p for p in inp.prompts)
+    assert any("[Mira]" in p for p in inp.prompts)
+    assert any("[Jordan]" in p for p in inp.prompts)
 
 
 def test_prompt_user_can_override_prefill(tmp_path: Path) -> None:
     events = _make_two_cluster_session(tmp_path)
-    events.append({"type": "note", "tag": "SPEAKERS", "text": "sys:Mike,Justin"})
+    events.append({"type": "note", "tag": "SPEAKERS", "text": "sys:Mira,Jordan"})
     inp = _ScriptedInput(["Renamed", ""])
     out = _CapturedOutput()
 
@@ -89,19 +89,19 @@ def test_prompt_user_can_override_prefill(tmp_path: Path) -> None:
 
     assert ok is True
     saved = load_speaker_overrides(tmp_path)
-    assert saved == {"SPEAKER_00": "Renamed", "SPEAKER_01": "Justin"}
+    assert saved == {"SPEAKER_00": "Renamed", "SPEAKER_01": "Jordan"}
 
 
 def test_prompt_eof_mid_review_persists_partial(tmp_path: Path) -> None:
     events = _make_two_cluster_session(tmp_path)
     # First cluster gets a name; second raises EOFError (Ctrl+D)
-    inp = _ScriptedInput(["Mike"])
+    inp = _ScriptedInput(["Mira"])
     out = _CapturedOutput()
 
     ok = prompt_for_speaker_review(tmp_path, 1, events, input_fn=inp, output_fn=out)
 
     assert ok is True
-    assert load_speaker_overrides(tmp_path) == {"SPEAKER_00": "Mike"}
+    assert load_speaker_overrides(tmp_path) == {"SPEAKER_00": "Mira"}
 
 
 def test_prompt_lists_sample_utterances(tmp_path: Path) -> None:
@@ -128,13 +128,13 @@ def test_prompt_cluster_with_no_text_still_named(tmp_path: Path) -> None:
     events = [
         {"type": "transcript", "elapsed": 2, "text": "hi", "source": "sys"},
     ]
-    inp = _ScriptedInput(["Mike", "Unknown"])
+    inp = _ScriptedInput(["Mira", "Unknown"])
     out = _CapturedOutput()
 
     ok = prompt_for_speaker_review(tmp_path, 1, events, input_fn=inp, output_fn=out)
     assert ok is True
     saved = load_speaker_overrides(tmp_path)
-    assert saved == {"SPEAKER_00": "Mike", "SPEAKER_01": "Unknown"}
+    assert saved == {"SPEAKER_00": "Mira", "SPEAKER_01": "Unknown"}
     output_text = "\n".join(out.lines)
     assert "(no transcript text matched this cluster)" in output_text
 

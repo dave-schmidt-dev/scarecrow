@@ -10,7 +10,7 @@ and cannot be compared across files.
 Usage:
     uv sync --extra diarization
     uv run python benchmarks/bench_diarization.py \\
-        ~/recordings/2026-04-03_16-14-24_signal-call-wmike-and-justin \\
+        ~/recordings/SESSION_DIR \\
         --clip-seconds 300 --num-speakers 3
 
     # Compare models:

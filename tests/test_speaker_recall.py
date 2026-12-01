@@ -21,7 +21,7 @@ def _make_session(
 
     Args:
         base: Parent recordings directory.
-        name: Directory name (e.g. ``"2026-01-15_10-00-00_itn260-week1"``).
+        name: Directory name (e.g. ``"2026-01-15_10-00-00_cs260-week1"``).
         speakers_json: If given, written as ``speakers.json`` with the
             standard ``{"version":1,"mappings":{...}}`` envelope.
         speakers_note: If given, a SPEAKERS note event is appended to
@@ -78,10 +78,10 @@ class TestExtractTag:
         return _extract_tag(Path(f"/tmp/{name}"))
 
     def test_slug_with_hyphen_returns_leading_segment(self) -> None:
-        assert self._tag("2026-01-15_10-00-00_itn260-week3") == "itn260"
+        assert self._tag("2026-01-15_10-00-00_cs260-week3") == "cs260"
 
     def test_slug_without_hyphen_returns_whole_slug(self) -> None:
-        assert self._tag("2026-01-15_10-00-00_itn260") == "itn260"
+        assert self._tag("2026-01-15_10-00-00_cs260") == "cs260"
 
     def test_no_slug_returns_none(self) -> None:
         assert self._tag("2026-01-15_10-00-00") is None
@@ -91,7 +91,7 @@ class TestExtractTag:
         assert self._tag("2026-01-15_10-00-00_") is None
 
     def test_tag_is_lowercased(self) -> None:
-        assert self._tag("2026-01-15_10-00-00_ITN260-Week3") == "itn260"
+        assert self._tag("2026-01-15_10-00-00_CS260-Week3") == "cs260"
 
     def test_multiple_hyphens_uses_first_segment(self) -> None:
         assert self._tag("2026-01-15_10-00-00_eng101-lab-final") == "eng101"
@@ -119,14 +119,14 @@ class TestRecallSpeakerHintNoMatch:
         from scarecrow.speaker_recall import recall_speaker_hint
 
         _make_session(tmp_path, "2026-01-14_10-00-00_eng201-week1")
-        current = _make_session(tmp_path, "2026-01-15_10-00-00_itn260-week2")
+        current = _make_session(tmp_path, "2026-01-15_10-00-00_cs260-week2")
         assert recall_speaker_hint(tmp_path, current) is None
 
     def test_only_current_session_exists_returns_none(self, tmp_path: Path) -> None:
         """Only the current session in base_dir → None."""
         from scarecrow.speaker_recall import recall_speaker_hint
 
-        current = _make_session(tmp_path, "2026-01-15_10-00-00_itn260-week1")
+        current = _make_session(tmp_path, "2026-01-15_10-00-00_cs260-week1")
         assert recall_speaker_hint(tmp_path, current) is None
 
     def test_matching_session_but_no_speakers_returns_none(
@@ -135,8 +135,8 @@ class TestRecallSpeakerHintNoMatch:
         """Prior session exists but has no speaker data → None."""
         from scarecrow.speaker_recall import recall_speaker_hint
 
-        _make_session(tmp_path, "2026-01-14_10-00-00_itn260-week1")  # no speakers
-        current = _make_session(tmp_path, "2026-01-15_10-00-00_itn260-week2")
+        _make_session(tmp_path, "2026-01-14_10-00-00_cs260-week1")  # no speakers
+        current = _make_session(tmp_path, "2026-01-15_10-00-00_cs260-week2")
         assert recall_speaker_hint(tmp_path, current) is None
 
     def test_matching_session_with_empty_sp_note_returns_none(
@@ -145,8 +145,8 @@ class TestRecallSpeakerHintNoMatch:
         """Prior session has a bare /sp note (no names) → not useful, returns None."""
         from scarecrow.speaker_recall import recall_speaker_hint
 
-        _make_session(tmp_path, "2026-01-14_10-00-00_itn260-week1", speakers_note="")
-        current = _make_session(tmp_path, "2026-01-15_10-00-00_itn260-week2")
+        _make_session(tmp_path, "2026-01-14_10-00-00_cs260-week1", speakers_note="")
+        current = _make_session(tmp_path, "2026-01-15_10-00-00_cs260-week2")
         assert recall_speaker_hint(tmp_path, current) is None
 
 
@@ -162,10 +162,10 @@ class TestRecallSpeakerHintSpeakersJson:
 
         _make_session(
             tmp_path,
-            "2026-01-14_10-00-00_itn260-week1",
+            "2026-01-14_10-00-00_cs260-week1",
             speakers_json={"SPEAKER_00": "Dr. Smith", "SPEAKER_01": "Jane"},
         )
-        current = _make_session(tmp_path, "2026-01-15_10-00-00_itn260-week2")
+        current = _make_session(tmp_path, "2026-01-15_10-00-00_cs260-week2")
         result = recall_speaker_hint(tmp_path, current)
         assert result is not None
         hint, _ = result
@@ -178,11 +178,11 @@ class TestRecallSpeakerHintSpeakersJson:
 
         _make_session(
             tmp_path,
-            "2026-01-14_10-00-00_itn260-week1",
+            "2026-01-14_10-00-00_cs260-week1",
             speakers_json={"SPEAKER_00": "FromJson"},
             speakers_note="mic:Dave sys:FromNote",
         )
-        current = _make_session(tmp_path, "2026-01-15_10-00-00_itn260-week2")
+        current = _make_session(tmp_path, "2026-01-15_10-00-00_cs260-week2")
         result = recall_speaker_hint(tmp_path, current)
         assert result is not None
         hint, _ = result
@@ -197,11 +197,11 @@ class TestRecallSpeakerHintSpeakersJson:
 
         _make_session(
             tmp_path,
-            "2026-01-14_10-00-00_itn260-week1",
+            "2026-01-14_10-00-00_cs260-week1",
             speakers_json={"SPEAKER_00": ""},
             speakers_note="sys:Johnson",
         )
-        current = _make_session(tmp_path, "2026-01-15_10-00-00_itn260-week2")
+        current = _make_session(tmp_path, "2026-01-15_10-00-00_cs260-week2")
         result = recall_speaker_hint(tmp_path, current)
         assert result is not None
         hint, _ = result
@@ -211,9 +211,9 @@ class TestRecallSpeakerHintSpeakersJson:
         """The returned prior_slug must be the matched session's directory name."""
         from scarecrow.speaker_recall import recall_speaker_hint
 
-        prior_name = "2026-01-14_10-00-00_itn260-week1"
+        prior_name = "2026-01-14_10-00-00_cs260-week1"
         _make_session(tmp_path, prior_name, speakers_json={"SPEAKER_00": "Dr. Smith"})
-        current = _make_session(tmp_path, "2026-01-15_10-00-00_itn260-week2")
+        current = _make_session(tmp_path, "2026-01-15_10-00-00_cs260-week2")
         result = recall_speaker_hint(tmp_path, current)
         assert result is not None
         _, prior_slug = result
@@ -232,10 +232,10 @@ class TestRecallSpeakerHintRawNote:
 
         _make_session(
             tmp_path,
-            "2026-01-14_10-00-00_itn260-week1",
+            "2026-01-14_10-00-00_cs260-week1",
             speakers_note="sys:Dr. Smith",
         )
-        current = _make_session(tmp_path, "2026-01-15_10-00-00_itn260-week2")
+        current = _make_session(tmp_path, "2026-01-15_10-00-00_cs260-week2")
         result = recall_speaker_hint(tmp_path, current)
         assert result is not None
         hint, _ = result
@@ -247,10 +247,10 @@ class TestRecallSpeakerHintRawNote:
 
         _make_session(
             tmp_path,
-            "2026-01-14_10-00-00_itn260-week1",
+            "2026-01-14_10-00-00_cs260-week1",
             speakers_note="mic:Dave sys:Dr. Smith,Jane",
         )
-        current = _make_session(tmp_path, "2026-01-15_10-00-00_itn260-week2")
+        current = _make_session(tmp_path, "2026-01-15_10-00-00_cs260-week2")
         result = recall_speaker_hint(tmp_path, current)
         assert result is not None
         hint, _ = result
@@ -268,10 +268,10 @@ class TestRecallSpeakerHintRawNote:
 
         _make_session(
             tmp_path,
-            "2026-01-14_10-00-00_itn260-week1",
+            "2026-01-14_10-00-00_cs260-week1",
             speakers_note="Dave Sarah",  # bare names — returned verbatim
         )
-        current = _make_session(tmp_path, "2026-01-15_10-00-00_itn260-week2")
+        current = _make_session(tmp_path, "2026-01-15_10-00-00_cs260-week2")
         result = recall_speaker_hint(tmp_path, current)
         assert result is not None
         hint, _ = result
@@ -297,15 +297,15 @@ class TestRecallSpeakerHintNewestWins:
 
         _make_session(
             tmp_path,
-            "2026-01-10_10-00-00_itn260-week1",
+            "2026-01-10_10-00-00_cs260-week1",
             speakers_note="sys:OldInstructor",
         )
         _make_session(
             tmp_path,
-            "2026-01-14_10-00-00_itn260-week2",
+            "2026-01-14_10-00-00_cs260-week2",
             speakers_note="sys:NewInstructor",
         )
-        current = _make_session(tmp_path, "2026-01-15_10-00-00_itn260-week3")
+        current = _make_session(tmp_path, "2026-01-15_10-00-00_cs260-week3")
         result = recall_speaker_hint(tmp_path, current)
         assert result is not None
         hint, _ = result
@@ -318,12 +318,12 @@ class TestRecallSpeakerHintNewestWins:
 
         _make_session(
             tmp_path,
-            "2026-01-10_10-00-00_itn260-week1",
+            "2026-01-10_10-00-00_cs260-week1",
             speakers_note="sys:Johnson",
         )
         # Newer but has no speaker data
-        _make_session(tmp_path, "2026-01-14_10-00-00_itn260-week2")  # no speakers
-        current = _make_session(tmp_path, "2026-01-15_10-00-00_itn260-week3")
+        _make_session(tmp_path, "2026-01-14_10-00-00_cs260-week2")  # no speakers
+        current = _make_session(tmp_path, "2026-01-15_10-00-00_cs260-week3")
         result = recall_speaker_hint(tmp_path, current)
         assert result is not None
         hint, prior_slug = result
@@ -336,7 +336,7 @@ class TestRecallSpeakerHintNewestWins:
 
         current = _make_session(
             tmp_path,
-            "2026-01-15_10-00-00_itn260-week2",
+            "2026-01-15_10-00-00_cs260-week2",
             speakers_note="sys:ShouldNotRecall",
         )
         assert recall_speaker_hint(tmp_path, current) is None
@@ -351,16 +351,16 @@ class TestRecallSpeakerHintNewestWins:
 
         _make_session(
             tmp_path,
-            "2026-01-14_10-00-00_itn260-week2",
+            "2026-01-14_10-00-00_cs260-week2",
             speakers_note="sys:PriorInstructor",
         )
         # A future session (e.g. reprocessing an older recording out of order).
         _make_session(
             tmp_path,
-            "2026-01-16_10-00-00_itn260-week4",
+            "2026-01-16_10-00-00_cs260-week4",
             speakers_note="sys:FutureInstructor",
         )
-        current = _make_session(tmp_path, "2026-01-15_10-00-00_itn260-week3")
+        current = _make_session(tmp_path, "2026-01-15_10-00-00_cs260-week3")
         result = recall_speaker_hint(tmp_path, current)
         assert result is not None
         hint, prior_slug = result
@@ -386,10 +386,10 @@ class TestHintRoundTrip:
 
         _make_session(
             tmp_path,
-            "2026-01-14_10-00-00_itn260-week1",
+            "2026-01-14_10-00-00_cs260-week1",
             speakers_json={"SPEAKER_00": "Johnson", "SPEAKER_01": "Jane"},
         )
-        current = _make_session(tmp_path, "2026-01-15_10-00-00_itn260-week2")
+        current = _make_session(tmp_path, "2026-01-15_10-00-00_cs260-week2")
         result = recall_speaker_hint(tmp_path, current)
         assert result is not None
         hint, _ = result
@@ -409,10 +409,10 @@ class TestHintRoundTrip:
 
         _make_session(
             tmp_path,
-            "2026-01-14_10-00-00_itn260-week1",
+            "2026-01-14_10-00-00_cs260-week1",
             speakers_note="mic:Dave sys:Johnson,Jane",
         )
-        current = _make_session(tmp_path, "2026-01-15_10-00-00_itn260-week2")
+        current = _make_session(tmp_path, "2026-01-15_10-00-00_cs260-week2")
         result = recall_speaker_hint(tmp_path, current)
         assert result is not None
         hint, _ = result
@@ -433,10 +433,10 @@ class TestHintRoundTrip:
 
         _make_session(
             tmp_path,
-            "2026-01-14_10-00-00_itn260-week1",
+            "2026-01-14_10-00-00_cs260-week1",
             speakers_json={"SPEAKER_00": "Dr. Smith", "SPEAKER_01": "Prof Lee"},
         )
-        current = _make_session(tmp_path, "2026-01-15_10-00-00_itn260-week2")
+        current = _make_session(tmp_path, "2026-01-15_10-00-00_cs260-week2")
         result = recall_speaker_hint(tmp_path, current)
         assert result is not None
         hint, _ = result
@@ -452,10 +452,10 @@ class TestHintRoundTrip:
 
         _make_session(
             tmp_path,
-            "2026-01-14_10-00-00_itn260-week1",
+            "2026-01-14_10-00-00_cs260-week1",
             speakers_note='mic:Dave sys:"Dr. Smith",Jane',
         )
-        current = _make_session(tmp_path, "2026-01-15_10-00-00_itn260-week2")
+        current = _make_session(tmp_path, "2026-01-15_10-00-00_cs260-week2")
         result = recall_speaker_hint(tmp_path, current)
         assert result is not None
         hint, _ = result
@@ -516,10 +516,10 @@ def test_scan_is_bounded_and_reports_that_it_did_not_finish(tmp_path, monkeypatc
     for index in range(6):
         _make_session(
             base,
-            f"2026-01-1{index}_09-00-00_itn260-week{index}",
+            f"2026-01-1{index}_09-00-00_cs260-week{index}",
             speakers_note="mic:Dave",
         )
-    current = base / "2026-02-01_10-00-00_itn260-live"
+    current = base / "2026-02-01_10-00-00_cs260-live"
     current.mkdir()
 
     scanned: list[Path] = []
@@ -550,11 +550,11 @@ def test_a_scan_that_finishes_in_time_never_reports_a_timeout(tmp_path):
 
     base = tmp_path / "recordings"
     base.mkdir()
-    _make_session(base, "2026-01-10_09-00-00_itn260-week1", speakers_note="mic:Dave")
-    current = base / "2026-02-01_10-00-00_itn260-live"
+    _make_session(base, "2026-01-10_09-00-00_cs260-week1", speakers_note="mic:Dave")
+    current = base / "2026-02-01_10-00-00_cs260-live"
     current.mkdir()
 
     assert speaker_recall.recall_speaker_hint(base, current) == (
         "/sp mic:Dave",
-        "2026-01-10_09-00-00_itn260-week1",
+        "2026-01-10_09-00-00_cs260-week1",
     )

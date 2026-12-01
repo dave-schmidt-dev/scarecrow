@@ -62,7 +62,7 @@ class TestLabelEventsHonorsOverrides:
                 {"start": 0.0, "end": 5.0, "speaker": "SPEAKER_00"},
                 {"start": 5.0, "end": 10.0, "speaker": "SPEAKER_01"},
             ],
-            speaker_names=["Mike", "Justin"],
+            speaker_names=["Mira", "Jordan"],
         )
         save_speaker_overrides(
             tmp_path, {"SPEAKER_00": "Renamed", "SPEAKER_01": "Other"}

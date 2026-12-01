@@ -10,9 +10,9 @@ final class ScarecrowSpeakerDecisionEvidenceTests: XCTestCase {
     }
 
     func testSpeakerRequestCarriesTalkTimeSourceAndSamples() throws {
-        let request = try decision(context: #"{"source":"sys","duration_s":3121.4,"samples":["  Welcome back to ITN540.  ","Open the lab handout."],"prefill":"DrBoateng"}"#)
+        let request = try decision(context: #"{"source":"sys","duration_s":3121.4,"samples":["  Welcome back to CS540.  ","Open the lab handout."],"prefill":"DrBoateng"}"#)
         let evidence = try XCTUnwrap(request.speakerEvidence)
-        XCTAssertEqual(evidence.samples, ["Welcome back to ITN540.", "Open the lab handout."])
+        XCTAssertEqual(evidence.samples, ["Welcome back to CS540.", "Open the lab handout."])
         XCTAssertEqual(evidence.summaryLabel, "52 min of speech · System")
         XCTAssertEqual(request.prefill, "DrBoateng")
     }

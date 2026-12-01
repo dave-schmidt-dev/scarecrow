@@ -43,7 +43,7 @@ class TestLabelEvents:
                 "channel": "sys",
                 "segment": 1,
                 "model": "pyannote/speaker-diarization-3.1",
-                "speaker_names": ["Mike", "Justin"],
+                "speaker_names": ["Mira", "Jordan"],
                 "mic_speaker": "Dave",
                 "segment_elapsed_offset": 0,
                 "segments": [
@@ -71,8 +71,8 @@ class TestLabelEvents:
 
         labeled = label_events(events, tmp_path, segment=1, segment_elapsed_offset=0)
 
-        assert labeled[0]["speaker"] == "Mike"
-        assert labeled[1]["speaker"] == "Justin"
+        assert labeled[0]["speaker"] == "Mira"
+        assert labeled[1]["speaker"] == "Jordan"
         # When sys is diarized and mic_speaker is set, mic events get
         # labeled with the mic speaker's name.
         assert labeled[2]["speaker"] == "Dave"
@@ -188,7 +188,7 @@ class TestLabelEvents:
                 "version": 1,
                 "channel": "sys",
                 "segment": 1,
-                "speaker_names": ["Mike"],
+                "speaker_names": ["Mira"],
                 "mic_speaker": "Dave",
                 "segment_elapsed_offset": 0,
                 "segments": [
@@ -219,7 +219,7 @@ class TestDiarizationJsonSchema:
             "model": "pyannote/speaker-diarization-3.1",
             "device": "mps",
             "num_speakers_hint": 2,
-            "speaker_names": ["Mike", "Justin"],
+            "speaker_names": ["Mira", "Jordan"],
             "mic_speaker": "Dave",
             "segment_elapsed_offset": 0,
             "wall_time_seconds": 36.2,
@@ -236,7 +236,7 @@ class TestDiarizationJsonSchema:
             {"type": "transcript", "elapsed": 5, "text": "test", "source": "sys"},
         ]
         labeled = label_events(events, tmp_path, segment=1, segment_elapsed_offset=0)
-        assert labeled[0].get("speaker") == "Mike"
+        assert labeled[0].get("speaker") == "Mira"
 
 
 class TestSpeakerOverrides:
@@ -244,22 +244,22 @@ class TestSpeakerOverrides:
         assert load_speaker_overrides(tmp_path) is None
 
     def test_save_and_load_round_trip(self, tmp_path: Path) -> None:
-        save_speaker_overrides(tmp_path, {"SPEAKER_00": "Mike", "SPEAKER_01": "Justin"})
+        save_speaker_overrides(tmp_path, {"SPEAKER_00": "Mira", "SPEAKER_01": "Jordan"})
         loaded = load_speaker_overrides(tmp_path)
-        assert loaded == {"SPEAKER_00": "Mike", "SPEAKER_01": "Justin"}
+        assert loaded == {"SPEAKER_00": "Mira", "SPEAKER_01": "Jordan"}
 
     def test_save_strips_empty_values(self, tmp_path: Path) -> None:
         save_speaker_overrides(
-            tmp_path, {"SPEAKER_00": "Mike", "SPEAKER_01": "  ", "SPEAKER_02": ""}
+            tmp_path, {"SPEAKER_00": "Mira", "SPEAKER_01": "  ", "SPEAKER_02": ""}
         )
         loaded = load_speaker_overrides(tmp_path)
-        assert loaded == {"SPEAKER_00": "Mike"}
+        assert loaded == {"SPEAKER_00": "Mira"}
 
     def test_save_writes_schema_version(self, tmp_path: Path) -> None:
-        save_speaker_overrides(tmp_path, {"SPEAKER_00": "Mike"})
+        save_speaker_overrides(tmp_path, {"SPEAKER_00": "Mira"})
         data = json.loads((tmp_path / "speakers.json").read_text())
         assert data["version"] == 1
-        assert data["mappings"] == {"SPEAKER_00": "Mike"}
+        assert data["mappings"] == {"SPEAKER_00": "Mira"}
 
     def test_load_malformed_returns_none(self, tmp_path: Path) -> None:
         (tmp_path / "speakers.json").write_text("not json", encoding="utf-8")
@@ -304,7 +304,7 @@ def _write_legacy_session(session_dir: Path) -> list[dict]:
         ),
         encoding="utf-8",
     )
-    save_speaker_overrides(session_dir, {"SPEAKER_00": "Mike", "SPEAKER_01": "Justin"})
+    save_speaker_overrides(session_dir, {"SPEAKER_00": "Mira", "SPEAKER_01": "Jordan"})
     return [
         {"type": "transcript", "elapsed": 5, "text": "Hello there", "source": "sys"},
         {"type": "transcript", "elapsed": 15, "text": "Hi back", "source": "sys"},
@@ -337,7 +337,7 @@ class TestProjectionUnavailableFallback:
         events = _write_legacy_session(tmp_path)
         monkeypatch.setattr(_PROJECTION_TARGET, lambda _s: None)
         baseline = label_events(events, tmp_path, segment=1, segment_elapsed_offset=0)
-        assert [e.get("speaker") for e in baseline] == ["Mike", "Justin", "Dave"]
+        assert [e.get("speaker") for e in baseline] == ["Mira", "Jordan", "Dave"]
 
         monkeypatch.setattr(_PROJECTION_TARGET, _raiser(exc))
         with caplog.at_level(logging.WARNING, logger="scarecrow.diarizer"):
