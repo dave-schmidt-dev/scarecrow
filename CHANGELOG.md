@@ -21,6 +21,8 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 
 ### Fixed
 
+- Choosing a saved voice name on part of a split line no longer fails with "This turn's source changed; refresh saved voice names."
+
 - The "Line removed" notice no longer stays on screen after a recording ends.
 - The speaker decision box starts with a confident voice match instead of the participant list's position-order guess.
 - The live summary no longer shows raw speaker codes such as `[S:ls:mic]` after participants are added mid-call, and no longer doubles a name ("Dave Dave").

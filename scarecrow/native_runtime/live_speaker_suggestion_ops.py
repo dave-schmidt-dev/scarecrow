@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from scarecrow.live_speaker_labels import speaker_entries
+from scarecrow.live_speaker_split import split_parent
 
 SUGGESTION_BINDING_FIELDS = frozenset(
     {"session_id", "entry_id", "source", "cluster_key", "library_fingerprint"}
@@ -19,7 +20,11 @@ def _validate_suggestion_binding(
     if coordinator._capture_session_id() != session_id:
         raise ValueError("The recording changed; refresh saved voice names.")
     current_sources = dict(speaker_entries(entries))
-    if current_sources.get(payload["entry_id"]) != payload["source"]:
+    entry_id = payload["entry_id"]
+    # A split part (``line_4~2``) is not a transcript entry; it has its line's source.
+    # The detector check below still requires the part itself to be current.
+    line_id = split_parent(entry_id) or entry_id
+    if current_sources.get(line_id) != payload["source"]:
         raise ValueError("This turn's source changed; refresh saved voice names.")
     detector = getattr(coordinator, "live_speaker_detector", None)
     validate = getattr(detector, "validate_current_suggestion_binding", None)
