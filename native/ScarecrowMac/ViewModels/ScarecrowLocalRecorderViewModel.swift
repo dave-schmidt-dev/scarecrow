@@ -263,6 +263,9 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     /// Lines removed this session that can still be restored, oldest first. Cleared when the
     /// session changes; a line leaves it as soon as a snapshot no longer lists it as excluded.
     @Published public internal(set) var removedLines: [ScarecrowRemovedLine] = []
+    /// How long the removed-line notice stays after the latest removal. Injectable for tests.
+    var removedLinesClearDelay: Duration = .seconds(15)
+    var removedLinesClearTask: Task<Void, Never>?
     /// Entry ids whose `exclude` is in flight, so a double click sends one op.
     var removingEntryIDs: Set<String> = []
     /// Session whose snapshot was already requested, so a failing request is not repeated per delta.

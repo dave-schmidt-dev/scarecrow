@@ -381,6 +381,22 @@ final class ScarecrowParticipantsModeTests: XCTestCase {
         XCTAssertNil(model.lastHumanOpID)
     }
 
+    func testRemovedLineNoticeHidesItselfAndTheLineStaysRemoved() async throws {
+        XCTAssertEqual(makeModel(RosterScriptBridge(sessionID: sessionID)).removedLinesClearDelay, .seconds(15))
+        let bridge = RosterScriptBridge(sessionID: sessionID)
+        let model = makeModel(bridge)
+        model.removedLinesClearDelay = .milliseconds(50)
+        try mount(model, [("line_0", "mic", "One", nil)])
+        try roster(model)
+        await model.removeLine("line_0")
+        XCTAssertEqual(model.removedLines.count, 1)
+        for _ in 0..<100 where !model.removedLines.isEmpty {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(model.removedLines, [], "The notice must hide itself after the delay")
+        XCTAssertTrue(model.liveExcludedEntries.contains("line_0"), "Hiding the notice must not restore the line")
+    }
+
     func testSplitPartCannotBeRemovedAndItsPopoverSendsNothing() async throws {
         XCTAssertTrue(turn("line_5").canRemoveLine)
         XCTAssertFalse(turn("line_5~1", parent: "line_5").canRemoveLine)

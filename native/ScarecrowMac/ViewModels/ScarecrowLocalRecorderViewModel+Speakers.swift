@@ -105,6 +105,18 @@ extension ScarecrowLocalRecorderViewModel {
     /// Hides the notice without restoring anything; the lines stay removed.
     public func dismissRemovedLines() { removedLines = [] }
 
+    /// Hides the notice `removedLinesClearDelay` after the latest removal; each new removal
+    /// restarts the wait. The lines stay removed.
+    func scheduleRemovedLinesClear() {
+        removedLinesClearTask?.cancel()
+        let delay = removedLinesClearDelay
+        removedLinesClearTask = Task { [weak self] in
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled, let self else { return }
+            self.removedLines = []
+        }
+    }
+
     /// Reads saved voice names for one turn; never writes the journal or library.
     public func fetchVoiceSuggestions(
         _ request: ScarecrowVoiceSuggestionRequest
@@ -158,6 +170,7 @@ extension ScarecrowLocalRecorderViewModel {
                 lastHumanOpID = opID
                 if snapshot.excluded.contains(entryID) {
                     removedLines.append(ScarecrowRemovedLine(entryID: entryID, opID: opID))
+                    scheduleRemovedLinesClear()
                 }
             }
         case .undo:

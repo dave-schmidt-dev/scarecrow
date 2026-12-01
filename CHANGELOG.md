@@ -7,6 +7,8 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 
 ### Changed
 
+- The "Line removed" notice with Undo hides itself 15 seconds after the latest removal. The line stays removed.
+
 - Without a participant list, live detection now names a saved voice from a weaker match (0.55 instead of 0.70) once the voice has several lines and that person leads every other saved person by at least 0.10. Close or single-line matches stay suggestions.
 
 - Echo cancellation and live transcription polling run at the highest scheduling priority macOS allows an app, so builds and other heavy work are less likely to make a recording drop live audio. Each drop warning is now also logged with its time.
