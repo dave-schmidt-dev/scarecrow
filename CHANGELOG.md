@@ -25,10 +25,12 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 
 ### Security
 
+- Updated dependencies with moderate or low advisories found by the 2026-12-01 OSV scan: mako, multidict, opentelemetry-api, pygments, pytest, setuptools, torch, torchvision.
 - Dependency patches for known advisories: aiohttp 3.14.4, anyio 4.14.2, brotli 1.2.1, brotlicffi 1.2.1.0, certifi 2026.10.18, filelock 4.0.9, fsspec 2026.6.0, lightning and pytorch-lightning 2.6.6, mako 1.3.12, msgpack 1.2.1, pillow 12.3.0, transformers 5.12.1, urllib3 2.7.0, virtualenv 21.14.10, weasyprint 70.0. Only `uv.lock` changed.
 
 ### Fixed
 
+- Tests drop inherited GIT_* variables, so fixture repos built during the pre-push hook no longer act on the real repository.
 - Choosing a saved voice name on part of a split line no longer fails with "This turn's source changed; refresh saved voice names."
 
 - The "Line removed" notice no longer stays on screen after a recording ends.

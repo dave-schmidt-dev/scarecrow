@@ -37,6 +37,17 @@ _TEST_PEER_VERIFY_SLACK_SECONDS = 5.0
 
 
 @pytest.fixture(autouse=True)
+def _no_inherited_git_env(monkeypatch):
+    """Drop GIT_* variables a git hook exports (GIT_DIR, GIT_INDEX_FILE, ...).
+
+    Fixture repos built with ``git init``/``commit`` would otherwise act on the real
+    repository when the suite runs from the pre-push hook.
+    """
+    for key in [k for k in os.environ if k.startswith("GIT_")]:
+        monkeypatch.delenv(key)
+
+
+@pytest.fixture(autouse=True)
 def _fixture_listener_uids(request, monkeypatch):
     """Keep lsof startup outside fixture-server transport and command deadlines.
 
