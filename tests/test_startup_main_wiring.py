@@ -163,7 +163,9 @@ def test_main_finally_uses_app_cleanup_hook(tmp_path):
         assert result["source_closed"] and result["system_closed"]
         assert result["raw_closed"] and result["server_stopped"]
         assert result["close_calls"] == result["runtime_shutdown_calls"] == 1
-        assert result["server_close_calls"] == 2  # Idempotent loop + main finally.
+        # Loop and main finally both close; a signal landing before the serve
+        # loop enters its try leaves only main's close. Either is complete.
+        assert result["server_close_calls"] in (1, 2) and result["server_stopped"]
         assert not result["socket_exists"]
         assert result["active"] and result["postprocessing_pending"]
 
@@ -178,7 +180,9 @@ def test_main_registers_sigterm_handler_that_triggers_cleanup(tmp_path, terminat
         assert result["source_closed"] and result["system_closed"]
         assert result["raw_closed"] and not result["incomplete"]
         assert result["close_calls"] == result["runtime_shutdown_calls"] == 1
-        assert result["server_close_calls"] == 2  # Idempotent loop + main finally.
+        # Loop and main finally both close; a signal landing before the serve
+        # loop enters its try leaves only main's close. Either is complete.
+        assert result["server_close_calls"] in (1, 2) and result["server_stopped"]
         assert not result["socket_exists"]
         assert result["active"] and result["postprocessing_pending"]
 
