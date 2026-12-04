@@ -17,6 +17,13 @@ struct ScarecrowSpeakerDecisionEvidenceView: View {
                     .foregroundStyle(Color.scarecrowTextSecondary)
                     .accessibilityIdentifier("scarecrow.speaker.evidence.summary")
             }
+            if evidence.samples.isEmpty {
+                Text("No transcript lines matched this speaker. Skip if you can't tell who it is.")
+                    .scarecrowFont(.caption)
+                    .foregroundStyle(Color.scarecrowTextSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("scarecrow.speaker.evidence.no-samples")
+            }
             ForEach(Array(evidence.samples.enumerated()), id: \.offset) { index, sample in
                 HStack(alignment: .top, spacing: ScarecrowDesign.Spacing.s) {
                     let audio = evidence.sampleAudio.indices.contains(index) ? evidence.sampleAudio[index] : nil
