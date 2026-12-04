@@ -281,7 +281,19 @@ async def test_job_bounds_only_whole_job_loss_is_retranscribed(recording):
     gaps = json.loads((recording / SIDECAR_NAME).read_text())
     base = gaps["intervals"][0]
     partial = {**base, "bounds": "job", "start_s": 40.0, "duration_s": 0.2}
-    whole = {**base, "bounds": "job", "start_s": 50.0}
+    # The shared fixture records under real timing; on a loaded host part of the
+    # dropped job can arrive unarchived. Pin the "whole job" window to exactly
+    # its archived ranges so this test checks classification, not host load.
+    archived = sum(
+        (r["end_frame"] - r["start_frame"]) / r["sample_rate"] for r in base["ranges"]
+    )
+    whole = {
+        **base,
+        "bounds": "job",
+        "start_s": 50.0,
+        "duration_s": archived,
+        "unlocated": [],
+    }
     none = {**base, "bounds": "none", "ranges": [], "start_s": 60.0}
     gaps["intervals"] = [partial, whole, none]
     (recording / SIDECAR_NAME).write_text(json.dumps(gaps))
