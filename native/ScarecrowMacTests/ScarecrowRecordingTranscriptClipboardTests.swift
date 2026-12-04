@@ -131,7 +131,7 @@ final class ScarecrowRecordingTranscriptClipboardTests: XCTestCase {
         """)
         XCTAssertNil(pasteboard.data(forType: .png), "The production text writer replaces other flavors.")
         XCTAssertNil(pasteboard.string(forType: .fileURL))
-        XCTAssertEqual(model.transcriptCopyStatusMessage, "Transcript copied.")
+        XCTAssertEqual(model.copyStatusMessage, "Transcript copied.")
     }
 
     func testFailureAndStaleSelectionDoNotReportOrPerformAFalseCopy() async {
@@ -147,7 +147,7 @@ final class ScarecrowRecordingTranscriptClipboardTests: XCTestCase {
            undo: { _, _, _ in throw ScarecrowBridgeClientError.invalidFrame })
         await model.select(first)
         XCTAssertFalse(model.copyTranscript(recordingID: first.canonicalDirectoryName) { _ in false })
-        XCTAssertEqual(model.transcriptCopyStatusMessage, "Transcript could not be copied. Try again.")
+        XCTAssertEqual(model.copyStatusMessage, "Transcript could not be copied. Try again.")
 
         await model.select(second)
         var attemptedWrite = false
@@ -156,7 +156,7 @@ final class ScarecrowRecordingTranscriptClipboardTests: XCTestCase {
             return true
         })
         XCTAssertFalse(attemptedWrite)
-        XCTAssertNil(model.transcriptCopyStatusMessage)
+        XCTAssertNil(model.copyStatusMessage)
     }
 
     func testCopyTranscriptActionStaysVisibleAtNarrowAndWideWidths() async {
@@ -177,6 +177,40 @@ final class ScarecrowRecordingTranscriptClipboardTests: XCTestCase {
             await ScarecrowHostingAccessibility.drain(host)
             let control = await ScarecrowHostingAccessibility.element("scarecrow.recording.copyTranscript", in: host)
             XCTAssertNotNil(control, "Copy Transcript remains available at width \(width).")
+            let summaryControl = await ScarecrowHostingAccessibility.element("scarecrow.recording.copySummary", in: host)
+            XCTAssertNotNil(summaryControl, "Copy Summary remains available at width \(width).")
         }
+    }
+
+    func testCopySummaryCopiesSelectedMarkdownAndReportsFailure() async {
+        let row = ScarecrowRecordingDetailTests.row()
+        let markdown = "## Summary\nFollow-up agreed.\n\n## Action Items\n- [ ] (Alice) Call the office\n"
+        let document = ScarecrowRecordingDocument(
+            sessionID: row.canonicalDirectoryName, sourceSHA256: String(repeating: "a", count: 64), revision: 0,
+            entries: [ScarecrowRecordingDetailTests.entry()], summaryText: markdown)
+        let model = ScarecrowRecordingDetailTests.model(document)
+        await model.select(row)
+        XCTAssertTrue(model.canCopySummary)
+
+        var copied = ""
+        XCTAssertTrue(model.copySummary(recordingID: row.canonicalDirectoryName) { copied = $0; return true })
+        XCTAssertEqual(copied, markdown)
+        XCTAssertEqual(model.copyStatusMessage, "Summary copied.")
+
+        XCTAssertFalse(model.copySummary(recordingID: row.canonicalDirectoryName) { _ in false })
+        XCTAssertEqual(model.copyStatusMessage, "Summary could not be copied. Try again.")
+
+        var attempted = false
+        XCTAssertFalse(model.copySummary(recordingID: "other-recording") { _ in attempted = true; return true })
+        XCTAssertFalse(attempted, "A stale recording id never copies another recording's summary.")
+    }
+
+    func testCopySummaryIsDisabledWithoutSummary() async {
+        let row = ScarecrowRecordingDetailTests.row()
+        let model = ScarecrowRecordingDetailTests.model(ScarecrowRecordingDetailTests.document(row))
+        await model.select(row)
+        XCTAssertFalse(model.canCopySummary)
+        XCTAssertFalse(model.copySummary(recordingID: row.canonicalDirectoryName) { _ in true })
+        XCTAssertNil(model.copyStatusMessage)
     }
 }

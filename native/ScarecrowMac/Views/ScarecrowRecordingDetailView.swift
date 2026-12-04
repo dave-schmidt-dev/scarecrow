@@ -92,7 +92,7 @@ struct ScarecrowRecordingDetailView: View {
             if showsHistory, let document = detail.document {
                 ScarecrowRecordingChangeHistory(document: document)
             }
-            if let status = detail.transcriptCopyStatusMessage {
+            if let status = detail.copyStatusMessage {
                 Text(status).scarecrowFont(.caption)
                     .foregroundStyle(status.contains("could not") ? Color.scarecrowError : Color.scarecrowTextSecondary)
                     .accessibilityIdentifier("scarecrow.recording.copyTranscript.status")
@@ -356,14 +356,15 @@ struct ScarecrowRecordingDetailView: View {
 
     private var actions: some View {
         ViewThatFits(in: .horizontal) {
-            HStack { reloadAction; historyAction; bulkAssignAction; copyTranscriptAction; exportAction; reportAction; undoAction }
+            HStack { reloadAction; historyAction; bulkAssignAction; copyTranscriptAction; copySummaryAction; exportAction; reportAction; undoAction }
             VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
-                HStack { reloadAction; historyAction; bulkAssignAction; copyTranscriptAction }
+                HStack { reloadAction; historyAction; bulkAssignAction; copyTranscriptAction; copySummaryAction }
                 HStack { exportAction; reportAction; undoAction }
             }
             VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
                 HStack { reloadAction; historyAction }
-                HStack { bulkAssignAction; copyTranscriptAction; exportAction }
+                HStack { bulkAssignAction; copyTranscriptAction }
+                HStack { copySummaryAction; exportAction }
                 HStack { reportAction; undoAction }
             }
         }
@@ -398,6 +399,16 @@ struct ScarecrowRecordingDetailView: View {
             }
             .disabled(!detail.canCopyTranscript)
             .accessibilityIdentifier("scarecrow.recording.copyTranscript")
+        }
+    }
+
+    @ViewBuilder private var copySummaryAction: some View {
+        if let row = detail.row {
+            Button("Copy Summary", systemImage: "doc.on.doc") {
+                detail.copySummary(recordingID: row.canonicalDirectoryName)
+            }
+            .disabled(!detail.canCopySummary)
+            .accessibilityIdentifier("scarecrow.recording.copySummary")
         }
     }
 

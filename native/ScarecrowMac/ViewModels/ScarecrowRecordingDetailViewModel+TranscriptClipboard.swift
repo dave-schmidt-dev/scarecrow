@@ -20,7 +20,7 @@ extension ScarecrowRecordingDetailViewModel {
         guard canCopyTranscript, row?.canonicalDirectoryName == recordingID,
               document?.sessionID == recordingID, let text = transcriptClipboardText else { return false }
         let copied = write(text)
-        transcriptCopyStatusMessage = copied ? "Transcript copied." : "Transcript could not be copied. Try again."
+        copyStatusMessage = copied ? "Transcript copied." : "Transcript could not be copied. Try again."
         return copied
     }
 

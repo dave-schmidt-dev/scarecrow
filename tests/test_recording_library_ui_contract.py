@@ -137,6 +137,12 @@ def test_detail_mutation_receipts_drafts_and_snapshot_rendering_are_connected():
     assert 'Button("Copy Transcript"' in view
     assert "detail.copyTranscript(recordingID: row.canonicalDirectoryName)" in view
     assert "scarecrow.recording.copyTranscript.status" in view
+    assert 'Button("Copy Summary"' in view
+    assert "detail.copySummary(recordingID: row.canonicalDirectoryName)" in view
+    summary_clipboard = (
+        MAC / "ViewModels/ScarecrowRecordingDetailViewModel+SummaryClipboard.swift"
+    ).read_text()
+    assert "ScarecrowClipboardTextWriter.write(text, to: .general)" in summary_clipboard
     assert "ScarecrowTranscriptTimelineItem.merge(" in transcript_clipboard
     assert "document.speakerSplitParts(for: entry)" in transcript_clipboard
     assert (

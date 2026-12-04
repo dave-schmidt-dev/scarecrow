@@ -43,6 +43,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 
 ### Added
 
+- A Copy Summary button on the recording page copies the summary as Markdown, next to Copy Transcript.
 - Mac 0.10.0 adds per-person voice reference management in Settings > Voices.
 - Plain-microphone debug logs show why a speech batch ended and how long it waited.
 
