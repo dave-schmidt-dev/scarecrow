@@ -159,9 +159,11 @@ def _summary_job(runtime):
     """Freeze the exact selected, qualified summary owner and settings."""
     from scarecrow import config
 
+    selection = runtime.component_selection_snapshot()
     job = SummaryJob(
-        runtime.component_selection_snapshot(),
-        GenerationSettings(
+        selection,
+        GenerationSettings.for_asset(
+            selection.asset,
             config.SUMMARIZER_OUTPUT_BUDGET,
             chars_per_token=config.SUMMARIZER_CHARS_PER_TOKEN,
         ),

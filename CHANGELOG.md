@@ -7,6 +7,8 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 
 ### Changed
 
+- Default live and post-call summaries now use local Qwen4-35B-A3B Q8_0, with all three shards validated and hashed as one selected asset. Qwen4 runs in an authenticated loopback llama-server 1.1.1+ owned by Scarecrow; the live scheduler pauses and terminates that complete process group. Explicit legacy GGUF selections keep their prior runtime and sampling settings.
+- Mac 0.13.0 labels live and post-call summaries as Qwen4 and uses the prepared local Qwen4 runtime.
 - The README now opens with what Scarecrow does, its pre-1.0 status and the not-yet-public `speech-stack` dependency. Maintainer process moved under Development, and links to local-only files were removed.
 - Renumbered the package and its past releases to 0.x (4.1.0 is now 0.5.0, 4.0.1 is 0.4.1, 4.0.0 is 0.4.0, 3.0.0 is 0.3.0, 2.0.0 is 0.2.0). Scarecrow is pre-1.0 and its interfaces may still change.
 - Replaced real names, course codes and recording names in examples, help text and tests with placeholders. Benchmark result reports are now local only, `.env` files are ignored, and a gitleaks secret scan runs before each commit.

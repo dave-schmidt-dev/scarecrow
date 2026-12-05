@@ -424,16 +424,14 @@ def test_live_summary_env_var_enables(monkeypatch: pytest.MonkeyPatch) -> None:
     assert Config().LIVE_SUMMARY is True
 
 
-def test_live_summary_gguf_default_is_benchmarked_12b(
+def test_live_summary_gguf_default_is_qwen4_first_shard(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Default live GGUF is the 12B selected by benchmarks/live_summary_cadence.py."""
+    """Default live GGUF points at the first Qwen4 shard."""
     monkeypatch.setenv("LOCAL_MODELS_DIR", str(tmp_path))
     cfg = Config()
     assert (
-        tmp_path
-        / "gemma-4-repaired"
-        / "gemma-4-12b-it-qat-q4_0-2026-07-15-repaired.gguf"
+        tmp_path / "qwen4-35b" / "Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf"
     ) == cfg.LIVE_SUMMARY_GGUF
 
 

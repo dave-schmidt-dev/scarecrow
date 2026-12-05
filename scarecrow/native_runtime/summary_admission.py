@@ -223,7 +223,8 @@ def _capture_summary_job(
         selection = Selection(revision=selection.revision, asset=asset)
     return SummaryJob(
         selection,
-        GenerationSettings(
+        GenerationSettings.for_asset(
+            selection.asset,
             source_cfg.SUMMARIZER_OUTPUT_BUDGET,
             chars_per_token=source_cfg.SUMMARIZER_CHARS_PER_TOKEN,
         ),

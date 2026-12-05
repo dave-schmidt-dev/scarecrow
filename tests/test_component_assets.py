@@ -119,6 +119,59 @@ def test_metadata_presence_is_not_load_evidence(asset_path):
     assert asset.size == asset_path.stat().st_size
 
 
+def test_sharded_asset_hashes_and_validates_every_ordered_part(tmp_path):
+    paths = []
+    for number in range(3):
+        path = tmp_path / f"Qwen4-35B-A3B-Q8_0-{number + 1:05d}-of-00003.gguf"
+        path.write_bytes(
+            gguf_bytes(
+                architecture="qwen4",
+                extra={
+                    "split.no": number,
+                    "split.count": 3,
+                    "split.tensors.count": 3,
+                },
+                payload=bytes([number]) * 4,
+            )
+        )
+        paths.append(path)
+
+    asset = inspect_asset(paths[0])
+    assert asset.path == str(paths[0])
+    assert asset.shards == tuple(map(str, paths[1:]))
+    assert asset.metadata.architecture == "qwen4"
+    assert asset.metadata.split_count == 3
+    assert asset.metadata.total_tensor_count == 3
+    assert asset.size == sum(path.stat().st_size for path in paths)
+
+    paths[1].write_bytes(paths[1].read_bytes()[:-1] + b"x")
+    changed = inspect_asset(paths[0])
+    assert changed.sha256 != asset.sha256
+
+
+@pytest.mark.parametrize("missing_number", [1, 2])
+def test_sharded_asset_rejects_missing_parts(tmp_path, missing_number):
+    for number in range(3):
+        if number + 1 == missing_number:
+            continue
+        path = tmp_path / f"model-{number + 1:05d}-of-00003.gguf"
+        path.write_bytes(
+            gguf_bytes(
+                architecture="qwen4",
+                extra={
+                    "split.no": number,
+                    "split.count": 3,
+                    "split.tensors.count": 3,
+                },
+            )
+        )
+    first = tmp_path / "model-00001-of-00003.gguf"
+    if missing_number == 1:
+        first = tmp_path / "model-00002-of-00003.gguf"
+    with pytest.raises((FileNotFoundError, ValueError)):
+        inspect_asset(first)
+
+
 @pytest.mark.parametrize(
     "data",
     [

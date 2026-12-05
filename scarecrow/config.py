@@ -55,7 +55,7 @@ def _parse_summarizer_backend(value: str) -> str:
 
 
 def _default_summarizer_gguf_path() -> Path:
-    """The post-stop summarizer's default repaired Gemma 4 26B on disk.
+    """The post-stop summarizer's default Qwen4 first shard on disk.
 
     Mirrors ``summarizer._resolve_standard_gguf`` (root overridable via
     ``LOCAL_MODELS_DIR``) without requiring the file to exist yet; the live
@@ -68,14 +68,14 @@ def _default_summarizer_gguf_path() -> Path:
     )
     filename = os.environ.get(
         "SCARECROW_SUMMARIZER_GGUF_STD_FILENAME",
-        "gemma-4-26B_q4_0-it-2026-07-15-repaired.gguf",
+        "Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf",
     )
-    return models_root / "gemma-4-repaired" / filename
+    return models_root / "qwen4-35b" / filename
 
 
-# Selected by benchmarks/live_summary_cadence.py (see its results.json):
-# the 26B missed the STT-lag bar, so the largest passing model is the 12B.
-LIVE_SUMMARY_GGUF_FILENAME = "gemma-4-12b-it-qat-q4_0-2026-07-15-repaired.gguf"
+# Qwen4 is selected for both live and post-call summaries. The first split
+# filename is passed to llama.cpp, which resolves its ordered sibling shards.
+LIVE_SUMMARY_GGUF_FILENAME = "Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf"
 
 
 def _parse_live_summary_gguf(value: str | None) -> Path:
@@ -374,12 +374,10 @@ class Config:
         )
     )
 
-    # Summarizer (local LLM). GGUF via llama-cpp-python is the CANONICAL, supported
-    # backend: same model (Gemma 4 26B-A4B MoE), migrated MLX → GGUF/llama.cpp in
-    # the system-wide standardization on llama.cpp (a runtime/quant change, not a
-    # model swap; the model-study verdict kept Gemma for summarization). The old
-    # mlx-vlm backend was removed (mlx-vlm 0.6.4 could not load the Gemma family);
-    # a leftover "mlx" setting reads as "gguf".
+    # Summarizer (local LLM). Qwen4 GGUF uses an owned, compatible llama-server;
+    # explicitly selected legacy GGUFs retain llama-cpp-python. Ollama and
+    # LM Studio remain explicit opt-ins only. A leftover "mlx" setting reads
+    # as "gguf".
     SUMMARIZER_BACKEND: str = field(
         default_factory=lambda: _parse_summarizer_backend(
             os.environ.get("SCARECROW_SUMMARIZER_BACKEND", "gguf")
@@ -397,21 +395,22 @@ class Config:
             "SCARECROW_SUMMARIZER_SERVICE_MODEL", ""
         ).strip()
     )
-    # Primary GGUF: resolved directly from the HF cache by repo + filename via
-    # huggingface_hub (no snapshot-hash hardcoding). Google's QAT Q4_0 build.
+    # Primary GGUF: resolve the installed Qwen4 first shard from the local HF
+    # cache. Network access is disabled by local_files_only in discovery.
     SUMMARIZER_GGUF_REPO_ID: str = field(
         default_factory=lambda: os.environ.get(
             "SCARECROW_SUMMARIZER_GGUF_REPO_ID",
-            "google/gemma-4-26B-A4B-it-qat-q4_0-gguf",
+            "ggml-org/Qwen4-35B-A3B-GGUF",
         )
     )
     SUMMARIZER_GGUF_FILENAME: str = field(
         default_factory=lambda: os.environ.get(
-            "SCARECROW_SUMMARIZER_GGUF_FILENAME", "gemma-4-26B_q4_0-it.gguf"
+            "SCARECROW_SUMMARIZER_GGUF_FILENAME",
+            "Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf",
         )
     )
     # Standard local-models filename: the repaired GGUF now lives on-disk at
-    # ~/models/gemma-4-repaired/<this> (root overridable via LOCAL_MODELS_DIR;
+    # ~/models/qwen4-35b/<this> (root overridable via LOCAL_MODELS_DIR;
     # see summarizer._resolve_standard_gguf). Resolved BEFORE the HF-cache
     # glob fallback but AFTER the explicit SCARECROW_SUMMARIZER_GGUF_* config
     # above. Distinct from SUMMARIZER_GGUF_FILENAME (the HF-artifact name used
@@ -419,13 +418,13 @@ class Config:
     SUMMARIZER_GGUF_STD_FILENAME: str = field(
         default_factory=lambda: os.environ.get(
             "SCARECROW_SUMMARIZER_GGUF_STD_FILENAME",
-            "gemma-4-26B_q4_0-it-2026-07-15-repaired.gguf",
+            "Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf",
         )
     )
     # Fallback glob over the HF hub cache when the repo+file above is absent
     # (e.g. benchmark builds). Matched case-INSENSITIVELY, so this uppercase
     # "-GGUF" still finds Google's lowercase "-gguf" repo directory.
-    SUMMARIZER_MODEL_PATTERN: str = "*gemma-4-*-GGUF"  # GGUF fallback pattern
+    SUMMARIZER_MODEL_PATTERN: str = "*qwen4*35b*GGUF"  # GGUF fallback pattern
     SUMMARIZER_OUTPUT_BUDGET: int = 4096  # max tokens for summary output
     SUMMARIZER_CHARS_PER_TOKEN: int = 4  # rough heuristic for token estimation
     # KV-cache sizing is driven by n_ctx (see summarizer._compute_ctx_size, which
@@ -462,7 +461,7 @@ class Config:
 
     # Live running summary while recording (scarecrow/live_summary). Default
     # on; the literal "0" (or false/no/off) disables it. The GGUF defaults to
-    # the post-stop summarizer's repaired Gemma 4 26B on disk (see
+    # the post-stop summarizer's Qwen4 model on disk (see
     # _default_summarizer_gguf_path); the post-stop summary stays authoritative.
     LIVE_SUMMARY: bool = field(
         default_factory=lambda: (

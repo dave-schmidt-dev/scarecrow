@@ -8,7 +8,7 @@ enum ScarecrowComponentRole: String, CaseIterable, Identifiable, Sendable {
         case .transcription: return "Transcription · Parakeet STT"
         case .diarization: return "Diarization · pyannote"
         case .voiceIdentification: return "Voice identification · WeSpeaker"
-        case .summarization: return "Summarization · Gemma GGUF"
+        case .summarization: return "Summarization · Qwen4 GGUF"
         }
     }
 }

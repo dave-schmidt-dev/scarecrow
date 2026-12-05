@@ -18,6 +18,7 @@ MAX_ARRAY_ITEMS = 1_000_000
 MAX_ARRAY_VALUES = 2_000_000
 MAX_VALUES = 1_000_000
 SMALL_ARRAY = 4096
+QWEN4_ARCHITECTURES = frozenset({"qwen4", "qwen4exp"})
 # ggml block element counts and byte sizes (ggml-common.h block structures).
 LAYOUTS = {
     0: (1, 4),
@@ -33,6 +34,7 @@ LAYOUTS = {
     13: (256, 176),
     14: (256, 210),
     15: (256, 292),
+    20: (32, 18),
     30: (1, 2),
 }
 
@@ -46,6 +48,14 @@ class GGUFMetadata:
     quantization: int | None
     license: str | None
     tensor_count: int
+    split_index: int = 0
+    split_count: int = 1
+    total_tensor_count: int = 0
+
+    def __post_init__(self) -> None:
+        """Normalize legacy single-file metadata to its known tensor count."""
+        if self.total_tensor_count == 0:
+            object.__setattr__(self, "total_tensor_count", self.tensor_count)
 
 
 class Reader:
@@ -131,7 +141,7 @@ def inspect_metadata(stream: BinaryIO, size: int) -> GGUFMetadata:
     if reader.read(4) != b"GGUF" or reader.number("I") not in (2, 3):
         raise ValueError("Unsupported GGUF magic/version")
     tensors, entries = reader.number("Q"), reader.number("Q")
-    if not 0 < tensors <= MAX_ITEMS or entries > MAX_ITEMS:
+    if tensors > MAX_ITEMS or entries > MAX_ITEMS:
         raise ValueError("Invalid GGUF counts")
     metadata = {}
     kinds = {}
@@ -144,15 +154,39 @@ def inspect_metadata(stream: BinaryIO, size: int) -> GGUFMetadata:
         kind = reader.number("I")
         metadata[key] = reader.value(kind)
         kinds[key] = kind
+    split_keys = {"split.no", "split.count", "split.tensors.count"}
+    present_split_keys = split_keys.intersection(metadata)
+    if present_split_keys and present_split_keys != split_keys:
+        raise ValueError("Incomplete GGUF shard metadata")
+    split_index = metadata.get("split.no", 0)
+    split_count = metadata.get("split.count", 1)
+    total_tensor_count = metadata.get("split.tensors.count", tensors)
+    if (
+        type(split_index) is not int
+        or type(split_count) is not int
+        or type(total_tensor_count) is not int
+        or not 1 <= split_count <= 256
+        or not 0 <= split_index < split_count
+        or (split_count == 1 and split_index != 0)
+        or (split_count == 1 and tensors == 0)
+        or total_tensor_count == 0
+        or not tensors <= total_tensor_count <= split_count * MAX_ITEMS
+    ):
+        raise ValueError("Invalid GGUF shard metadata")
     architecture = metadata.get("general.architecture")
-    if not isinstance(architecture, str) or not re.fullmatch("[a-z0-9]+", architecture):
+    metadata_only_shard = split_count > 1 and split_index > 0 and architecture is None
+    if metadata_only_shard:
+        if set(metadata) != split_keys:
+            raise ValueError("Invalid metadata-only GGUF shard")
+        architecture = ""
+    elif not isinstance(architecture, str) or not re.fullmatch(
+        "[a-z0-9]+", architecture
+    ):
         raise ValueError("Missing/invalid architecture")
     if architecture == "clip" or any(k.startswith("clip.") for k in metadata):
         raise ValueError("Projector is not a standalone language model")
     if metadata.get("general.type", "model") != "model":
         raise ValueError("Not a standalone model")
-    if any(k.startswith("split.") for k in metadata):
-        raise ValueError("Sharded assets are unsupported")
     alignment = metadata.get("general.alignment", 32)
     if (
         type(alignment) is not int
@@ -184,9 +218,11 @@ def inspect_metadata(stream: BinaryIO, size: int) -> GGUFMetadata:
             raise ValueError("Invalid tensor block/alignment")
         length = math.prod(shape) // block * width
         ranges.append((offset, offset + length))
-    if quantized and (
-        kinds.get("general.quantization_version") != 4
-        or metadata["general.quantization_version"] <= 0
+    quantization_version = metadata.get("general.quantization_version")
+    if (
+        quantized
+        and not metadata_only_shard
+        and (type(quantization_version) is not int or quantization_version <= 0)
     ):
         raise ValueError("Missing quantization version")
     start = (stream.tell() + alignment - 1) // alignment * alignment
@@ -199,7 +235,10 @@ def inspect_metadata(stream: BinaryIO, size: int) -> GGUFMetadata:
         if key in metadata and (kinds[key] != 8 or len(metadata[key]) > 512):
             raise ValueError("Invalid descriptive metadata")
     quantization = metadata.get("general.file_type")
-    if quantization is not None and kinds["general.file_type"] != 4:
+    if quantization is not None and (
+        type(quantization) is not int
+        or kinds["general.file_type"] not in (4, 5, 10, 11)
+    ):
         raise ValueError("Invalid file type")
     return GGUFMetadata(
         architecture,
@@ -207,6 +246,9 @@ def inspect_metadata(stream: BinaryIO, size: int) -> GGUFMetadata:
         quantization,
         metadata.get("general.license"),
         tensors,
+        split_index,
+        split_count,
+        total_tensor_count,
     )
 
 

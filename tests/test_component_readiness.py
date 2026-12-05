@@ -74,7 +74,7 @@ def test_exact_four_roles_without_default_selections_or_observations():
         "Parakeet STT",
         "pyannote",
         "WeSpeaker",
-        "Gemma GGUF",
+        "Qwen4 GGUF",
     ]
     assert all(row.configured is None for row in rows)
     assert all(row.state == ReadinessState.UNKNOWN for row in rows)

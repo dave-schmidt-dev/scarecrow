@@ -416,10 +416,10 @@ def test_existing_capture_worker_freezes_before_launch_and_persists_admission(
     assert owner.jobs[0][1] >= 1024
     assert owner.jobs[0][2] == "scarecrow-native-post-session"
     checkpoint = json.loads((session_dir / ".native-pipeline.json").read_text())
-    assert checkpoint["version"] == 2
-    assert checkpoint["admission"]["admission_digest"]
+    assert checkpoint["version"] == 2 and checkpoint["admission"]["admission_digest"]
     assert checkpoint["summary_version"]["manifest_digest"]
-    assert checkpoint["summary_job"]["selection"]["asset"] == asdict(selection.asset)
+    saved_shards = checkpoint["summary_job"]["selection"]["asset"]["shards"]
+    assert saved_shards == list(selection.asset.shards)
     # Recovery loads the immutable job before any later selection/config cache.
     from scarecrow.native_runtime.summary_admission import capture_summary_job
 

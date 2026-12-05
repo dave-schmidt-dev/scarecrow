@@ -9,8 +9,8 @@ import sys
 from pathlib import Path
 
 from scarecrow import config
-from scarecrow.components.assets import inspect_asset
-from scarecrow.components.gguf_metadata import GGUFMetadata, inspect_metadata
+from scarecrow.components.assets import inspect_asset, inspect_asset_metadata
+from scarecrow.components.gguf_metadata import GGUFMetadata
 
 from .footer import log
 
@@ -20,6 +20,7 @@ from .footer import log
 
 _MODEL_PATTERNS: dict[str, str] = {
     "gemma4": "*gemma-4-*-GGUF",
+    "qwen4-35b": "*qwen4*35b*GGUF",
 }
 
 
@@ -35,7 +36,7 @@ def _inspect_metadata_only(path: Path) -> GGUFMetadata | None:
                 or not 0 < file_stat.st_size <= 64 * 1024**3
             ):
                 return None
-            return inspect_metadata(stream, file_stat.st_size)
+            return inspect_asset_metadata(path.absolute())
     except (OSError, ValueError):
         return None
 
@@ -82,7 +83,7 @@ def _resolve_configured_gguf() -> Path | None:
 def _resolve_standard_gguf() -> Path | None:
     """Resolve the summarizer GGUF from the standard local-models directory.
 
-    Defaults to ``~/models/gemma-4-repaired/<config.SUMMARIZER_GGUF_STD_FILENAME>``.
+    Defaults to ``~/models/qwen4-35b/<config.SUMMARIZER_GGUF_STD_FILENAME>``.
     The root is overridable via the ``LOCAL_MODELS_DIR`` environment variable
     (read fresh on each call, never cached at import time, so tests can patch
     it per-case). This is the primary on-disk home for the repaired GGUF,
@@ -94,7 +95,7 @@ def _resolve_standard_gguf() -> Path | None:
             os.environ.get("LOCAL_MODELS_DIR") or str(Path.home() / "models")
         )
     )
-    candidate = models_root / "gemma-4-repaired" / config.SUMMARIZER_GGUF_STD_FILENAME
+    candidate = models_root / "qwen4-35b" / config.SUMMARIZER_GGUF_STD_FILENAME
     if _eligible(candidate):
         log.debug("Resolved standard-dir GGUF: %s", candidate)
         return candidate
@@ -134,8 +135,8 @@ def _discover_gguf(model_pattern: str | None = None) -> Path | None:
          ``SCARECROW_SUMMARIZER_GGUF_*`` config, robust and hash-free. Always
          wins when present.
       2. The standard local-models directory (``_resolve_standard_gguf``) —
-         ``~/models/gemma-4-repaired/…`` (or ``LOCAL_MODELS_DIR``) — the
-         default on-disk home for the repaired GGUF.
+         ``~/models/qwen4-35b/…`` (or ``LOCAL_MODELS_DIR``) — the default
+         on-disk home for the Qwen4 GGUF.
       3. A case-insensitive glob over the HF hub cache using the fallback
          pattern (or an explicit *model_pattern* for benchmark builds) — the
          legacy path.
@@ -149,8 +150,8 @@ def _discover_gguf(model_pattern: str | None = None) -> Path | None:
 
     The glob is deliberately case-insensitive: the default pattern's uppercase
     ``-GGUF`` must still match Google's lowercase ``…-gguf`` repo directory.
-    Projectors, shards and incomplete assets are rejected using GGUF metadata
-    and tensor ranges. Filenames never establish structural eligibility.
+    Projectors and incomplete shard sets are rejected using GGUF metadata and
+    tensor ranges. Filenames never establish structural eligibility.
     """
     if model_pattern is None:
         configured = _resolve_configured_gguf()

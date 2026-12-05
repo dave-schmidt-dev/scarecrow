@@ -6,14 +6,16 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from scarecrow.components.assets import inspect_asset
 from scarecrow.live_speaker_labels import append_op
 from scarecrow.summarizer import (
     _generate,
     summarize_session,
     summarize_session_segments,
 )
-from scarecrow.summarizer.backends import bind_summary_job
+from scarecrow.summarizer.backends import GenerationSettings, bind_summary_job
 from scarecrow.summarizer.generation import admit_generation, overlay_live_speakers
+from tests.test_component_assets import gguf_bytes
 from tests.test_summary_requests import (
     ExistingOwner,
     FakeCompletion,
@@ -49,6 +51,29 @@ def test_generate_loads_model_and_returns_text(tmp_path: Path) -> None:
     messages = call_kw["messages"]
     assert any(m["role"] == "system" for m in messages)
     assert any(m["role"] == "user" for m in messages)
+
+
+def test_qwen4_uses_card_sampling_while_legacy_models_keep_prior_defaults(tmp_path):
+    qwen_path = tmp_path / "qwen4.gguf"
+    qwen_path.write_bytes(gguf_bytes(architecture="qwen4"))
+    gemma_path = tmp_path / "custom.gguf"
+    gemma_path.write_bytes(gguf_bytes(architecture="gemma4"))
+
+    qwen = GenerationSettings.for_asset(inspect_asset(qwen_path), 4096)
+    legacy = GenerationSettings.for_asset(inspect_asset(gemma_path), 4096)
+    assert (qwen.temperature, qwen.top_p, qwen.top_k, qwen.min_p) == (
+        0.7,
+        0.80,
+        20,
+        0.0,
+    )
+    assert (qwen.presence_penalty, qwen.repeat_penalty) == (1.5, 1.0)
+    assert (legacy.temperature, legacy.top_p, legacy.top_k, legacy.repeat_penalty) == (
+        0.3,
+        0.95,
+        40,
+        1.1,
+    )
 
 
 def test_generate_cleans_up_on_error(tmp_path: Path) -> None:

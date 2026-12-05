@@ -67,9 +67,12 @@ class ArchiveComponentJobsMixin(ArchiveComponentJobRunnerMixin):
             if admitted is not None:
                 selection = admitted
 
+        if selection is None:
+            raise ValueError("qualified_existing_local_owner_required")
         job = SummaryJob(
             selection,
-            GenerationSettings(
+            GenerationSettings.for_asset(
+                selection.asset,
                 config.SUMMARIZER_OUTPUT_BUDGET,
                 chars_per_token=config.SUMMARIZER_CHARS_PER_TOKEN,
             ),
@@ -77,11 +80,13 @@ class ArchiveComponentJobsMixin(ArchiveComponentJobRunnerMixin):
         if job.selection is None:
             raise ValueError("qualified_existing_local_owner_required")
         receipt = job.selection.receipt
+        from .production_components import _runtime_for_asset
+
         if (
             not job.selection.load_verified
             or job.selection.asset is None
             or receipt is None
-            or receipt.runtime != "llama-cpp-python"
+            or receipt.runtime != _runtime_for_asset(job.selection.asset)
             or receipt.owner_id
             != getattr(self.component_processing_owner, "owner_id", None)
         ):

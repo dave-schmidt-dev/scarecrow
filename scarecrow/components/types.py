@@ -17,7 +17,7 @@ class ComponentRole(StrEnum):
             self.TRANSCRIPTION: "Parakeet STT",
             self.DIARIZATION: "pyannote",
             self.VOICE_IDENTIFICATION: "WeSpeaker",
-            self.SUMMARIZATION: "Gemma GGUF",
+            self.SUMMARIZATION: "Qwen4 GGUF",
         }[self]
 
 

@@ -4,7 +4,7 @@
 Usage:
     python3 scripts/resummarize.py ~/recordings/2026-03-29_14-30-00
     python3 scripts/resummarize.py ~/recordings/2026-03-29_14-30-00 --diarize
-    python3 scripts/resummarize.py ~/recordings/2026-03-29_14-30-00 --model gemma4
+    python3 scripts/resummarize.py ~/recordings/example-session --model qwen4-35b
     python3 scripts/resummarize.py ~/recordings/2026-03-29_14-30-00 --backend ollama
 """
 
@@ -73,7 +73,7 @@ def main() -> int:
     if len(args) != 1:
         print(
             f"Usage: {sys.argv[0]} <session-dir> [--diarize] "
-            f"[--model gemma4] [--backend gguf|ollama|lmstudio]",
+            f"[--model qwen4-35b|gemma4] [--backend gguf|ollama|lmstudio]",
             file=sys.stderr,
         )
         return 1

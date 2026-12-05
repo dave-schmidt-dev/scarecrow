@@ -80,6 +80,7 @@ class SettingsStore:
         if value["asset"] is not None:
             fields = dict(value["asset"])
             fields["metadata"] = GGUFMetadata(**fields["metadata"])
+            fields["shards"] = tuple(fields.get("shards", ()))
             asset = Asset(**fields)
             if (
                 not Path(asset.path).is_absolute()

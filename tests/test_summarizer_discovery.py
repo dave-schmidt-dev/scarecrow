@@ -18,6 +18,13 @@ from scarecrow.summarizer import (
 )
 from tests.test_component_assets import gguf_bytes
 
+
+@pytest.fixture(autouse=True)
+def legacy_gemma_fallback_pattern(monkeypatch):
+    """Keep legacy Gemma discovery tests explicit about their old candidate set."""
+    monkeypatch.setattr(config, "SUMMARIZER_MODEL_PATTERN", "*gemma-4-*-GGUF")
+
+
 # ---------------------------------------------------------------------------
 # GGUF Discovery
 # ---------------------------------------------------------------------------
@@ -45,6 +52,46 @@ def test_discover_gguf_finds_model(tmp_path: Path) -> None:
         result = _discover_gguf()
 
     assert result == gguf_file
+
+
+def test_qwen_discovery_requires_complete_ordered_shard_set(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hub_root = tmp_path / ".cache" / "huggingface" / "hub"
+    snapshot_dir = (
+        hub_root / "models--ggml-org--Qwen4-35B-A3B-GGUF" / "snapshots" / "revision"
+    )
+    snapshot_dir.mkdir(parents=True)
+    shards = []
+    for number in range(3):
+        shard = snapshot_dir / (f"Qwen4-35B-A3B-Q8_0-{number + 1:05d}-of-00003.gguf")
+        shard.write_bytes(
+            gguf_bytes(
+                architecture="qwen4",
+                extra={
+                    "split.no": number,
+                    "split.count": 3,
+                    "split.tensors.count": 3,
+                },
+            )
+        )
+        shards.append(shard)
+
+    monkeypatch.setattr(config, "SUMMARIZER_MODEL_PATTERN", "*qwen4*35b*GGUF")
+    with (
+        patch("scarecrow.summarizer.gguf_discovery.Path.home", return_value=tmp_path),
+        patch(
+            "scarecrow.summarizer.gguf_discovery._resolve_configured_gguf",
+            return_value=None,
+        ),
+        patch(
+            "scarecrow.summarizer.gguf_discovery._resolve_standard_gguf",
+            return_value=None,
+        ),
+    ):
+        assert _discover_gguf() == shards[0]
+        shards[1].unlink()
+        assert _discover_gguf() is None
 
 
 def test_discover_gguf_does_not_hash_candidates(tmp_path: Path) -> None:
@@ -319,7 +366,7 @@ def test_discover_gguf_prefers_standard_dir(tmp_path: Path) -> None:
     configured-repo resolution and the legacy HF-cache glob: it wins over the
     HF-cache glob, but the explicit configured resolution still wins over it."""
     models_root = tmp_path / "models"
-    std_dir = models_root / "gemma-4-repaired"
+    std_dir = models_root / "qwen4-35b"
     std_dir.mkdir(parents=True)
     std_gguf = std_dir / config.SUMMARIZER_GGUF_STD_FILENAME
     std_gguf.write_bytes(gguf_bytes())

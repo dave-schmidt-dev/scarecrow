@@ -352,7 +352,7 @@ subcommands:
 reprocess options:
   --latest                     Use most recent session in ~/recordings
   --no-diarize                 Skip diarization, summarize only
-  --model <name>               Summarizer model (e.g. gemma4)
+  --model <name>               Summarizer model (qwen4-35b; gemma4 remains explicit)
   --backend <gguf|ollama|lmstudio>  Summarizer backend
 
 examples:

@@ -33,6 +33,32 @@ def test_idempotent_revision_guard_and_relaunch(tmp_path, selection):
     assert first.path.read_bytes() == before
 
 
+def test_sharded_asset_selection_survives_relaunch_and_invalidates_any_part(tmp_path):
+    paths = []
+    for number in range(3):
+        path = tmp_path / f"model-{number + 1:05d}-of-00003.gguf"
+        path.write_bytes(
+            gguf_bytes(
+                architecture="qwen4",
+                extra={
+                    "split.no": number,
+                    "split.count": 3,
+                    "split.tensors.count": 3,
+                },
+            )
+        )
+        paths.append(path)
+    settings = store(tmp_path)
+    saved = settings.save(inspect_asset(paths[0]), expected_revision=0)
+    restored = store(tmp_path).snapshot()
+    assert restored == saved
+    assert restored.asset.shards == tuple(map(str, paths[1:]))
+
+    paths[2].write_bytes(paths[2].read_bytes()[:-1] + b"x")
+    invalid = store(tmp_path).snapshot()
+    assert invalid.invalidated and invalid.receipt is None
+
+
 def test_changed_asset_invalidation_persists(tmp_path, selection):
     receipt = LoadReceipt("synthetic-owner", selection.sha256, "fixture", True)
     saved = store(tmp_path).save(selection, expected_revision=0, receipt=receipt)

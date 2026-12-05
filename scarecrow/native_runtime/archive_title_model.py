@@ -60,7 +60,9 @@ def admitted_summary_selection(
         receipt = selection.receipt
         if receipt is None:
             return None
-        if receipt.runtime != "llama-cpp-python":
+        from .production_components import _runtime_for_asset
+
+        if receipt.runtime != _runtime_for_asset(selection.asset):
             return None
         if (
             not isinstance(owner_id, str)

@@ -11,8 +11,13 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from scarecrow import config
-from scarecrow.components.assets import Asset, LoadReceipt, inspect_asset
-from scarecrow.components.gguf_metadata import GGUFMetadata
+from scarecrow.components.assets import (
+    Asset,
+    LoadReceipt,
+    inspect_asset,
+    inspect_gguf_metadata,
+)
+from scarecrow.components.gguf_metadata import QWEN4_ARCHITECTURES, GGUFMetadata
 from scarecrow.components.settings_store import Selection
 
 from . import gguf_discovery
@@ -34,6 +39,8 @@ class GenerationSettings:
     top_k: int = 40
     top_p: float = 0.95
     chars_per_token: int = 4
+    presence_penalty: float = 0.0
+    min_p: float = 0.0
 
     def __post_init__(self):
         if type(self.output_budget) is not int or not 0 < self.output_budget <= 524288:
@@ -50,6 +57,8 @@ class GenerationSettings:
             self.retry_temperature,
             self.repeat_penalty,
             self.top_p,
+            self.presence_penalty,
+            self.min_p,
         ):
             if type(value) not in (int, float) or not math.isfinite(value):
                 raise ValueError("Invalid sampling value")
@@ -58,10 +67,42 @@ class GenerationSettings:
             or not 0 <= self.retry_temperature <= 2
             or not 0 < self.repeat_penalty <= 2
             or not 0 < self.top_p <= 1
+            or not 0 <= self.presence_penalty <= 2
+            or not 0 <= self.min_p <= 1
             or type(self.top_k) is not int
             or not 0 <= self.top_k <= 1000
         ):
             raise ValueError("Invalid sampling bounds")
+
+    @classmethod
+    def for_asset(
+        cls,
+        asset: Asset | GGUFMetadata | None,
+        output_budget: int,
+        *,
+        chars_per_token: int = 4,
+    ) -> GenerationSettings:
+        """Select Qwen4 card settings while preserving legacy custom defaults."""
+        architecture = (
+            asset.metadata.architecture
+            if isinstance(asset, Asset)
+            else asset.architecture
+            if isinstance(asset, GGUFMetadata)
+            else None
+        )
+        if architecture in QWEN4_ARCHITECTURES:
+            return cls(
+                output_budget,
+                temperature=0.7,
+                retry_temperature=0.7,
+                repeat_penalty=1.0,
+                top_k=20,
+                top_p=0.80,
+                chars_per_token=chars_per_token,
+                presence_penalty=1.5,
+                min_p=0.0,
+            )
+        return cls(output_budget, chars_per_token=chars_per_token)
 
 
 @dataclass(frozen=True)
@@ -72,7 +113,12 @@ class SummaryJob:
     generation: GenerationSettings
 
     def to_payload(self) -> dict:
-        return asdict(self)
+        """Return JSON-shaped job data, preserving tuple-backed shard storage."""
+        payload = asdict(self)
+        asset = payload["selection"].get("asset")
+        if asset is not None:
+            asset["shards"] = list(asset.get("shards", ()))
+        return payload
 
     @classmethod
     def from_payload(cls, payload: dict) -> SummaryJob:
@@ -88,6 +134,7 @@ class SummaryJob:
         if asset is not None:
             asset = dict(asset)
             asset["metadata"] = GGUFMetadata(**asset["metadata"])
+            asset["shards"] = tuple(asset.get("shards", ()))
             fields["asset"] = Asset(**asset)
         if fields.get("receipt") is not None:
             fields["receipt"] = LoadReceipt(**fields["receipt"])
@@ -206,7 +253,17 @@ def _redacted_digest(text: str) -> str:
 
 
 def _load_model(gguf_path: Path, ctx_size: int):
-    """Load a Llama model. Caller owns the returned object's lifetime."""
+    """Load the compatible local runtime for one GGUF architecture."""
+    try:
+        metadata = inspect_gguf_metadata(gguf_path)
+    except (OSError, ValueError):
+        metadata = None
+    if metadata is not None and metadata.architecture in QWEN4_ARCHITECTURES:
+        from .llama_server_backend import LlamaServerBackend
+
+        backend = LlamaServerBackend(gguf_path, ctx_size)
+        backend.load()
+        return backend
     from llama_cpp import Llama
 
     return Llama(
@@ -244,6 +301,10 @@ def _generate(
             top_k=generation.top_k,
             top_p=generation.top_p,
         )
+        if generation.presence_penalty:
+            completion["presence_penalty"] = generation.presence_penalty
+        if generation.min_p:
+            completion["min_p"] = generation.min_p
         messages = [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_content},
@@ -288,6 +349,9 @@ def _generate(
         return _REASONING_ONLY_PLACEHOLDER, total_tokens
     finally:
         if owns_llm:
+            close = getattr(llm, "close", None)
+            if callable(close):
+                close()
             del llm
 
 
@@ -314,6 +378,16 @@ class _GgufBackend:
         return f"ctx {self._ctx_size}"
 
     def load(self) -> None:
+        if self._generation is None:
+            try:
+                metadata = inspect_gguf_metadata(self._gguf_path)
+            except (OSError, ValueError):
+                metadata = None
+            self._generation = GenerationSettings.for_asset(
+                metadata,
+                config.SUMMARIZER_OUTPUT_BUDGET,
+                chars_per_token=config.SUMMARIZER_CHARS_PER_TOKEN,
+            )
         self._llm = _load_model(self._gguf_path, self._ctx_size)
 
     def generate(self, system_prompt: str, user_content: str) -> tuple[str, int]:
@@ -328,6 +402,10 @@ class _GgufBackend:
 
     def prepare_json(self, schema):
         """Check the selected grammar before any completion is requested."""
+        from .llama_server_backend import LlamaServerBackend
+
+        if isinstance(self._llm, LlamaServerBackend):
+            return self._llm.validate_json_schema(schema)
         from scarecrow.rich_transcript.production import check_grammar
 
         try:
@@ -364,6 +442,12 @@ class _GgufBackend:
             repeat_penalty=generation.repeat_penalty,
             top_k=generation.top_k,
             top_p=generation.top_p,
+            **(
+                {"presence_penalty": generation.presence_penalty}
+                if generation.presence_penalty
+                else {}
+            ),
+            **({"min_p": generation.min_p} if generation.min_p else {}),
         )
         choice = response["choices"][0]
         if choice.get("finish_reason") == "length":
@@ -372,6 +456,9 @@ class _GgufBackend:
 
     def close(self) -> None:
         if self._llm is not None:
+            close = getattr(self._llm, "close", None)
+            if callable(close):
+                close()
             del self._llm
             self._llm = None
 
@@ -462,9 +549,7 @@ def _create_backend(
             std_root = os.path.expanduser(
                 os.environ.get("LOCAL_MODELS_DIR") or "~/models"
             )
-            std_path = (
-                f"{std_root}/gemma-4-repaired/{config.SUMMARIZER_GGUF_STD_FILENAME}"
-            )
+            std_path = f"{std_root}/qwen4-35b/{config.SUMMARIZER_GGUF_STD_FILENAME}"
             raise FileNotFoundError(
                 f"No GGUF model found for '{model_label}'. Searched, in order:\n"
                 f"  1. configured repo+file: {config.SUMMARIZER_GGUF_REPO_ID}/"

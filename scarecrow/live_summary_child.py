@@ -13,6 +13,7 @@ import json
 import logging
 import multiprocessing
 import os
+import signal
 import threading
 import time
 import warnings
@@ -93,71 +94,129 @@ def _child_main(conn, gguf_path: str) -> None:  # pragma: no cover - spawn child
     """Load the GGUF once and serve ``("generate", system, user)`` requests."""
     os.nice(19)
     warnings.filterwarnings("ignore")
+    server_runtime = False
     try:
-        import llama_cpp
-        from llama_cpp import Llama, LlamaGrammar
+        from scarecrow.components.assets import inspect_gguf_metadata
+        from scarecrow.components.gguf_metadata import QWEN4_ARCHITECTURES
 
-        model = Llama(
-            model_path=gguf_path,
-            n_ctx=CHILD_CONTEXT,
-            n_gpu_layers=-1,
-            n_threads=CHILD_THREADS,
-            n_batch=CHILD_BATCH,
-            n_ubatch=CHILD_UBATCH,
-            flash_attn=True,
-            verbose=False,
-        )
+        try:
+            metadata = inspect_gguf_metadata(Path(gguf_path))
+        except (OSError, ValueError):
+            metadata = None
+        if metadata is not None and metadata.architecture in QWEN4_ARCHITECTURES:
+            from scarecrow.summarizer.llama_server_backend import LlamaServerBackend
+
+            model = LlamaServerBackend(gguf_path, CHILD_CONTEXT)
+            model.load()
+            server_runtime = True
+        else:
+            import llama_cpp
+            from llama_cpp import Llama, LlamaGrammar
+
+            model = Llama(
+                model_path=gguf_path,
+                n_ctx=CHILD_CONTEXT,
+                n_gpu_layers=-1,
+                n_threads=CHILD_THREADS,
+                n_batch=CHILD_BATCH,
+                n_ubatch=CHILD_UBATCH,
+                flash_attn=True,
+                verbose=False,
+            )
     except Exception as exc:
         conn.send(("error", f"{type(exc).__name__}: {exc}"))
         return
     conn.send(("ready",))
-    while True:
-        try:
-            message = conn.recv()
-        except (EOFError, OSError):
-            return
-        if not message or message[0] != "generate":
-            return
-        try:
-            from scarecrow.live_summary_requests import output_schema
-
-            options = message[3] if len(message) > 3 else {}
+    try:
+        while True:
             try:
-                if options.get("kind") == "format":
-                    exact = options.get("grammar")
-                    if not isinstance(exact, str) or not exact:
-                        raise ValueError("exact-token grammar missing")
-                    grammar = LlamaGrammar.from_string(exact, verbose=False)
-                else:
-                    grammar = LlamaGrammar.from_json_schema(
-                        json.dumps(options.get("schema", output_schema())),
-                        verbose=False,
-                    )
-                if not grammar_accepted(llama_cpp, model, grammar):
-                    raise ValueError("llama.cpp rejected the grammar")
-            except Exception:
-                conn.send(("structural", "generation grammar construction failed"))
-                continue
-            response = model.create_chat_completion(
-                messages=[
-                    {"role": "system", "content": message[1]},
-                    {"role": "user", "content": message[2]},
-                ],
-                max_tokens=min(
-                    CHILD_MAX_TOKENS, options.get("max_tokens", CHILD_MAX_TOKENS)
-                ),
-                grammar=grammar,
-                temperature=0.0,
-            )
-            conn.send(
-                (
-                    "ok",
-                    response["choices"][0]["message"]["content"],
-                    completion_metadata(response),
+                message = conn.recv()
+            except (EOFError, OSError):
+                return
+            if not message or message[0] != "generate":
+                return
+            try:
+                from scarecrow.live_summary_requests import output_schema
+
+                options = message[3] if len(message) > 3 else {}
+                try:
+                    if options.get("kind") == "format":
+                        exact = options.get("grammar")
+                        if not isinstance(exact, str) or not exact:
+                            raise ValueError("exact-token grammar missing")
+                        constraint = (
+                            {"grammar": exact}
+                            if server_runtime
+                            else {
+                                "grammar": LlamaGrammar.from_string(
+                                    exact, verbose=False
+                                )
+                            }
+                        )
+                    else:
+                        schema = options.get("schema", output_schema())
+                        constraint = (
+                            {
+                                "response_format": {
+                                    "type": "json_object",
+                                    "schema": schema,
+                                }
+                            }
+                            if server_runtime
+                            else {
+                                "grammar": LlamaGrammar.from_json_schema(
+                                    json.dumps(schema), verbose=False
+                                )
+                            }
+                        )
+                    if not server_runtime and not grammar_accepted(
+                        llama_cpp, model, constraint["grammar"]
+                    ):
+                        raise ValueError("llama.cpp rejected the grammar")
+                except Exception:
+                    conn.send(("structural", "generation grammar construction failed"))
+                    continue
+                sampling = (
+                    {
+                        "temperature": 0.7,
+                        "top_p": 0.80,
+                        "top_k": 20,
+                        "min_p": 0.0,
+                        "presence_penalty": 1.5,
+                        "repeat_penalty": 1.0,
+                    }
+                    if server_runtime
+                    else {"temperature": 0.0}
                 )
-            )
-        except Exception as exc:
-            conn.send(("error", f"{type(exc).__name__}: {exc}"))
+                response = model.create_chat_completion(
+                    messages=[
+                        {"role": "system", "content": message[1]},
+                        {"role": "user", "content": message[2]},
+                    ],
+                    max_tokens=min(
+                        CHILD_MAX_TOKENS, options.get("max_tokens", CHILD_MAX_TOKENS)
+                    ),
+                    **sampling,
+                    **constraint,
+                )
+                conn.send(
+                    (
+                        "ok",
+                        response["choices"][0]["message"]["content"],
+                        completion_metadata(response),
+                    )
+                )
+            except Exception as exc:
+                conn.send(("error", f"{type(exc).__name__}: {exc}"))
+    finally:
+        if server_runtime:
+            model.close()
+
+
+def _owned_process_group_entry(target, conn, gguf_path, target_args):
+    """Give each model child a process group that includes owned runtimes."""
+    os.setsid()
+    target(conn, gguf_path, *target_args)
 
 
 class SpawnedChild:
@@ -167,8 +226,8 @@ class SpawnedChild:
         ctx = multiprocessing.get_context("spawn")
         self._conn, child_conn = ctx.Pipe()
         self._proc = ctx.Process(
-            target=target or _child_main,
-            args=(child_conn, str(gguf_path), *target_args),
+            target=_owned_process_group_entry,
+            args=(target or _child_main, child_conn, str(gguf_path), target_args),
             daemon=True,
         )
         self._proc.start()
@@ -247,10 +306,19 @@ class SpawnedChild:
     def close(self) -> None:
         """Kill/join the child and close the parent pipe; never raise."""
         with contextlib.suppress(Exception):
+            self.signal(signal.SIGKILL)
             if self._proc.is_alive():
                 self._proc.kill()
             self._proc.join(2.0)
             self._conn.close()
+
+    def signal(self, sig: int) -> None:
+        """Signal the owned process group, including its local model server."""
+        process_group = os.getpgid(self.pid)
+        if process_group == self.pid:
+            os.killpg(process_group, sig)
+        else:
+            os.kill(self.pid, sig)
 
     def terminate_and_reap(self, timeout: float = 5.0) -> bool:
         """Prove child exit within one budget, including a SIGKILL fallback."""
@@ -258,11 +326,13 @@ class SpawnedChild:
         if not self._reap_lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
             return False
         try:
+            with contextlib.suppress(ProcessLookupError):
+                self.signal(signal.SIGTERM)
             if self._proc.is_alive():
-                self._proc.terminate()
+                self._proc.join(min(0.2, max(0.0, deadline - time.monotonic())))
+            with contextlib.suppress(ProcessLookupError):
+                self.signal(signal.SIGKILL)
             self._proc.join(min(0.2, max(0.0, deadline - time.monotonic())))
-            if self._proc.is_alive():
-                self._proc.kill()
             self._proc.join(max(0.0, deadline - time.monotonic()))
             reaped = not self._proc.is_alive() and self._proc.exitcode is not None
             if reaped:

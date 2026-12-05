@@ -128,7 +128,8 @@ class SummaryVersionsMixin:
 
                 job = SummaryJob(
                     selection,
-                    GenerationSettings(
+                    GenerationSettings.for_asset(
+                        selection.asset,
                         config.SUMMARIZER_OUTPUT_BUDGET,
                         chars_per_token=config.SUMMARIZER_CHARS_PER_TOKEN,
                     ),

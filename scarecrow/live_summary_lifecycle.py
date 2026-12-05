@@ -72,7 +72,7 @@ class LiveSummaryLifecycleMixin:
                 len(drops),
                 "stopped" if unstable else "allowed",
             )
-        self._signal(child.pid, signal.SIGKILL)
+        self._signal(child.pid, signal.SIGKILL, child=child)
         with contextlib.suppress(Exception):
             child.close()
 

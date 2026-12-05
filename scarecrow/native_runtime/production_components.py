@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from scarecrow.components.assets import Asset, LoadReceipt
+from scarecrow.components.gguf_metadata import QWEN4_ARCHITECTURES
 from scarecrow.components.types import (
     ComponentRole,
     Observation,
@@ -24,12 +25,22 @@ _DEPENDENCIES = {
     ComponentRole.TRANSCRIPTION: "speech-stack",
     ComponentRole.DIARIZATION: "pyannote-audio",
     ComponentRole.VOICE_IDENTIFICATION: "pyannote-audio",
-    ComponentRole.SUMMARIZATION: "llama-cpp-python",
+    ComponentRole.SUMMARIZATION: "llama-server",
 }
 # Voice embeddings are bundled in the existing pyannote diarization pipeline.
 _OWNER_ID = "native-bridge-summarizer"
 _RUNTIME = "llama-cpp-python"
+_QWEN_RUNTIME = "llama-server"
 _VERIFY_CONTEXT = 2048
+
+
+def _runtime_for_asset(asset: Asset) -> str:
+    """Keep legacy selected GGUFs on their established Python runtime."""
+    return (
+        _QWEN_RUNTIME
+        if asset.metadata.architecture in QWEN4_ARCHITECTURES
+        else _RUNTIME
+    )
 
 
 class InstalledDependencyProbe:
@@ -43,6 +54,38 @@ class InstalledDependencyProbe:
         await asyncio.sleep(0)
         dependency = _DEPENDENCIES[role]
         now = self._clock()
+        if role == ComponentRole.SUMMARIZATION:
+            from scarecrow.summarizer.llama_server_backend import (
+                _server_version,
+                resolve_server_binary,
+            )
+
+            try:
+                binary = resolve_server_binary()
+                version = _server_version(binary)
+            except FileNotFoundError:
+                return Observation(
+                    role,
+                    ReadinessState.MISSING_DEPENDENCY,
+                    now,
+                    "local llama-server runtime lookup",
+                    dependency="llama-server 1.1.1 or newer",
+                )
+            except RuntimeError:
+                return Observation(
+                    role,
+                    ReadinessState.MISSING_DEPENDENCY,
+                    now,
+                    "local llama-server compatibility check",
+                    dependency="llama-server 1.1.1 or newer",
+                )
+            version_text = ".".join(map(str, version))
+            return Observation(
+                role,
+                ReadinessState.UNKNOWN,
+                now,
+                f"installed llama-server {version_text}; runtime identity unavailable",
+            )
         try:
             version = metadata.version(dependency)
         except metadata.PackageNotFoundError:
@@ -81,7 +124,11 @@ class NativeSummarizerProcessingOwner:
         backend = _GgufBackend(
             Path(asset.path),
             _VERIFY_CONTEXT,
-            GenerationSettings(config.SUMMARIZER_OUTPUT_BUDGET),
+            GenerationSettings.for_asset(
+                asset,
+                config.SUMMARIZER_OUTPUT_BUDGET,
+                chars_per_token=config.SUMMARIZER_CHARS_PER_TOKEN,
+            ),
         )
         try:
             progress("Loading explicitly selected summarizer")
@@ -97,7 +144,9 @@ class NativeSummarizerProcessingOwner:
             progress("Closing verification backend")
         finally:
             backend.close()
-        return LoadReceipt(self.owner_id, asset.sha256, _RUNTIME, False)
+        return LoadReceipt(
+            self.owner_id, asset.sha256, _runtime_for_asset(asset), False
+        )
 
     def create_backend(self, job: SummaryJob, ctx_size: int):
         """Create the backend from the admitted asset and frozen generation."""
@@ -109,7 +158,7 @@ class NativeSummarizerProcessingOwner:
             or receipt is None
             or receipt.owner_id != self.owner_id
             or receipt.asset_sha256 != asset.sha256
-            or receipt.runtime != _RUNTIME
+            or receipt.runtime != _runtime_for_asset(asset)
             or receipt.synthetic
         ):
             raise ValueError("A verified pinned selection is required")

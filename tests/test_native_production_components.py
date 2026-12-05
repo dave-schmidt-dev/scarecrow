@@ -2,7 +2,6 @@
 
 import asyncio
 import struct
-from importlib import metadata
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -29,14 +28,14 @@ from scarecrow.summarizer.backends import (
 )
 
 
-def _gguf_bytes(name: str) -> bytes:
+def _gguf_bytes(name: str, architecture: str = "gemma4") -> bytes:
     def text(value: str) -> bytes:
         raw = value.encode()
         return struct.pack("<Q", len(raw)) + raw
 
     data = b"GGUF" + struct.pack("<IQQ", 3, 1, 2)
     for key, value in {
-        "general.architecture": "gemma4",
+        "general.architecture": architecture,
         "general.name": name,
     }.items():
         data += text(key) + struct.pack("<I", 8) + text(value)
@@ -44,9 +43,9 @@ def _gguf_bytes(name: str) -> bytes:
     return data + b"\0" * (-len(data) % 32) + b"\0" * 4
 
 
-def _asset(tmp_path: Path, name: str = "selected"):
+def _asset(tmp_path: Path, name: str = "selected", architecture: str = "gemma4"):
     path = tmp_path / f"{name}.gguf"
-    path.write_bytes(_gguf_bytes(name))
+    path.write_bytes(_gguf_bytes(name, architecture))
     return inspect_asset(path)
 
 
@@ -120,6 +119,14 @@ def test_passive_refresh_uses_metadata_and_never_constructs_backend(
     monkeypatch.setattr(
         "scarecrow.native_runtime.production_components.metadata.version", version
     )
+    monkeypatch.setattr(
+        "scarecrow.summarizer.llama_server_backend.resolve_server_binary",
+        lambda: Path("/synthetic/llama-server"),
+    )
+    monkeypatch.setattr(
+        "scarecrow.summarizer.llama_server_backend._server_version",
+        lambda _binary: (1, 1, 1),
+    )
     service, _, _ = production_component_configuration(
         project_root=Path("/project"), state_root=Path("/project/.state/components")
     )
@@ -128,19 +135,19 @@ def test_passive_refresh_uses_metadata_and_never_constructs_backend(
     assert {row.state for row in rows} == {ReadinessState.UNKNOWN}
     assert all(row.loaded_identity is None for row in rows)
     assert all("runtime identity unavailable" in row.observation.source for row in rows)
-    assert set(lookups) == {"speech-stack", "pyannote-audio", "llama-cpp-python"}
+    assert set(lookups) == {"speech-stack", "pyannote-audio"}
 
 
 def test_missing_dependency_is_actionable_and_installed_runtime_stays_unknown(
     monkeypatch,
 ):
-    def missing(package):
-        if package == "llama-cpp-python":
-            raise metadata.PackageNotFoundError(package)
-        return "1.2.3"
-
     monkeypatch.setattr(
-        "scarecrow.native_runtime.production_components.metadata.version", missing
+        "scarecrow.native_runtime.production_components.metadata.version",
+        lambda _package: "1.2.3",
+    )
+    monkeypatch.setattr(
+        "scarecrow.summarizer.llama_server_backend.resolve_server_binary",
+        lambda: (_ for _ in ()).throw(FileNotFoundError("missing")),
     )
     probe = InstalledDependencyProbe()
 
@@ -150,7 +157,7 @@ def test_missing_dependency_is_actionable_and_installed_runtime_stays_unknown(
     observed = asyncio.run(observe_all())
     summary = next(row for row in observed if row.role is ComponentRole.SUMMARIZATION)
     assert summary.state is ReadinessState.MISSING_DEPENDENCY
-    assert summary.dependency == "llama-cpp-python"
+    assert summary.dependency == "llama-server 1.1.1 or newer"
     assert all(
         row.state is ReadinessState.UNKNOWN
         for row in observed
@@ -159,10 +166,14 @@ def test_missing_dependency_is_actionable_and_installed_runtime_stays_unknown(
 
 
 @pytest.mark.parametrize("fail_load", [False, True])
+@pytest.mark.parametrize(
+    ("architecture", "runtime"),
+    [("gemma4", "llama-cpp-python"), ("qwen4", "llama-server")],
+)
 def test_explicit_verify_uses_only_selected_asset_and_always_closes(
-    tmp_path, monkeypatch, fail_load
+    tmp_path, monkeypatch, fail_load, architecture, runtime
 ):
-    asset = _asset(tmp_path)
+    asset = _asset(tmp_path, architecture=architecture)
     made = []
 
     class FakeBackend:
@@ -188,9 +199,7 @@ def test_explicit_verify_uses_only_selected_asset_and_always_closes(
             owner.verify(asset, progress.append)
     else:
         receipt = owner.verify(asset, progress.append)
-        assert receipt == LoadReceipt(
-            owner.owner_id, asset.sha256, "llama-cpp-python", False
-        )
+        assert receipt == LoadReceipt(owner.owner_id, asset.sha256, runtime, False)
     assert len(made) == 1
     assert made[0].path == Path(asset.path)
     assert made[0].ctx_size == 2048

@@ -66,7 +66,7 @@ def test_create_backend_gguf_not_found_default_path_names_standard_dir() -> None
         _create_backend("gguf")
 
     message = str(exc_info.value)
-    assert "gemma-4-repaired" in message
+    assert "qwen4-35b" in message
     assert (
         "SCARECROW_SUMMARIZER_GGUF_STD_FILENAME" in message
         or "LOCAL_MODELS_DIR" in message
@@ -87,7 +87,7 @@ def test_create_backend_gguf_not_found_benchmark_path_names_hf_cache_only() -> N
 
     message = str(exc_info.value)
     assert "huggingface" in message.lower()
-    assert "gemma-4-repaired" not in message
+    assert "qwen4-35b" not in message
 
 
 def test_gguf_backend_footer_info(tmp_path: Path) -> None:
