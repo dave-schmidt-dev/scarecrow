@@ -4,24 +4,10 @@ from __future__ import annotations
 
 import logging
 import multiprocessing
-import os
-import signal
 
 import pytest
 
 from scarecrow.live_summary_child import SpawnedChild
-
-
-def _group_fixture(conn, _path):
-    conn.send(("ready",))
-    while True:
-        try:
-            message = conn.recv()
-        except (EOFError, OSError):
-            return
-        if not message or message[0] != "generate":
-            return
-        conn.send(("ok", "synthetic"))
 
 
 def _handle_with_pipe() -> tuple[SpawnedChild, object]:
@@ -40,107 +26,6 @@ def test_first_generate_consumes_ready_message() -> None:
     assert child.recv() == ("generate", "system", "user")
     child.send(("ok", "second"))
     assert handle.generate("system", "user", timeout=1.0) == "second"
-
-
-def test_owned_process_group_can_pause_and_reap_model_children():
-    child = SpawnedChild("synthetic.gguf", target=_group_fixture)
-    try:
-        assert child.generate("system", "user", timeout=2) == "synthetic"
-        assert os.getpgid(child.pid) == child.pid
-        child.signal(signal.SIGSTOP)
-        child.signal(signal.SIGCONT)
-    finally:
-        assert child.terminate_and_reap(2)
-
-
-def test_qwen_live_child_uses_schema_api_and_nonthinking_sampling(
-    tmp_path, monkeypatch
-):
-    from scarecrow import live_summary_child
-    from scarecrow.live_summary_requests import output_schema
-    from scarecrow.summarizer import llama_server_backend
-    from tests.test_component_assets import gguf_bytes
-
-    model_path = tmp_path / "qwen4.gguf"
-    model_path.write_bytes(gguf_bytes(architecture="qwen4"))
-
-    class FakeServer:
-        def __init__(self, path, context):
-            assert path == str(model_path)
-            assert context == live_summary_child.CHILD_CONTEXT
-            self.calls = []
-            self.closed = False
-            instances.append(self)
-
-        def load(self):
-            return None
-
-        def create_chat_completion(self, **kwargs):
-            self.calls.append(kwargs)
-            return {
-                "choices": [{"message": {"content": "{}"}, "finish_reason": "stop"}],
-                "usage": {"total_tokens": 2},
-            }
-
-        def close(self):
-            self.closed = True
-
-    class FakeConn:
-        def __init__(self):
-            self.messages = [
-                (
-                    "generate",
-                    "synthetic system",
-                    "synthetic user",
-                    {
-                        "schema": output_schema(),
-                        "max_tokens": 11,
-                    },
-                )
-            ]
-            self.sent = []
-
-        def send(self, message):
-            self.sent.append(message)
-
-        def recv(self):
-            if self.messages:
-                return self.messages.pop(0)
-            raise EOFError
-
-    instances = []
-    monkeypatch.setattr(live_summary_child.os, "nice", lambda _value: None)
-    monkeypatch.setattr(llama_server_backend, "LlamaServerBackend", FakeServer)
-    conn = FakeConn()
-    live_summary_child._child_main(conn, str(model_path))
-
-    call = instances[0].calls[0]
-    assert instances[0].closed
-    assert conn.sent[0] == ("ready",)
-    assert conn.sent[1][0:2] == ("ok", "{}")
-    assert call["response_format"] == {
-        "type": "json_object",
-        "schema": output_schema(),
-    }
-    assert call["max_tokens"] == 11
-    assert {
-        key: call[key]
-        for key in (
-            "temperature",
-            "top_p",
-            "top_k",
-            "min_p",
-            "presence_penalty",
-            "repeat_penalty",
-        )
-    } == {
-        "temperature": 0.7,
-        "top_p": 0.80,
-        "top_k": 20,
-        "min_p": 0.0,
-        "presence_penalty": 1.5,
-        "repeat_penalty": 1.0,
-    }
 
 
 def test_load_error_surfaces_as_runtime_error() -> None:

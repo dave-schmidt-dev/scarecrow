@@ -58,8 +58,7 @@ def _default_summarizer_gguf_path() -> Path:
     """The post-stop summarizer's default Qwen4 first shard on disk.
 
     Mirrors ``summarizer._resolve_standard_gguf`` (root overridable via
-    ``LOCAL_MODELS_DIR``) without requiring the file to exist yet; the live
-    summary child reports a clear status when the GGUF is absent.
+    ``LOCAL_MODELS_DIR``) without requiring the file to exist yet.
     """
     models_root = Path(
         os.path.expanduser(
@@ -73,15 +72,20 @@ def _default_summarizer_gguf_path() -> Path:
     return models_root / "qwen4-35b" / filename
 
 
-# Qwen4 is selected for both live and post-call summaries. The first split
-# filename is passed to llama.cpp, which resolves its ordered sibling shards.
-LIVE_SUMMARY_GGUF_FILENAME = "Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf"
+# Selected by benchmarks/live_summary_cadence.py (see its results.json):
+# the 26B missed the STT-lag bar, so the largest passing model is the 12B.
+LIVE_SUMMARY_GGUF_FILENAME = "gemma-4-12b-it-qat-q4_0-2026-07-15-repaired.gguf"
 
 
 def _parse_live_summary_gguf(value: str | None) -> Path:
     """Resolve SCARECROW_LIVE_SUMMARY_GGUF, defaulting to the benchmarked 12B GGUF."""
     if not value:
-        return _default_summarizer_gguf_path().with_name(LIVE_SUMMARY_GGUF_FILENAME)
+        models_root = Path(
+            os.path.expanduser(
+                os.environ.get("LOCAL_MODELS_DIR") or str(Path.home() / "models")
+            )
+        )
+        return models_root / "gemma-4-repaired" / LIVE_SUMMARY_GGUF_FILENAME
     return Path(value).expanduser()
 
 
@@ -460,9 +464,9 @@ class Config:
     )
 
     # Live running summary while recording (scarecrow/live_summary). Default
-    # on; the literal "0" (or false/no/off) disables it. The GGUF defaults to
-    # the post-stop summarizer's Qwen4 model on disk (see
-    # _default_summarizer_gguf_path); the post-stop summary stays authoritative.
+    # on; the literal "0" (or false/no/off) disables it. The default GGUF is
+    # the benchmark-selected Gemma 4 12B; the post-stop summary stays
+    # authoritative and uses the separately configured Qwen4 summarizer.
     LIVE_SUMMARY: bool = field(
         default_factory=lambda: (
             os.environ.get("SCARECROW_LIVE_SUMMARY", "true").strip().lower()

@@ -79,9 +79,7 @@ class LiveSummarySchedulingMixin:
                 self._resume(child, stopped_since)
         elif self._busy() and not abandoned:
             with self._lock:
-                if self._child is child and self._signal(
-                    child.pid, signal.SIGSTOP, child=child
-                ):
+                if self._child is child and self._signal(child.pid, signal.SIGSTOP):
                     self._child_stopped, self._stopped_since = True, self._clock()
                     self._set_activity("yielding")
 
@@ -90,7 +88,7 @@ class LiveSummarySchedulingMixin:
         with self._lock:
             if self._child is not child or self._stopped_since != stopped_since:
                 return
-            if not self._signal(child.pid, signal.SIGCONT, child=child):
+            if not self._signal(child.pid, signal.SIGCONT):
                 self._set_activity(None)
                 self._drop_child(child, reason=DROP_RESUME_FAILED)
                 return
@@ -107,13 +105,9 @@ class LiveSummarySchedulingMixin:
             self._clock() - open_stop if open_stop is not None else 0.0
         )
 
-    def _signal(self, pid: int, sig: int, *, child=None) -> bool:
+    def _signal(self, pid: int, sig: int) -> bool:
         try:
-            owned_signal = getattr(child, "signal", None)
-            if callable(owned_signal):
-                owned_signal(sig)
-            else:
-                self._signal_fn(pid, sig)
+            self._signal_fn(pid, sig)
             return True
         except Exception:
             log.debug("Live summary signal %s to %s failed", sig, pid, exc_info=True)
