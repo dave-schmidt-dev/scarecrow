@@ -9,6 +9,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 from benchmarks import agenda_coverage_bench as bench
 from scarecrow import agenda_coverage as ac
 from scarecrow.transcript_words import normalize_words
@@ -55,7 +57,7 @@ def test_module_has_no_scheduler_imports_and_expected_constants() -> None:
     assert not (imported & forbidden)
     assert ac.MAX_ITEMS == 40
     assert ac.ITEM_CHARS == 200
-    assert ac.MAX_BATCH_LINES == 48
+    assert ac.MAX_BATCH_LINES == 32
     assert ac.BATCH_BYTES == 8192
     assert ac.MIN_DISCUSSED_LINES == 3
     assert ac.MIN_DISCUSSED_SECONDS == 20
@@ -77,9 +79,9 @@ def test_build_request_numbering_stamps_framing_and_bounds() -> None:
     assert len(item_map) == 40
     assert item_map[1] == "id_1"
     assert item_map[40] == "id_40"
-    assert len(line_map) == 48
+    assert len(line_map) == 32
     assert line_map[1] == "e_1"
-    assert line_map[48] == "e_48"
+    assert line_map[32] == "e_32"
     assert "[1] 1:05 Line 1" in prompt
     assert f"1. Topic 1 {'x' * 192}" in prompt
     assert f"1. Topic 1 {'x' * 193}" not in prompt
@@ -231,7 +233,13 @@ def test_benchmark_help_exits_zero_without_model() -> None:
     assert "--out" in proc.stdout
 
 
-def test_benchmark_harness_writes_grid_and_metrics(tmp_path: Path) -> None:
+def test_benchmark_harness_writes_grid_and_metrics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The canned replies below index lines within 48-line batches; pin that
+    # size so the harness test does not move with the production batch size.
+    monkeypatch.setattr(bench, "MAX_BATCH_LINES", 48)
+    monkeypatch.setattr(ac, "MAX_BATCH_LINES", 48)
     fixture = bench.load_fixture(FIXTURES_DIR / "standup.json")
     batches = bench.split_fixture_batches(fixture["lines"])  # type: ignore[arg-type]
     assert len(batches) == 2

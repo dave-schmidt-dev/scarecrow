@@ -10,7 +10,7 @@ from scarecrow.live_summary_sections import format_stamp
 
 MAX_ITEMS = 40
 ITEM_CHARS = 200
-MAX_BATCH_LINES = 48
+MAX_BATCH_LINES = 32
 BATCH_BYTES = 8192
 MIN_DISCUSSED_LINES = 3
 MIN_DISCUSSED_SECONDS = 20
