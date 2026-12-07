@@ -32,7 +32,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 
 ### Fixed
 
-- Post-call Qwen4 summaries now save successfully when the model uses its configured presence penalty.
+- Post-call Qwen4 summaries now save successfully when the model uses its configured presence penalty. The local server also honors the configured zero minimum token probability.
 
 - The speaker decision card now shows a speaker's own words and plays just those words, even when the speaker never talks at the start of a transcript line. Before, a speaker who only spoke mid-line got no text and no audio. When nothing matches, the card now says so and suggests Skip instead of showing nothing.
 - Tests drop inherited GIT_* variables, so fixture repos built during the pre-push hook no longer act on the real repository.
