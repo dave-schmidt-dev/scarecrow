@@ -257,6 +257,9 @@ def validate_call_evidence(
             "top_k": settings["top_k"],
             "top_p": settings["top_p"],
         }
+        for key in ("presence_penalty", "min_p"):
+            if settings.get(key, 0):
+                expected[key] = settings[key]
         contract = request["identity"].get("citation_contract")
         if "response_format" in kwargs:
             from scarecrow.rich_transcript.source_prompts import MODE, response_schema
