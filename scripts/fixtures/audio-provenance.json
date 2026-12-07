@@ -118,6 +118,14 @@
         "source": "seeded_random_speaker_snapshots_through_the_bridge_writer",
         "generator": "tests/test_native_bridge_live_speaker_deltas.py fixture_frames()",
         "description": "Invented speaker snapshots (line ids, Speaker 1-3, Alice/Bob roster) as the bridge writer framed them; no captured audio, transcript or user data."
+      },
+      {
+        "path": "tests/fixtures/agenda/event_v1.json",
+        "kind": "synthetic",
+        "label": "AGENDA_EVENT_FRAME",
+        "source": "hand_authored_invented_agenda_items_and_line_ids",
+        "generator": "tests/test_agenda_bridge.py test_agenda_event_builder_matches_event_v1_fixture",
+        "description": "One agenda event frame built from invented agenda items, invented line ids and a made-up session path; no captured audio, transcript or user data."
       }
     ],
     "allowed_sensitive_keys": [

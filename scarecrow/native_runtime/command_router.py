@@ -31,12 +31,13 @@ from scarecrow.runtime_protocol import (
     _bounded_text,
 )
 
+from .agenda_handler import AgendaMixin
 from .live_speakers import LiveSpeakersMixin
 from .live_summary_handler import LiveSummaryMixin
 from .primitives import _SOURCE_LABELS, ScarecrowHeadlessCaptureOwner
 
 
-class CommandRouterMixin(LiveSpeakersMixin, LiveSummaryMixin):
+class CommandRouterMixin(LiveSpeakersMixin, LiveSummaryMixin, AgendaMixin):
     """Validated command execution and capture-operation dispatch classification."""
 
     def dispatch_archive_command(self, command):
@@ -166,6 +167,10 @@ class CommandRouterMixin(LiveSpeakersMixin, LiveSummaryMixin):
             return self.handle_live_speaker_op(payload)
         if name is CommandName.LIVE_SUMMARY_SNAPSHOT:
             return self.handle_live_summary_snapshot(payload)
+        if name is CommandName.AGENDA_SET:
+            return self.handle_agenda_set(payload)
+        if name is CommandName.AGENDA_SNAPSHOT:
+            return self.handle_agenda_snapshot(payload)
         if name in {
             CommandName.CAPTURE_SNAPSHOT,
             CommandName.CAPTURE_PREFERENCES,

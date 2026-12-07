@@ -18,6 +18,7 @@ import warnings
 import pytest
 
 from scarecrow import live_summary_child
+from scarecrow.agenda_coverage import output_schema as agenda_output_schema
 from scarecrow.live_summary_child import _child_main, grammar_accepted
 from scarecrow.live_summary_context import OVERVIEW_REWRITE_CHARS
 from scarecrow.live_summary_requests import context_rebase_schema, output_schema
@@ -217,6 +218,7 @@ _PRODUCTION = {
         )
     },
     "format": lambda: {"gbnf": _largest_format_grammar()},
+    "agenda": lambda: {"schema": agenda_output_schema()},
 }
 
 

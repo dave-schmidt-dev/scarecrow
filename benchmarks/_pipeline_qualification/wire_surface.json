@@ -180,9 +180,9 @@
             "exchanges": [
               {
                 "reply": {
-                  "decoded_sha256": "f0fbf9b4291866faf58db39fd1c8a867773fd38a4c951377574cb31c836f0dcf",
-                  "encoded_bytes": 771,
-                  "encoded_sha256": "79a8570c0873418cf3087a7d571aba7d5a5a8cfc2ee90d67244954969a393c87"
+                  "decoded_sha256": "7f1bff43e109926d3160d48b30a67c9f7808d9b77716df9c286475847b941640",
+                  "encoded_bytes": 783,
+                  "encoded_sha256": "d7512444054ce97ff02e6f80c1dc2b0ad2cfa6ac309e4c23b987435cd1fcc958"
                 },
                 "request": {
                   "decoded_sha256": "9b62db015460b7f7c4d8d0ac0fa5ba3e2cc1a4883006b6c0e710fd714ec232e0",
@@ -531,6 +531,14 @@
         [
           "CommandName",
           [
+            [
+              "AGENDA_SET",
+              "agenda_set"
+            ],
+            [
+              "AGENDA_SNAPSHOT",
+              "agenda_snapshot"
+            ],
             [
               "ANNOTATIONS",
               "annotations"
@@ -909,6 +917,10 @@
         [
           "EventName",
           [
+            [
+              "AGENDA",
+              "agenda"
+            ],
             [
               "DECISION_REQUEST",
               "decision_request"

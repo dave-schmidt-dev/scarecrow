@@ -398,6 +398,7 @@ class TeardownMixin:
         # Kill the live summary child before finalizing/renaming and before any
         # post-processing begins; end() never writes summary.md.
         self._end_live_summary()
+        self._end_agenda()
         self._teardown_sources(deadline, retire=False)
         # Archive already-known STT losses before waiting for a worker that may
         # exceed the Stop deadline. On timeout the batch adds its unresolved
@@ -507,6 +508,7 @@ class TeardownMixin:
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
             self._check_terminal_commit()
+            self._end_agenda()
             source.rename(target)
             self._check_terminal_commit()
             (target / ".active").unlink(missing_ok=True)

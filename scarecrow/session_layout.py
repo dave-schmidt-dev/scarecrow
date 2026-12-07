@@ -90,6 +90,10 @@ LIVE_SUMMARY_SEED = StateFile("live_summary_seed.json")
 LIVE_SUMMARY_REJECTS = StateFile("live_summary_rejects.jsonl")
 LIVE_TRANSCRIPT_FORMAT = StateFile("live_transcript_format.json")
 
+# Live agenda document and its automatic coverage state.
+AGENDA = StateFile("agenda.json")
+AGENDA_COVERAGE = StateFile("agenda_coverage.json")
+
 # Prior-recording context and its derived signature cache.
 PRIOR_CONTEXT = StateFile("prior_context.json")
 PRIOR_SIGNATURE = StateFile("prior_signature.json")
@@ -140,6 +144,8 @@ ALL_STATE_FILES: tuple[StateFile, ...] = (
     LIVE_SUMMARY_SEED,
     LIVE_SUMMARY_REJECTS,
     LIVE_TRANSCRIPT_FORMAT,
+    AGENDA,
+    AGENDA_COVERAGE,
     PRIOR_CONTEXT,
     PRIOR_SIGNATURE,
     ENRICHMENT,

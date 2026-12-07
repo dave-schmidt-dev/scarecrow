@@ -72,6 +72,7 @@ class EventName(StrEnum):
     TRANSCRIPT_FORMAT = "transcript_format"
     ENRICHMENT = "enrichment"
     PROCESSING_STEP = "processing_step"
+    AGENDA = "agenda"
 
 
 class ProcessingStepName(StrEnum):

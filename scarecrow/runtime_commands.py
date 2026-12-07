@@ -97,6 +97,8 @@ class CommandName(StrEnum):
     RECOVER = "recover"
     LIVE_SPEAKER_OP = "live_speaker_op"
     LIVE_SUMMARY_SNAPSHOT = "live_summary_snapshot"
+    AGENDA_SET = "agenda_set"
+    AGENDA_SNAPSHOT = "agenda_snapshot"
 
 
 VOICE_CLIP_COMMANDS = frozenset(

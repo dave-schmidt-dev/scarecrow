@@ -1,0 +1,86 @@
+{
+  "session_id": "/tmp/scarecrow-synthetic/2026-12-07_09-00-00",
+  "schema": 1,
+  "revision": 3,
+  "planned_end": 1800.0,
+  "coverage": "off",
+  "horizon_elapsed": 140.0,
+  "current_item_id": "item_2",
+  "items": [
+    {
+      "id": "item_1",
+      "text": "Misting valve controller pressure",
+      "priority": true,
+      "manual": null,
+      "state": "discussed",
+      "seconds": 25.0,
+      "cited_count": 6,
+      "evidence": [
+        {
+          "entry_id": "e002",
+          "elapsed": 20.0
+        },
+        {
+          "entry_id": "e003",
+          "elapsed": 30.0
+        },
+        {
+          "entry_id": "e004",
+          "elapsed": 40.0
+        },
+        {
+          "entry_id": "e005",
+          "elapsed": 50.0
+        },
+        {
+          "entry_id": "e006",
+          "elapsed": 60.0
+        }
+      ]
+    },
+    {
+      "id": "item_2",
+      "text": "Soil moisture LoRa gateway",
+      "priority": true,
+      "manual": null,
+      "state": "mentioned",
+      "seconds": 6.5,
+      "cited_count": 1,
+      "evidence": [
+        {
+          "entry_id": "e007",
+          "elapsed": 132.0
+        }
+      ]
+    },
+    {
+      "id": "item_3",
+      "text": "Public kiosk offline map tiles",
+      "priority": true,
+      "manual": "done",
+      "state": "not_started",
+      "seconds": 0.0,
+      "cited_count": 0,
+      "evidence": []
+    },
+    {
+      "id": "item_4",
+      "text": "Seed-bank barcode scanner",
+      "priority": false,
+      "manual": "open",
+      "state": "not_started",
+      "seconds": 0.0,
+      "cited_count": 0,
+      "evidence": []
+    }
+  ],
+  "wrap_up": {
+    "reasons_fired": [
+      "lead_window"
+    ],
+    "uncovered": [
+      "item_2"
+    ],
+    "horizon_lag_seconds": 15.0
+  }
+}

@@ -35,11 +35,15 @@ from .report_jobs import REPORT_COMMANDS, dispatch_report_command
 def is_read_only_snapshot(parsed) -> bool:
     """Return True for snapshot reads that never mutate or need the capture lease.
 
-    ``live_summary_snapshot`` re-emits a persisted sidecar. ``live_speaker_op``
-    qualifies only for ``op == "snapshot"``: every other op appends to the
-    speaker journal and stays on the exclusive lifecycle lane.
+    ``live_summary_snapshot`` and ``agenda_snapshot`` re-emit persisted
+    sidecars. ``live_speaker_op`` qualifies only for ``op == "snapshot"``:
+    every other op appends to the speaker journal and stays on the exclusive
+    lifecycle lane.
     """
-    if parsed.name is CommandName.LIVE_SUMMARY_SNAPSHOT:
+    if parsed.name in {
+        CommandName.LIVE_SUMMARY_SNAPSHOT,
+        CommandName.AGENDA_SNAPSHOT,
+    }:
         return True
     return (
         parsed.name is CommandName.LIVE_SPEAKER_OP
@@ -366,7 +370,10 @@ class ArchiveOperationsMixin:
         """Resolve one command against its frozen target before root admission."""
         if command.name.value.startswith("recording_trash_"):
             return None
-        if command.name is CommandName.LIVE_SUMMARY_SNAPSHOT:
+        if command.name in {
+            CommandName.LIVE_SUMMARY_SNAPSHOT,
+            CommandName.AGENDA_SNAPSHOT,
+        }:
             active = self._capture_session_id()
             store = getattr(self, "document_store", None)
             if active and store is not None:

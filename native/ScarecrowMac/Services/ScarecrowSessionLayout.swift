@@ -69,6 +69,10 @@ public enum ScarecrowSessionLayout {
         case liveSummaryRejects = "live_summary_rejects.jsonl"
         /// The live transcript format state.
         case liveTranscriptFormat = "live_transcript_format.json"
+        /// The live agenda document sidecar.
+        case agenda = "agenda.json"
+        /// The live agenda coverage sidecar.
+        case agendaCoverage = "agenda_coverage.json"
         /// The prior-recording context.
         case priorContext = "prior_context.json"
         /// The derived prior-context signature cache.

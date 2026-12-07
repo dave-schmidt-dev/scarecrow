@@ -155,6 +155,7 @@ class HeadlessCaptureExecutor(
         # LiveSummaryScheduler, built by bind_runtime when the live summary
         # flag is on; None means no running summary for this executor.
         self.live_summary_scheduler = None
+        self.agenda_runtime = None
         self._session = None
         self._audio_recorder = None
         self._sys_capture = None
@@ -587,7 +588,10 @@ class HeadlessCaptureExecutor(
 
     def stop(self) -> object:
         """Flush batches and durably close every capture before finalizing."""
-        return self._run_terminal("stop", self._stop_impl)
+        try:
+            return self._run_terminal("stop", self._stop_impl)
+        finally:  # a Stop that fails before _stop_locked still closes the store
+            self._end_agenda()
 
     @property
     def word_count(self) -> int:
@@ -603,3 +607,4 @@ class HeadlessCaptureExecutor(
             if (detector := getattr(self.live_turn_sink, "detector", None)) is not None:
                 detector.end()
             self._end_live_summary()
+            self._end_agenda()

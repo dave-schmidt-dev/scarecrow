@@ -40,6 +40,17 @@ class LiveSummaryCaptureMixin:
         except Exception:
             log.warning("Live summary teardown failed", exc_info=True)
 
+    def _end_agenda(self) -> None:
+        """Stop the per-recording agenda runtime; never raises into teardown."""
+        agenda = getattr(self, "agenda_runtime", None)
+        self.agenda_runtime = None
+        if agenda is None:
+            return
+        try:
+            agenda.stop()
+        except Exception:
+            log.warning("Agenda teardown failed", exc_info=True)
+
     def _emit_transcript_format(self, payload: dict) -> None:
         """Separate bounded display event; no cumulative transcript in activity."""
         emit = getattr(self._runtime, "_emit", None)
