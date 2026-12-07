@@ -47,6 +47,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 
 ### Added
 
+- Mac 0.14.0 adds an Agenda pane in Capture. Type, paste or import a Markdown or text topic list before or during a recording, mark priority items and an optional meeting end time, and check items off by hand or let the live-summary model mark items Mentioned or Discussed with approximate time and cited transcript lines. When priority items remain open in the final five minutes before the planned end or after a spoken closing phrase, Scarecrow shows a wrap-up warning and sends a macOS notification if Scarecrow is not frontmost.
 - A Copy Summary button on the recording page copies the summary as Markdown, next to Copy Transcript.
 - Mac 0.10.0 adds per-person voice reference management in Settings > Voices.
 - Plain-microphone debug logs show why a speech batch ended and how long it waited.

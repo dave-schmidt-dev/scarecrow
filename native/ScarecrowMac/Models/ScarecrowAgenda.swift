@@ -127,7 +127,7 @@ public struct ScarecrowAgendaDocument: Equatable, Sendable {
 
     public var isEmpty: Bool { items.isEmpty && plannedEnd == nil }
 
-    /// Strict wire dictionary for `agenda_set` and `staged-agenda.json`.
+    /// Strict wire dictionary for `agenda_set` and `agenda-staged.json`.
     public var wireDictionary: [String: Any] {
         ["schema": schema, "items": items.map(\.wireDictionary), "planned_end": plannedEnd as Any? ?? NSNull()]
     }

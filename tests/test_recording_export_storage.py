@@ -267,6 +267,7 @@ def test_production_discard_moves_whole_derived_directory(tmp_path):
         _segment=1,
         commit_resources=lambda **_: None,
         _runtime_status=lambda *_: None,
+        _end_agenda=lambda: None,
     )
     synthetic_session = SimpleNamespace(session_dir=session, finalize=lambda: None)
     target = TeardownMixin._discard_locked(owner, None, synthetic_session)

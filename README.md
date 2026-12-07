@@ -161,7 +161,7 @@ uv run --with textual python scripts/live_caption_prototype.py
 
 ### 2.0 output compatibility
 
-CLI/package **0.6.0** (prepared for local install; pre-1.0) identifies the candidate. The current Mac app version is **0.13.0**. iOS is
+CLI/package **0.6.0** (prepared for local install; pre-1.0) identifies the candidate. The current Mac app version is **0.14.0**. iOS is
 **0.4.1** and its native build number is **5**. Canonical Mac install builds
 reserve monotonically increasing integer build numbers (`CURRENT_PROJECT_VERSION`,
 consuming the number on each build attempt) with persistent state in `.build/mac_build_number`. Install from the canonical
@@ -353,6 +353,69 @@ After Stop, the post-stop summary remains authoritative and receives a bounded r
 The post-stop model selection is frozen when Capture starts and applies only to that recording. Processing qualifies and immutably admits that exact asset on a background worker, with visible progress and the original failure reason while Capture commands remain responsive. When no model was selected at Start, post-stop resolution uses the configured Qwen4 summarizer. Recovery of another native recording uses that recording's protected marker selection or the same default path. Pinned native recovery without a checkpoint reads the marker and audio/control metadata without synthesizing a legacy version-1 checkpoint; existing version-1 checkpoints retain the explicit-admission error. Intentional legacy reprocessing checks for an explicitly qualified selection before transcript/audio validation, default-model discovery or full-file hashing, so it returns promptly when that selection is absent.
 
 Gate counts and receipts for the build 13-15 remediation are kept in the maintainer's local records. Synthetic checks do not establish real interview speaker accuracy, and GGUF header inspection does not establish a full-file hash or model load.
+
+### Agenda in Capture (Mac 0.14.0)
+
+Capture's trailing panel has a **Summary** / **Agenda** switch (persisted across launches). Use **Agenda** to prepare a topic checklist before pressing Start or edit it live while recording or paused, track which topics have been covered, and get a wrap-up warning when priority items remain open near the end of the meeting.
+
+#### Building an agenda
+
+You can add agenda items in three ways (and open **Agenda options > Agenda format** in the pane at any time to view the format rules and copy an example):
+
+1. **Type in the pane:** Enter one topic in the **Add item** field at the top of the Agenda pane and press Return. Click the star button on any row to toggle priority, double-click (or press Return on) a row to edit its text, drag rows or use **Move up** / **Move down** in the row's context menu to reorder, or choose **Remove** (with one-step **Undo**).
+2. **Import a file:** Open **Agenda options** (the ellipsis button beside **Add item**) and choose **Import…** to append items from a UTF-8 `.md`, `.markdown` or `.txt` file.
+3. **Paste a list:** Copy a Markdown or plain-text list and choose **Agenda options > Paste list**. Each import or paste appends to existing items and can be undone as a single step.
+
+Copyable Markdown example showing every accepted list marker and priority form:
+
+```markdown
+# Weekly sync
+- ! Approve the Q1 budget
+* Hiring update (priority)
++ Vendor contract renewal
+- [ ] Security audit follow-up
+- [x] Review last week's actions
+1. Roadmap changes
+1) Customer support queue
+```
+
+Format, cleaning and limits (`ScarecrowAgendaMarkdown`):
+
+- **List markers and checkboxes:** Put one item per line starting with `- `, `* `, `+ `, or an ASCII number followed by `. ` or `) ` (such as `1. ` or `1) `). `- [ ] ` imports an item as open, and `- [x] ` (or `- [X] `) imports it as already checked off (`done`).
+- **Priority markers:** Start an item's text with `!` or end it with ` (priority)` (case-insensitive) to import it as a priority item. Priority items drive the wrap-up warning and notification if they are still open near the end of the meeting.
+- **What is cleaned or skipped:** Leading and trailing whitespace is trimmed, and bold (`**text**`) and word-boundary underscore italic (`_text_`, leaving `snake_case` intact) markers are stripped. Blank lines and Markdown headings (`#` through `######`) are ignored without counting as skipped. Any other non-list line, an empty list marker, or any item beyond the 40-item limit is skipped and counted in the banner (`"Added N items, skipped M"`).
+- **Limits:** Up to **40 items** per agenda, up to **200 characters** per item (longer imported lines are truncated to 200 characters; longer typed edits are refused), and up to **64 KiB** (64 KB) per imported file or pasted list (larger inputs import nothing and report `"File too large"`).
+- **Not supported:** Nested item hierarchies (leading indentation is trimmed, so indented sub-items import as ordinary flat items), per-item time budgets, and setting the meeting end time inside the file. Set or clear the planned end time in the pane with **Agenda options > Ends at**.
+- **How to write items:** Put one topic per item, phrased the way people will say it aloud during the call, because automatic coverage matches items against the spoken transcript.
+
+#### Live coverage, thresholds and time
+
+Automatic agenda coverage is **on by default** and runs on the low-priority live-summary Gemma 4 12B child process (`scarecrow/live_summary_agenda.py`, `scarecrow/agenda_coverage.py`). Set `SCARECROW_AGENDA_COVERAGE=0` (or `false`, `no`, `off`) to turn automatic coverage off while keeping live summaries on. Coverage is also **off when live summaries are off** (`SCARECROW_LIVE_SUMMARY=0`, or when no live-summary scheduler is running). Runtime events report coverage mode as `on`, `off` or `unavailable` (when the live-summary model process has failed); when `off` or `unavailable`, rows display plain checkboxes and manual check-off plus both wrap-up signals continue to work.
+
+When coverage is `on`, each item has one of three model-derived states unless you override it by hand:
+
+- **Not started** (`not_started`): 0 cited transcript lines.
+- **Mentioned** (`mentioned`): at least 1 cited transcript line, below the discussed threshold.
+- **Discussed** (`discussed`): requires **both** at least **3 cited transcript lines** (`MIN_DISCUSSED_LINES = 3`) **and** at least **20 seconds** (`MIN_DISCUSSED_SECONDS = 20`) of cited speech.
+
+Manual marks always override model states: clicking a row's status control or choosing **Mark done** / **Reopen** in its context menu sets `manual` to `"done"` (Checked off) or `"open"` (Not started), and model output never changes a manual mark. Removing an item releases its cited lines so later checks can match them again; editing an item's wording keeps its ID and existing citations. The item most recently cited within the last 120 seconds is highlighted as the current topic.
+
+Per-item discussion time is **approximate** (displayed as `"about N min"`, rounded to the nearest minute with a 1-minute minimum once cited speech is positive). Each transcript line is owned by at most one agenda item (the first valid item that cites it). A cited line contributes its positive STT `duration` when present, or `words / 2.5` seconds otherwise, capped at **30 seconds** per line, summed across visible cited lines (lines removed from the live transcript are excluded from counts, seconds, state and evidence).
+
+#### Checked-through horizon, wrap-up signals and notifications
+
+- **"Checked through" horizon:** The scheduler scores visible unprocessed transcript lines in bounded batches of up to **32 lines** and **8,192 UTF-8 bytes** (`MAX_BATCH_LINES = 32`, `BATCH_BYTES = 8192`), waiting at least **30 seconds** (or twice the active inference time) between runs and pausing whenever transcription or speaker detection is busy. Single lines over 8,192 bytes, or batches that fail 3 attempts in a row, are marked skipped so progress continues. After each batch, `horizon_elapsed` advances to the latest processed line's timestamp and the Agenda footer reads `"Checked through M:SS"` (or `"H:MM:SS"`). If a wrap-up warning fires while the horizon lags the recording clock by more than 90 seconds, the warning notes `", checked through <timestamp>"`.
+- **Two wrap-up signals:** While recording, a 15-second timer (`scarecrow/agenda_wrapup.py`) evaluates uncovered priority items (priority items neither marked `"done"` manually nor `"discussed"` without a manual `"open"` mark) against two signals:
+  1. **Planned end time (`time`):** **Ends at** (`planned_end`) is set and recording elapsed time enters the 5-minute (300-second) lead window up to `planned_end` (`planned_end - 300 <= elapsed <= planned_end`).
+  2. **Spoken closing phrase (`phrase`):** At least **10 minutes** (`600 seconds`) into the recording, a transcript line within **120 seconds** of the latest transcript timestamp (from the trailing 64 KiB of `transcript.jsonl`) matches a closing phrase on word boundaries (such as `"wrap up"`, `"wrapping up"`, `"anything else before we"`, `"that's all for today"`, `"we're out of time"`, `"running out of time"`, `"thanks everyone"`, `"talk next week"`, `"see you next week"`, `"call it a day"`).
+  Each signal fires at most once per recording and displays a dismissible warning in the Agenda pane (plus a Capture banner with a shortcut to Agenda when the pane is hidden or collapsed).
+- **macOS notification behavior:** Scarecrow requests macOS notification permission at **Start** when the agenda already contains a priority item, or when the first wrap-up signal fires if a priority item was added during the recording. It posts at most one local notification (`"Priority agenda items not covered"`) per `(session, reason)`, **only when Scarecrow is not frontmost**.
+
+#### Caps, files and limitation
+
+- **Caps:** At most **40 items**, **200 characters** per item text, **64 characters** per item ID, **64 KiB** per imported or pasted Markdown input, **256 KiB** for `agenda.json`, `agenda-staged.json` and `agenda` bridge events, **4 MiB** for `agenda_coverage.json`, **5 evidence citations** per item in events, and **8 wrap-up reasons**.
+- **Files:** Before Start, a prepared agenda is saved atomically (mode `0600`) in `~/Library/Application Support/Scarecrow/agenda-staged.json` (never `UserDefaults`) and deleted once `agenda_set` acknowledges it for the new recording (if sending fails, it stays staged with a notice). During a recording that has an agenda, two owner-only (`0600`) state files are written through `scarecrow/session_layout.py` (inside `<session>/.scarecrow/` in the hidden layout, or at `<session>/` in the flat layout): `agenda.json` (the owner's revisioned items, priority flags, manual marks and `planned_end`, written only by owner commands) and `agenda_coverage.json` (model citations, line ownership, processed IDs, `horizon_elapsed`, skipped count and fired wrap-up reasons). Neither file is created when no agenda is used, and neither modifies `transcript.jsonl`, summaries or `recording_document.json` (**INV-19**).
+- **Limitation:** Speech from any participant can cause a wrong `"discussed"` state, because coverage matches spoken transcript lines without knowing which speaker has authority to settle a topic. Every matched item therefore shows an expandable **evidence** disclosure with its cited transcript timestamps and lines, and any item can be **reopened** so your manual mark overrides the model.
 
 ### Local catalog references
 
@@ -564,6 +627,8 @@ recordings/
     summary.generated.md # raw LLM draft preserved if summary review is used
     summary_review.json  # summary review metadata (if reviewed/canceled)
     task_review.json     # reviewed task list metadata (if reviewed)
+    agenda.json          # owner's live agenda items, manual marks and planned end time (if an agenda was set)
+    agenda_coverage.json # automatic agenda coverage citations, horizon and wrap-up reasons (if an agenda was set)
     prior_context.json   # confirmed/denied links to earlier recordings (if any)
     prior_signature.json # derived cache used to suggest and quote this recording
 ```

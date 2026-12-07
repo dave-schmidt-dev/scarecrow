@@ -270,7 +270,7 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     @Published public internal(set) var agenda: ScarecrowAgendaState?
     /// Owner-facing agenda notice (for example, unreadable file or stale conflict).
     @Published public internal(set) var agendaNotice: String?
-    /// Pre-Start agenda persisted in `staged-agenda.json` until Start acknowledges it.
+    /// Pre-Start agenda persisted in `agenda-staged.json` until Start acknowledges it.
     @Published public internal(set) var stagedAgenda: ScarecrowAgendaDocument?
     /// Most recently removed item, available for single-level undo.
     @Published public internal(set) var removedAgendaItem: ScarecrowRemovedAgendaItem?

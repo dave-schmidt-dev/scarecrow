@@ -3,7 +3,7 @@ import Foundation
 import ScarecrowShared
 
 extension ScarecrowLocalRecorderViewModel {
-    public static let stagedAgendaFilename = "staged-agenda.json"
+    public static let stagedAgendaFilename = "agenda-staged.json"
     public static let agendaFileUnreadableCopy = "Agenda file unreadable"
     public static let agendaFlushFailedCopy = "Agenda could not be sent to this recording. It stays staged for the next one."
     public static let agendaStaleConflictCopy = "Agenda changed elsewhere and could not be saved. Try again."
