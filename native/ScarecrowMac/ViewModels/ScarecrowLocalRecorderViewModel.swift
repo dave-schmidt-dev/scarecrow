@@ -11,7 +11,10 @@ import ScarecrowShared
 public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     @Published public internal(set) var connectionState: ScarecrowBridgeConnectionState = .disconnected {
         didSet {
-            if connectionState != .connected { resetTranscriptFormat(clearCache: false) }
+            if connectionState != .connected {
+                resetTranscriptFormat(clearCache: false)
+                agendaConnectionLost()
+            }
             if oldValue != connectionState { priorContextConnectionChanged() }
         }
     }
@@ -258,6 +261,25 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     }
     /// Latest live summary revision for the active session.
     @Published public internal(set) var liveSummary: ScarecrowLiveSummary?
+    /// Active or staged live agenda state for the capture screen.
+    @Published public internal(set) var agenda: ScarecrowAgendaState?
+    /// Owner-facing agenda notice (for example, unreadable file or stale conflict).
+    @Published public internal(set) var agendaNotice: String?
+    /// Pre-Start agenda persisted in `staged-agenda.json` until Start acknowledges it.
+    @Published public internal(set) var stagedAgenda: ScarecrowAgendaDocument?
+    /// Most recently removed item, available for single-level undo.
+    @Published public internal(set) var removedAgendaItem: ScarecrowRemovedAgendaItem?
+    let agendaStagingDirectory: URL?
+    var agendaBusyRetryDelay: Duration = .milliseconds(150)
+    var agendaEpoch = 0
+    var agendaServerState: ScarecrowAgendaState?
+    var pendingAgendaMutations: [ScarecrowAgendaMutation] = []
+    var agendaMutationTask: Task<Void, Never>?
+    var stagedAgendaFlushInFlight = false
+    var stagedAgendaFlushFailed = false
+    var agendaSnapshotRequestedSession: String?
+    var isAwaitingStaleAgendaSnapshot = false
+    var staleAgendaSnapshotCandidate: ScarecrowAgendaState?
     /// Op id of the last human speaker edit; the target of Undo.
     @Published public internal(set) var lastHumanOpID: String?
     /// Lines removed this session that can still be restored, oldest first. Cleared when the
@@ -306,9 +328,11 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
         bridge: any ScarecrowBridgeServing,
         microphonePermission: any ScarecrowMacMicrophonePermissionProviding = LiveScarecrowMacMicrophonePermissionProvider(),
         telemetry: ScarecrowMacCaptureTelemetry = ScarecrowMacCaptureTelemetry(),
-        recordingDefaults: UserDefaults? = nil
+        recordingDefaults: UserDefaults? = nil,
+        agendaStagingDirectory: URL? = ScarecrowLocalRecorderViewModel.defaultAgendaStagingDirectory()
     ) {
         self.bridge = bridge
+        self.agendaStagingDirectory = agendaStagingDirectory
         let priorContextService = ScarecrowBridgePriorContextService(bridge: bridge)
         self.priorContextService = priorContextService
         self.priorContextModel = ScarecrowPriorContextModel(service: priorContextService, isSupported: false)
@@ -325,6 +349,7 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
         bridge.onConnectionState = { [weak self] state in self?.apply(connection: state) }
         bridge.onEvent = { [weak self] event in self?.apply(event: event) }
         configureEnrichment()
+        loadStagedAgendaFromDisk()
     }
 
     /// Persists the default mic group. Invalid rosters leave both storage and the current value

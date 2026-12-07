@@ -128,6 +128,7 @@ extension ScarecrowLocalRecorderViewModel {
         resetLiveSummaryTransport()
         liveSummary = nil
         liveSummarySnapshotRequestedSession = nil
+        resetSessionAgendaTelemetry()
         pendingAutomaticAnnotationEpoch = nil
         pendingAutomaticInputEpoch = nil
         requestedAutomaticAnnotationEpoch = nil
@@ -175,6 +176,7 @@ extension ScarecrowLocalRecorderViewModel {
             applyLive(live)
             requestSpeakerSnapshot(force: live.kind == .resync)
             requestLiveSummarySnapshot(force: live.kind == .resync)
+            requestAgendaSnapshot(force: live.kind == .resync)
             return
         }
         if let liveSpeakers = event.liveSpeakers {
@@ -193,6 +195,10 @@ extension ScarecrowLocalRecorderViewModel {
             applyLiveSummary(liveSummary)
             return
         }
+        if let agenda = event.agenda {
+            applyAgenda(agenda)
+            return
+        }
         if consumeCaptureReply(event) { return }
         recordRefusedCommandReply(event)
         if event.name == "capabilities" {
@@ -202,6 +208,7 @@ extension ScarecrowLocalRecorderViewModel {
                 capabilities = event.capabilities
                 requestCaptureSnapshot()
             }
+            reconcileActiveAgendaSession()
             if capabilities.contains("input_devices"), !startLifecycleLeaseActive {
                 let sessionIsActive = Self.activeRuntimeStates.contains(runtimeState)
                 refreshAutomaticMetadata(
@@ -244,14 +251,17 @@ extension ScarecrowLocalRecorderViewModel {
                 resetLiveSummaryTransport()
                 liveSummary = nil
                 liveSummarySnapshotRequestedSession = nil
+                agendaSessionChanged(to: live)
             }
             annotationSessionID = live
+            reconcileActiveAgendaSession()
         }
         if runtimeState == .recording && previousState != .recording {
             // A client that attached mid-session, or reconnected, learns the
             // durable annotations here rather than showing an empty pane.
             if !startLifecycleLeaseActive {
                 refreshAutomaticMetadata(annotations: true, inputDevices: supportsInputSelection)
+                reconcileActiveAgendaSession()
             }
         }
         // A late response clears only its matching transient timeout; a

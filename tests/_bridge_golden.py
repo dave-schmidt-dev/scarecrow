@@ -78,6 +78,8 @@ FIXTURES = (
     "recording_undo",
     "live_speaker_op_participant_metadata",
     "component_status",
+    "agenda_set",
+    "agenda_snapshot",
 )
 
 # The live recording's Participants note and roster, as the recorder writes
@@ -199,7 +201,10 @@ class GoldenConnection:
         self._session = session
 
     def exchange(self, request: dict) -> dict:
-        frame = json.loads(json.dumps(request))
+        text = json.dumps(request)
+        if self._session is not None:
+            text = text.replace(SESSION_DIR, json.dumps(str(self._session))[1:-1])
+        frame = json.loads(text)
         if "recording_document_epoch" in frame:
             if frame["recording_document_epoch"] != GOLDEN_EPOCH:
                 raise AssertionError("golden requests carry GOLDEN_EPOCH")

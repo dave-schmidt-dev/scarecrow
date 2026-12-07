@@ -1,0 +1,84 @@
+{
+  "description": "Live agenda_set command and its emitted agenda event payload.",
+  "exchanges": [
+    {
+      "reply": {
+        "command": "agenda_set",
+        "ok": true,
+        "payload": {
+          "coverage": "off",
+          "current_item_id": null,
+          "horizon_elapsed": 0.0,
+          "items": [
+            {
+              "cited_count": 0,
+              "evidence": [],
+              "id": "item_1",
+              "manual": null,
+              "priority": true,
+              "seconds": 0.0,
+              "state": "not_started",
+              "text": "Confirm release milestones"
+            },
+            {
+              "cited_count": 0,
+              "evidence": [],
+              "id": "item_2",
+              "manual": "open",
+              "priority": false,
+              "seconds": 0.0,
+              "state": "not_started",
+              "text": "Review open action items"
+            }
+          ],
+          "planned_end": 1800.0,
+          "revision": 1,
+          "schema": 1,
+          "session_id": "<session_dir>",
+          "wrap_up": {
+            "horizon_lag_seconds": 0.0,
+            "reasons_fired": [],
+            "uncovered": [
+              "item_1"
+            ]
+          }
+        },
+        "protocol": "scarecrow.native.bridge",
+        "request_id": "00000000-0000-4000-8000-00000000A101",
+        "state": "recording",
+        "type": "response",
+        "version": 1
+      },
+      "request": {
+        "command": "agenda_set",
+        "payload": {
+          "document": {
+            "items": [
+              {
+                "id": "item_1",
+                "manual": null,
+                "priority": true,
+                "text": "Confirm release milestones"
+              },
+              {
+                "id": "item_2",
+                "manual": "open",
+                "priority": false,
+                "text": "Review open action items"
+              }
+            ],
+            "planned_end": 1800,
+            "schema": 1
+          },
+          "expected_revision": 0
+        },
+        "protocol": "scarecrow.native.bridge",
+        "request_id": "00000000-0000-4000-8000-00000000A101",
+        "type": "command",
+        "version": 1
+      }
+    }
+  ],
+  "scenario": "live",
+  "schema": 1
+}

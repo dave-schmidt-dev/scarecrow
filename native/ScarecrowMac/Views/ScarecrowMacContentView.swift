@@ -115,6 +115,8 @@ public struct ScarecrowMacContentView: View {
     var storedLiveSummaryWidth: Double = 320
     @AppStorage("ScarecrowMacLiveSummaryCollapsed")
     var isLiveSummaryCollapsed = false
+    @AppStorage(ScarecrowTrailingPane.storageKey)
+    var storedTrailingPane = ScarecrowTrailingPane.summary.rawValue
     @State var sidebarDragStartWidth: CGFloat?
     /// The live width while a drag is in flight. A drag must not read the
     /// snapped width: `resolvedSidebarWidth(stored:)` collapses to the rail the

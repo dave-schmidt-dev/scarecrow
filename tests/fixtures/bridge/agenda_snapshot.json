@@ -1,0 +1,32 @@
+{
+  "description": "Live agenda_snapshot command and its revision acknowledgement.",
+  "exchanges": [
+    {
+      "reply": {
+        "command": "agenda_snapshot",
+        "ok": true,
+        "payload": {
+          "ok": true,
+          "revision": 0
+        },
+        "protocol": "scarecrow.native.bridge",
+        "request_id": "00000000-0000-4000-8000-00000000A201",
+        "state": "recording",
+        "type": "response",
+        "version": 1
+      },
+      "request": {
+        "command": "agenda_snapshot",
+        "payload": {
+          "session_id": "<session_dir>"
+        },
+        "protocol": "scarecrow.native.bridge",
+        "request_id": "00000000-0000-4000-8000-00000000A201",
+        "type": "command",
+        "version": 1
+      }
+    }
+  ],
+  "scenario": "live",
+  "schema": 1
+}

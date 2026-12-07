@@ -182,7 +182,8 @@ final class ScarecrowBridgeGoldenFrameTests: XCTestCase {
         let capabilities = ScarecrowBridgeFrameParser.capabilities(fromHelloAcknowledgement: ack)
         XCTAssertTrue(capabilities.isSuperset(of: ["capture_snapshot", "capture_preferences_update",
                                                    "capture_routing_details_v1", "recording_documents",
-                                                   "component_settings_v1"]), "\(capabilities)")
+                                                   "component_settings_v1",
+                                                   ScarecrowBridgeFrameParser.agendaCapability]), "\(capabilities)")
     }
 
     func testCaptureSnapshotEncoderAndReplyMatchGoldenFrames() throws {
@@ -391,5 +392,69 @@ final class ScarecrowBridgeGoldenFrameTests: XCTestCase {
             XCTAssertEqual(observation.role, role)
             XCTAssertEqual(observation.state, .unknown)
         }
+    }
+
+    func testAgendaSetThroughRecorderModelFromGoldenFrames() async throws {
+        let exchanges = try GoldenFrames.exchanges("agenda_set")
+        let bridge = GoldenDocumentBridge(exchanges)
+        let model = ScarecrowLocalRecorderViewModel(
+            bridge: bridge,
+            microphonePermission: CaptureFakePermission(),
+            agendaStagingDirectory: nil
+        )
+        addTeardownBlock { @MainActor in model.disconnect() }
+        XCTAssertNotNil(model.addAgendaItem("Confirm release milestones", priority: true, id: "item_1"))
+        let second = model.addAgendaItem("Review open action items", priority: false, id: "item_2")
+        XCTAssertNotNil(second)
+        XCTAssertTrue(model.setAgendaItemManualMark(id: "item_2", manual: .open))
+        XCTAssertTrue(model.setAgendaPlannedEnd(1800.0))
+
+        model.connectionState = .connected
+        model.runtimeState = .recording
+        model.annotationSessionID = "<session_dir>"
+        model.apply(event: ScarecrowBridgeEvent(
+            name: "capabilities", state: nil, text: nil, source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil,
+            capabilities: [ScarecrowBridgeFrameParser.agendaCapability]
+        ))
+
+        for _ in 0..<100 where bridge.served.count < 1 || model.hasPendingAgendaMutation {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(bridge.served.count, 1)
+        XCTAssertNil(model.agendaNotice)
+        XCTAssertEqual(model.agenda?.revision, 1)
+        XCTAssertEqual(model.agenda?.items.map(\.id), ["item_1", "item_2"])
+        XCTAssertEqual(model.agenda?.items.last?.manual, .open)
+        XCTAssertEqual(model.agenda?.plannedEnd, 1800.0)
+        XCTAssertEqual(model.agenda?.wrapUp.uncovered, ["item_1"])
+    }
+
+    func testAgendaSnapshotThroughRecorderModelFromGoldenFrames() async throws {
+        let exchanges = try GoldenFrames.exchanges("agenda_snapshot")
+        let bridge = GoldenDocumentBridge(exchanges)
+        let model = ScarecrowLocalRecorderViewModel(
+            bridge: bridge,
+            microphonePermission: CaptureFakePermission(),
+            agendaStagingDirectory: nil
+        )
+        addTeardownBlock { @MainActor in model.disconnect() }
+        model.connectionState = .connected
+        model.runtimeState = .recording
+        model.annotationSessionID = "<session_dir>"
+        model.apply(event: ScarecrowBridgeEvent(
+            name: "capabilities", state: nil, text: nil, source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil,
+            capabilities: [ScarecrowBridgeFrameParser.agendaCapability]
+        ))
+
+        for _ in 0..<100 where bridge.served.count < 1 {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(bridge.served.count, 1)
+        let reply = try XCTUnwrap(ScarecrowBridgeFrameParser.parseDocumentResponse(
+            try GoldenFrames.replyData(exchanges[0].reply)))
+        XCTAssertTrue(reply.ok)
+        XCTAssertEqual(recordingWireInteger(reply.payloadDictionary["revision"]), 0)
     }
 }

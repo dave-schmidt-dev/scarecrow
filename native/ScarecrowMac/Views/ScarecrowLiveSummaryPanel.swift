@@ -13,8 +13,11 @@ struct ScarecrowLiveSummaryPanel: View {
     let maximumWidth: CGFloat
     @Binding var storedWidth: Double
     @FocusState.Binding var captureFocusTarget: ScarecrowMacContentView.CaptureFocusTarget?
+    var trailingPaneRawValue: Binding<String>?
     let onToggle: () -> Void
 
+    @AppStorage(ScarecrowTrailingPane.storageKey)
+    private var fallbackTrailingPaneRaw = ScarecrowTrailingPane.summary.rawValue
     @State private var dragStartWidth: CGFloat?
     @State private var isHoveringHandle = false
     @State private var history = ScarecrowSummaryHistory()
@@ -60,15 +63,33 @@ struct ScarecrowLiveSummaryPanel: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
     }
 
+    private var trailingPaneBinding: Binding<ScarecrowTrailingPane> {
+        Binding(
+            get: { ScarecrowTrailingPane(rawValue: trailingPaneRawValue?.wrappedValue ?? fallbackTrailingPaneRaw) ?? .summary },
+            set: { pane in
+                if let trailingPaneRawValue { trailingPaneRawValue.wrappedValue = pane.rawValue }
+                else { fallbackTrailingPaneRaw = pane.rawValue }
+            }
+        )
+    }
+
+    private var trailingPane: ScarecrowTrailingPane { trailingPaneBinding.wrappedValue }
+
     private var expanded: some View {
         VStack(alignment: .leading, spacing: 0) {
             summaryHeader
-            activityLine
-            if let summary = model.liveSummary { warningLines(summary) }
+            if trailingPane == .summary {
+                activityLine
+                if let summary = model.liveSummary { warningLines(summary) }
+            }
             Rectangle()
                 .fill(Color.scarecrowBorder)
                 .frame(height: 1)
-            followingScrollView
+            if trailingPane == .agenda {
+                ScarecrowAgendaPanel(model: model)
+            } else {
+                followingScrollView
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
@@ -211,12 +232,9 @@ struct ScarecrowLiveSummaryPanel: View {
 
     private var summaryHeader: some View {
         HStack(spacing: ScarecrowDesign.Spacing.s) {
-            Text("Summary")
-                .scarecrowFont(.headline)
-                .foregroundStyle(Color.scarecrowTextPrimary)
-                .accessibilityAddTraits(.isHeader)
+            ScarecrowTrailingPaneSwitch(selection: trailingPaneBinding)
             Spacer(minLength: 0)
-            updatedLabel
+            if trailingPane == .summary { updatedLabel }
             toggleButton
         }
         .padding(.horizontal, ScarecrowDesign.Spacing.m)
@@ -238,7 +256,10 @@ struct ScarecrowLiveSummaryPanel: View {
     }
 
     private var toggleButton: some View {
-        Button(action: onToggle) {
+        let toggleLabel = trailingPane == .agenda
+            ? (isCollapsed ? "Show agenda" : "Hide agenda")
+            : (isCollapsed ? "Show summary" : "Hide summary")
+        return Button(action: onToggle) {
             Image(systemName: isCollapsed ? "chevron.left" : "chevron.right")
                 .scarecrowFont(.system(.body, design: .default, weight: .semibold))
                 .foregroundStyle(Color.scarecrowTextSecondary)
@@ -248,8 +269,8 @@ struct ScarecrowLiveSummaryPanel: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help(isCollapsed ? "Show summary" : "Hide summary")
-        .accessibilityLabel(isCollapsed ? "Show summary" : "Hide summary")
+        .help(toggleLabel)
+        .accessibilityLabel(toggleLabel)
         .accessibilityIdentifier("scarecrow.liveSummary.toggle")
     }
 
@@ -454,6 +475,7 @@ extension ScarecrowMacContentView {
                 maximumWidth: liveSummaryMaximumAvailableWidth,
                 storedWidth: $storedLiveSummaryWidth,
                 captureFocusTarget: $captureFocusTarget,
+                trailingPaneRawValue: $storedTrailingPane,
                 onToggle: { isLiveSummaryCollapsed.toggle() })
         }
     }

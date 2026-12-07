@@ -377,7 +377,9 @@ class ArchiveOperationsMixin:
             active = self._capture_session_id()
             store = getattr(self, "document_store", None)
             if active and store is not None:
-                session = Path(active)
+                # The store's root is resolved; resolve the session the same way
+                # so a symlinked recordings root still matches.
+                session = Path(active).resolve()
                 if session.parent == store.recordings_root:
                     return session.name
         for key in ("recording_id", "session_id", "address"):

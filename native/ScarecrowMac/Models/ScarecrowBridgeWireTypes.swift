@@ -214,6 +214,7 @@ public enum ScarecrowBridgeFrameParser {
     public static let version = 1
     public static let priorContextCapability = "prior_context_v1"
     public static let priorContextChainCapability = "prior_context_chain_v1"
+    public static let agendaCapability = "agenda_v1"
 
     public static let documentCommands: Set<String> = [
         "recording_enrichment", "recording_document", "recording_export",
@@ -237,7 +238,7 @@ public enum ScarecrowBridgeFrameParser {
         "voice_clip_open", "voice_clip_page", "voice_clip_cancel",
         "voice_inference_submit", "voice_inference_status", "voice_inference_cancel",
         "voice_inference_stop", "recording_voice_reference", "live_speaker_op", "prior_context",
-        "live_summary_snapshot"
+        "live_summary_snapshot", "agenda_set", "agenda_snapshot"
     ]
 
     /// Opts this client in to `live_speakers_delta` frames (`ScarecrowLiveSpeakerDeltaChain`).
@@ -596,7 +597,8 @@ public enum ScarecrowBridgeFrameParser {
             transcriptFormat: transcriptFormat,
             recoveryKind: recoveryKind,
             recoveryCount: recoveryCount,
-            processingStep: name == "processing_step" ? ScarecrowProcessingStep.decode(payload) : nil)
+            processingStep: name == "processing_step" ? ScarecrowProcessingStep.decode(payload) : nil,
+            agenda: name == "agenda" ? ScarecrowAgendaState.decode(payload) : nil)
     }
 
     /// The typed warning codes in a reply payload that this client has copy for, sorted.

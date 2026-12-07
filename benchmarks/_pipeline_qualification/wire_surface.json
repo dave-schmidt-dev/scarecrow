@@ -118,6 +118,44 @@
       ],
       "fixtures": [
         [
+          "agenda_set.json",
+          {
+            "exchanges": [
+              {
+                "reply": {
+                  "decoded_sha256": "504b17475d87da035cabeb4e138319505246d2c5b4ceedb72b020dd867d72a35",
+                  "encoded_bytes": 709,
+                  "encoded_sha256": "6b582fb127cd6ff30454a3414a78442cd27a8fee2314cd7ac31922fa5cfcc332"
+                },
+                "request": {
+                  "decoded_sha256": "2c01ecfe1042d0e4b0e891040a0d0c2f906346370889cbd2f2ebfd157a7c75a5",
+                  "encoded_bytes": 395,
+                  "encoded_sha256": "e35584ec2e9612268d7c92f7158936e0df6457f065a2fdaf8291f0e135a43ce6"
+                }
+              }
+            ]
+          }
+        ],
+        [
+          "agenda_snapshot.json",
+          {
+            "exchanges": [
+              {
+                "reply": {
+                  "decoded_sha256": "88a9d20fc6fb82ae563a8393554275b451b720dcb0e3ba6119af56cb9a07f848",
+                  "encoded_bytes": 214,
+                  "encoded_sha256": "343d4db7487c2047a74ca83804c62ebbb8c61aaca66d0ec81a1fdfc0bb39223e"
+                },
+                "request": {
+                  "decoded_sha256": "8c4fbcd8c33a4945fb6701bc599a17b5a60c873356f2b02ec1fd593d12384339",
+                  "encoded_bytes": 189,
+                  "encoded_sha256": "b76ceecfebd176a8676f665ce1f857d5e143c42a9db89f26f529da06ffb62604"
+                }
+              }
+            ]
+          }
+        ],
+        [
           "capture_preferences_update.json",
           {
             "exchanges": [

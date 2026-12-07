@@ -120,6 +120,7 @@ extension ScarecrowLocalRecorderViewModel {
         }
         isStarting = true
         startLifecycleLeaseActive = true
+        prepareAgendaForStart()
         requestMicrophonePermission(
             startPayload: payload,
             defaultMicSpeakers: micSpeakerSnapshot,
@@ -374,6 +375,7 @@ extension ScarecrowLocalRecorderViewModel {
             inputDevices: supportsInputSelection)
         // Participants typed before Record wait for the recorder to finish starting.
         flushStagedParticipants()
+        flushStagedAgenda()
     }
 
     /// A user action may briefly own the recorder's command slot. Retry input
