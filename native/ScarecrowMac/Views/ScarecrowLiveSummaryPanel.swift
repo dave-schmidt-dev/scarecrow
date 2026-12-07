@@ -57,6 +57,16 @@ struct ScarecrowLiveSummaryPanel: View {
                     .accessibilityLabel("Summary updated")
                     .accessibilityIdentifier("scarecrow.liveSummary.collapsedUpdate")
             }
+            if let wrapUpWarning = model.agendaWrapUpWarning {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .scarecrowFont(.caption)
+                    .foregroundStyle(Color.scarecrowWarning)
+                    .padding(.vertical, ScarecrowDesign.Spacing.xs)
+                    .help(wrapUpWarning)
+                    .accessibilityLabel("Priority agenda items not covered")
+                    .accessibilityValue(wrapUpWarning)
+                    .accessibilityIdentifier("scarecrow.agenda.collapsedWarning")
+            }
             Spacer(minLength: 0)
         }
         .padding(.vertical, ScarecrowDesign.Spacing.s)

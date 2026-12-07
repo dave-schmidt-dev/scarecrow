@@ -30,6 +30,9 @@ class LiveSummaryLifecycleMixin:
         """Clear the per-session drop history and per-kind transport budgets."""
         self._child_drops: deque[float] = deque()
         self._transport_failures: dict[str, int] = {}
+        self._agenda_drops: list[float] = []
+        self._agenda_unavailable: bool = False
+        self._agenda_next: float = 0.0
 
     def _drop_child(
         self,
@@ -54,23 +57,31 @@ class LiveSummaryLifecycleMixin:
             if self._stopped_since is not None:
                 self._suspended_total += now - self._stopped_since
             self._child_stopped, self._stopped_since = False, None
-            drops = self._child_drops
-            drops.append(now)
-            while drops and now - drops[0] > CHILD_DROP_WINDOW_SECONDS:
-                drops.popleft()
-            unstable = len(drops) >= MAX_CHILD_DROPS
-            if unstable:
-                # No further spawn this session; the stored summary stays as is.
-                self._child_failed = True
-                self._warnings.add(WARNING_CHILD_UNSTABLE)
+            if kind == "agenda":
+                self._agenda_drops.append(now)
+                drop_count = len(self._agenda_drops)
+                if drop_count >= MAX_CHILD_DROPS:
+                    self._agenda_unavailable = True
+                respawn_stopped = self._child_failed
+            else:
+                drops = self._child_drops
+                drops.append(now)
+                while drops and now - drops[0] > CHILD_DROP_WINDOW_SECONDS:
+                    drops.popleft()
+                drop_count = len(drops)
+                respawn_stopped = drop_count >= MAX_CHILD_DROPS
+                if respawn_stopped:
+                    # No further spawn this session; the stored summary stays as is.
+                    self._child_failed = True
+                    self._warnings.add(WARNING_CHILD_UNSTABLE)
             log.warning(
                 "Live summary child dropped: reason=%s request=%s error=%s "
                 "recent_drops=%d respawn=%s",
                 reason,
                 kind or "none",
                 error or "none",
-                len(drops),
-                "stopped" if unstable else "allowed",
+                drop_count,
+                "stopped" if respawn_stopped else "allowed",
             )
         self._signal(child.pid, signal.SIGKILL)
         with contextlib.suppress(Exception):

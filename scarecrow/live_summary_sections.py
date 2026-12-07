@@ -436,6 +436,7 @@ class _Line:
     source: str
     text: str
     elapsed: float = field(default=0.0)
+    duration: float = field(default=0.0, compare=False)
 
 
 def key_point_cap(lines: Sequence[_Line]) -> int:

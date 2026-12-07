@@ -440,6 +440,7 @@ class LiveSummaryRequestMixin:
 
     def _exchange(self, request: Request, generation: int):
         formatting = request.kind == "format"
+        agenda = request.kind == "agenda"
         child = self._child_handle(request.kind)
         if child is None:
             return None, "structural", None
@@ -477,6 +478,8 @@ class LiveSummaryRequestMixin:
                     return None, "structural", child
                 if formatting:
                     self._format_unavailable = True
+                elif agenda:
+                    self._agenda_unavailable = True
                 else:
                     self._unavailable_kinds.add(request.kind)
                     self._warnings.add(KIND_WARNINGS[request.kind])
@@ -496,6 +499,10 @@ class LiveSummaryRequestMixin:
                     self._format_next = max(
                         self._format_next, self._clock() + BACKOFF_SECONDS
                     )
+                elif agenda:
+                    self._agenda_next = max(
+                        self._agenda_next, self._clock() + BACKOFF_SECONDS
+                    )
                 else:
                     self._next_allowed = max(
                         self._next_allowed, self._clock() + BACKOFF_SECONDS
@@ -507,6 +514,8 @@ class LiveSummaryRequestMixin:
                 if failures >= MAX_TRANSPORT_ATTEMPTS:
                     if formatting:
                         self._format_unavailable = True
+                    elif agenda:
+                        self._agenda_unavailable = True
                     else:
                         self._child_failed = True
                     return None, "structural", child

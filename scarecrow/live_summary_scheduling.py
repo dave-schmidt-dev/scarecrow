@@ -67,6 +67,7 @@ class LiveSummarySchedulingMixin:
                     self.abandoned += 1
                     self._abandoned_generation = generation
                     self._abandoned_current = True
+                    job_kind = self._job_kind
                 log.warning(
                     "Live summary refresh suspended over %.1fs; abandoned",
                     self._suspend_limit,
@@ -74,7 +75,7 @@ class LiveSummarySchedulingMixin:
                 # Resuming would let the abandoned generation compete with STT,
                 # so the child is killed; the next refresh spawns a fresh one.
                 self._set_activity(None)
-                self._drop_child(child, reason=DROP_SUSPEND_ABANDONED)
+                self._drop_child(child, reason=DROP_SUSPEND_ABANDONED, kind=job_kind)
             elif not self._busy():
                 self._resume(child, stopped_since)
         elif self._busy() and not abandoned:
@@ -90,7 +91,7 @@ class LiveSummarySchedulingMixin:
                 return
             if not self._signal(child.pid, signal.SIGCONT):
                 self._set_activity(None)
-                self._drop_child(child, reason=DROP_RESUME_FAILED)
+                self._drop_child(child, reason=DROP_RESUME_FAILED, kind=self._job_kind)
                 return
             if stopped_since is not None:
                 self._suspended_total += self._clock() - stopped_since
@@ -137,6 +138,7 @@ class LiveSummarySchedulingMixin:
             return self._annotation_dirty
 
     def _maybe_start_refresh(self) -> None:
+        self._agenda_reconcile()
         with self._lock:
             self._format_reconcile()
             if self._in_flight:
@@ -152,6 +154,17 @@ class LiveSummarySchedulingMixin:
                 ):
                     self._set_activity("yielding", reason="transcript_punctuation")
                 return
+            if self._agenda_slot or not summary_due:
+                agenda_job = self._agenda_candidate()
+                if agenda_job is not None:
+                    if not self._busy():
+                        self._start_agenda(agenda_job)
+                    elif (
+                        self._activity is None
+                        or self._activity["reason"] != "new_conversation"
+                    ):
+                        self._set_activity("yielding", reason="new_conversation")
+                    return
             if not summary_due:
                 return
             reason = (
@@ -191,6 +204,7 @@ class LiveSummarySchedulingMixin:
                 active = (ended - started) - (self._suspended_now() - suspended)
                 if self._generation == generation:
                     self._format_slot = True
+                    self._agenda_slot = True
                     self._job_kind = None
                     self._next_allowed = max(
                         self._next_allowed, ended + DUTY_FACTOR * max(0.0, active)

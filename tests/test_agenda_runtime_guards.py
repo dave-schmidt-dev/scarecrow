@@ -2,7 +2,7 @@
 
 from scarecrow import session_layout as layout
 from scarecrow.agenda import AgendaStore, CoverageStore
-from scarecrow.native_runtime.agenda_handler import (
+from scarecrow.native_runtime.agenda_runtime import (
     MAX_ENTRY_ID_CHARS,
     MAX_REASONS,
     AgendaRuntime,

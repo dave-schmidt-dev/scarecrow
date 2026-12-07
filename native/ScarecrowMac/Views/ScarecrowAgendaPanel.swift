@@ -77,6 +77,7 @@ struct ScarecrowAgendaPanel: View {
     @State private var newItemText = ""
     @State private var editingItemID: String?
     @State private var showsEndsAtPopover = false
+    @State private var showsFormatHelp = false
     @State private var isUndoNoticeDismissed = false
     @State private var importBanner: AgendaImportBanner?
     @FocusState private var isAddFieldFocused: Bool
@@ -235,6 +236,8 @@ struct ScarecrowAgendaPanel: View {
             Button("Paste list") { pasteAgendaList() }
                 .disabled(!model.canEditAgenda)
                 .accessibilityIdentifier("scarecrow.agenda.paste")
+            Button("Agenda format") { showsFormatHelp = true }
+                .accessibilityIdentifier("scarecrow.agenda.formatHelpItem")
             Divider()
             Button("Ends at") { showsEndsAtPopover = true }
                 .disabled(!model.canEditAgenda)
@@ -260,15 +263,51 @@ struct ScarecrowAgendaPanel: View {
         .popover(isPresented: $showsEndsAtPopover, arrowEdge: .bottom) {
             ScarecrowAgendaEndsAtPopover(model: model, isPresented: $showsEndsAtPopover)
         }
+        .popover(isPresented: $showsFormatHelp, arrowEdge: .bottom) { ScarecrowAgendaFormatHelp() }
     }
 
     @ViewBuilder
     private var noticesArea: some View {
-        if model.agendaNotice != nil
+        if model.agendaWrapUpWarning != nil
+            || model.agendaNotice != nil
             || importBanner != nil
             || (model.canUndoAgendaRemoval && !isUndoNoticeDismissed)
         {
             VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
+                if let wrapUpWarning = model.agendaWrapUpWarning {
+                    HStack(alignment: .top, spacing: ScarecrowDesign.Spacing.s) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .scarecrowFont(.caption)
+                            .foregroundStyle(Color.scarecrowWarning)
+                            .accessibilityHidden(true)
+                        Text(wrapUpWarning)
+                            .scarecrowFont(.caption)
+                            .foregroundStyle(Color.scarecrowTextPrimary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 0)
+                        Button {
+                            model.dismissAgendaWrapUpNotice()
+                        } label: {
+                            Image(systemName: "xmark")
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(Color.scarecrowTextMuted)
+                        .help("Dismiss")
+                        .accessibilityLabel("Dismiss")
+                        .accessibilityIdentifier("scarecrow.agenda.wrapUpWarning.dismiss")
+                    }
+                    .padding(.horizontal, ScarecrowDesign.Spacing.m)
+                    .padding(.vertical, ScarecrowDesign.Spacing.s)
+                    .background(
+                        Color.scarecrowBackground,
+                        in: RoundedRectangle(
+                            cornerRadius: ScarecrowDesign.Metrics.controlCornerRadius,
+                            style: .continuous
+                        )
+                    )
+                    .accessibilityElement(children: .contain)
+                    .accessibilityIdentifier("scarecrow.agenda.wrapUpWarning")
+                }
                 if let notice = model.agendaNotice {
                     Label(notice, systemImage: "exclamationmark.triangle.fill")
                         .scarecrowFont(.caption)
@@ -345,7 +384,7 @@ struct ScarecrowAgendaPanel: View {
             Text("No agenda items yet")
                 .scarecrowFont(ScarecrowFont.label)
                 .foregroundStyle(Color.scarecrowTextPrimary)
-            Text("Add items above before or during a recording, or carry them forward from an earlier recording.")
+            Text(ScarecrowAgendaFormatHelp.emptyStateCopy)
                 .scarecrowFont(.callout)
                 .foregroundStyle(Color.scarecrowTextSecondary)
                 .fixedSize(horizontal: false, vertical: true)

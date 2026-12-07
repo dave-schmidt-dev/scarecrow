@@ -25,7 +25,7 @@ from scarecrow.native_runtime import (
     RuntimeState,
     ScarecrowHeadlessCaptureOwner,
 )
-from scarecrow.native_runtime.agenda_handler import AgendaRuntime, agenda_event
+from scarecrow.native_runtime.agenda_runtime import AgendaRuntime, agenda_event
 from scarecrow.recording_document import MAX_FRAME_BYTES
 from scarecrow.session import Session
 from tests._native_bridge_support import recv_frame
@@ -302,7 +302,8 @@ def test_agenda_set_40_items_200_chars_fits_under_256_kib(tmp_path: Path) -> Non
         assert len(agenda_events) == 1
         event = agenda_events[0]
         assert event.payload["session_id"] == str(session_dir)
-        assert event.payload["coverage"] == "off"
+        # agenda_set registers the runtime, which attaches model coverage.
+        assert event.payload["coverage"] == "on"
         assert len(event.payload["items"]) == MAX_ITEMS
         encoded = encode_frame({"protocol": BRIDGE_PROTOCOL, **event.to_message()})
         assert len(encoded) < MAX_FRAME_BYTES

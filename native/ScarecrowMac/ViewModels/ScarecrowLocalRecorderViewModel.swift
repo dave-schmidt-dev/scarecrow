@@ -24,6 +24,9 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
             if let text = ScarecrowRecordingAnnouncement.runtime(from: oldValue, to: runtimeState) {
                 announce(text)
             }
+            if runtimeState == .recording, oldValue != .recording, oldValue != .paused {
+                recordingStartedForAgendaNotice()
+            }
         }
     }
     /// Speaks a recorder state change or error to VoiceOver. Tests replace it to record calls.
@@ -60,7 +63,9 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
         didSet {
             recorderCommandFailure = nil
             if !isSettingRecorderNotice { recorderNotice = nil }
-            if errorMessage != oldValue, let text = ScarecrowRecordingAnnouncement.error(errorMessage) {
+            if errorMessage != oldValue,
+               recorderNotice?.kind != .agendaWrapUp,
+               let text = ScarecrowRecordingAnnouncement.error(errorMessage) {
                 announce(text)
             }
         }
@@ -269,6 +274,20 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     @Published public internal(set) var stagedAgenda: ScarecrowAgendaDocument?
     /// Most recently removed item, available for single-level undo.
     @Published public internal(set) var removedAgendaItem: ScarecrowRemovedAgendaItem?
+    /// Warning copy shown at the top of the Agenda pane and on the collapsed rail while an undismissed wrap-up reason has uncovered priority items.
+    @Published public internal(set) var agendaWrapUpWarning: String?
+    /// True while Capture's Agenda pane is visible on screen (column composed, not rail, Agenda selected).
+    @Published public var isAgendaPaneVisible = false {
+        didSet {
+            if oldValue != isAgendaPaneVisible {
+                agendaPaneVisibilityChanged()
+            }
+        }
+    }
+    var notifiedAgendaReasons: Set<ScarecrowAgendaWrapUpKey> = []
+    var dismissedAgendaReasons: Set<ScarecrowAgendaWrapUpKey> = []
+    var hasRequestedAgendaNotificationAuthorization = false
+    let agendaNotifier: any ScarecrowAgendaNotifying
     let agendaStagingDirectory: URL?
     var agendaBusyRetryDelay: Duration = .milliseconds(150)
     var agendaEpoch = 0
@@ -329,10 +348,12 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
         microphonePermission: any ScarecrowMacMicrophonePermissionProviding = LiveScarecrowMacMicrophonePermissionProvider(),
         telemetry: ScarecrowMacCaptureTelemetry = ScarecrowMacCaptureTelemetry(),
         recordingDefaults: UserDefaults? = nil,
-        agendaStagingDirectory: URL? = ScarecrowLocalRecorderViewModel.defaultAgendaStagingDirectory()
+        agendaStagingDirectory: URL? = ScarecrowLocalRecorderViewModel.defaultAgendaStagingDirectory(),
+        agendaNotifier: (any ScarecrowAgendaNotifying)? = nil
     ) {
         self.bridge = bridge
         self.agendaStagingDirectory = agendaStagingDirectory
+        self.agendaNotifier = agendaNotifier ?? ScarecrowLocalRecorderViewModel.defaultAgendaNotifier()
         let priorContextService = ScarecrowBridgePriorContextService(bridge: bridge)
         self.priorContextService = priorContextService
         self.priorContextModel = ScarecrowPriorContextModel(service: priorContextService, isSupported: false)

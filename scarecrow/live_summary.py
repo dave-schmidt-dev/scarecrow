@@ -25,6 +25,7 @@ from pathlib import Path
 from scarecrow import session_layout as layout
 from scarecrow.live_speaker_labels import LiveSpeakerState, fold, read_ops
 from scarecrow.live_summary_activity import LiveSummaryActivityMixin
+from scarecrow.live_summary_agenda import LiveSummaryAgendaMixin
 from scarecrow.live_summary_annotations import LiveSummaryAnnotationMixin
 from scarecrow.live_summary_child import SpawnedChild
 from scarecrow.live_summary_lifecycle import (
@@ -51,12 +52,13 @@ from scarecrow.live_summary_sections import (
     parse_sections as parse_sections,
 )
 from scarecrow.live_transcript_format import LiveTranscriptFormatMixin
-from scarecrow.live_transcript_projection import project_document
+from scarecrow.live_transcript_projection import project_document, span_duration
 from scarecrow.meeting_types import (
     MEETING_TYPES,
     meeting_type_from_events,
     summary_policy,
 )
+from scarecrow.transcript_words import normalize_words
 
 log = logging.getLogger(__name__)
 
@@ -117,6 +119,7 @@ class LiveSummaryScheduler(
     LiveTranscriptFormatMixin,
     LiveSummaryRosterMixin,
     LiveSummaryPriorMixin,
+    LiveSummaryAgendaMixin,
 ):
     """Own the live summary timer thread and its generation child.
 
@@ -198,6 +201,7 @@ class LiveSummaryScheduler(
         self._content_failures = 0
         self._reset_lifecycle()
         self._reset_prior()
+        self._reset_agenda()
         self._failure_anchor = None
         self._last_rejection, self._rejection_streak = None, 0
         self._projection_signature = None
@@ -350,7 +354,14 @@ class LiveSummaryScheduler(
                     entry_id = f"line_{index}"
                     elapsed = event.get("elapsed")
                     stamp = _finite_elapsed(elapsed)
-                    line = _Line(entry_id, source, text, stamp)
+                    raw_words = event.get("words")
+                    spans = (
+                        normalize_words(raw_words)
+                        if isinstance(raw_words, (list, tuple))
+                        else None
+                    )
+                    duration = span_duration(spans or ())
+                    line = _Line(entry_id, source, text, stamp, duration=duration)
                     self._entries.append((entry_id, source))
                     self._all_lines.append(line)
                     self._invalidate_format_windows()
@@ -525,6 +536,8 @@ class LiveSummaryScheduler(
     def _child_handle(self, kind: str | None = None) -> object | None:
         with self._lock:
             if kind in self._unavailable_kinds:
+                return None
+            if kind == "agenda" and self._agenda_unavailable:
                 return None
             if self._child is not None:
                 return self._child

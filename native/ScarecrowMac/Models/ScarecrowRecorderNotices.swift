@@ -96,6 +96,7 @@ public struct ScarecrowRecorderNotice: Equatable, Sendable {
         case transientRecorderBusy(command: String?)
         case transientRecorderTimeout(command: String?)
         case processingControlRefused(ScarecrowProcessingControlAction)
+        case agendaWrapUp
     }
 
     public let kind: Kind
@@ -140,6 +141,10 @@ public struct ScarecrowRecorderNotice: Equatable, Sendable {
             ? "This recording can’t be discarded right now. Try again after the current step finishes."
             : "This step can’t be skipped right now. Try again after the current step finishes."
         return Self(kind: .processingControlRefused(action), message: message)
+    }
+
+    public static func agendaWrapUp(_ message: String) -> Self {
+        Self(kind: .agendaWrapUp, message: message)
     }
 
     public static func restartingStatus(attempt: Int, maximum: Int) -> String {

@@ -271,12 +271,16 @@ extension ScarecrowMacContentView {
                     recorderConnectionStatus
                 } else {
                     if model.showsMicrophoneDeniedNotice { microphoneDeniedBanner }
+                    if let notice = model.recorderNotice, notice.kind == .agendaWrapUp {
+                        agendaWrapUpCapsule(notice.message)
+                    }
                     // The banner carries the mic copy; any other error keeps its own capsule.
                     let isLegacyRecoveryNotice = model.legacyRecoveryNotice.map {
                         model.recorderNotice?.kind == .legacyRecovery($0)
                     } ?? false
                     let isMicrophoneDeniedNotice = model.recorderNotice?.kind == .microphonePermissionDenied
-                    if let error = model.errorMessage, !isLegacyRecoveryNotice,
+                    let isAgendaWrapUpNotice = model.recorderNotice?.kind == .agendaWrapUp
+                    if let error = model.errorMessage, !isLegacyRecoveryNotice, !isAgendaWrapUpNotice,
                        !(model.showsMicrophoneDeniedNotice && isMicrophoneDeniedNotice) {
                         recorderActionError(error)
                     }
@@ -500,6 +504,50 @@ extension ScarecrowMacContentView {
         .animation(
             ScarecrowDesign.Motion.animation(.easeInOut(duration: 0.18), reduceMotion: reduceMotion),
             value: model.runtimeState)
+    }
+
+    @discardableResult
+    func selectAgendaFromWrapUpBanner() -> ScarecrowTrailingPane {
+        selection = .capture
+        storedTrailingPane = ScarecrowTrailingPane.agenda.rawValue
+        isLiveSummaryCollapsed = false
+        model.clearRecorderNotice(kind: .agendaWrapUp)
+        return .agenda
+    }
+
+    private func agendaWrapUpCapsule(_ message: String) -> some View {
+        HStack(spacing: ScarecrowDesign.Spacing.s) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .scarecrowFont(.caption)
+                .foregroundStyle(Color.scarecrowWarning)
+                .accessibilityHidden(true)
+            Text(message)
+                .scarecrowFont(.caption)
+                .foregroundStyle(Color.scarecrowTextPrimary)
+                .fixedSize(horizontal: false, vertical: true)
+            Button("Show agenda") {
+                selectAgendaFromWrapUpBanner()
+            }
+            .buttonStyle(ScarecrowMacArtifactChipStyle())
+            .accessibilityIdentifier("scarecrow.agenda.wrapUpBanner.showAgenda")
+            Spacer(minLength: 0)
+            Button {
+                model.dismissAgendaWrapUpNotice()
+            } label: {
+                Image(systemName: "xmark")
+                    .scarecrowFont(.caption)
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(Color.scarecrowTextMuted)
+            .help("Dismiss")
+            .accessibilityLabel("Dismiss")
+            .accessibilityIdentifier("scarecrow.agenda.wrapUpBanner.dismiss")
+        }
+        .padding(.horizontal, ScarecrowDesign.Spacing.m)
+        .padding(.vertical, ScarecrowDesign.Spacing.xs)
+        .background(Color.scarecrowBackground, in: Capsule())
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("scarecrow.agenda.wrapUpBanner")
     }
 
 }

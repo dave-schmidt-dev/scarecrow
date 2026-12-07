@@ -165,6 +165,18 @@ public struct ScarecrowMacContentView: View {
         isLiveSummaryCollapsed || effectiveLiveSummaryWidth <= Self.liveSummaryRailWidth
     }
 
+    var isTrailingPaneColumnComposed: Bool {
+        (selection ?? .capture) == .capture
+            && !model.reviewTimedOut
+            && model.pendingDecision?.isReview != true
+    }
+
+    var isAgendaPaneVisible: Bool {
+        isTrailingPaneColumnComposed
+            && !isLiveSummaryRail
+            && ScarecrowTrailingPane(rawValue: storedTrailingPane) == .agenda
+    }
+
     /// The widest the summary may be dragged while it is expanded.
     var liveSummaryMaximumAvailableWidth: CGFloat {
         Self.liveSummaryPanelMaximumWidth(
@@ -307,6 +319,9 @@ public struct ScarecrowMacContentView: View {
         .task {
             if loadsLibraryAtLaunch { recordings.refresh() }
             await model.connect()
+        }
+        .onChange(of: isAgendaPaneVisible, initial: true) { _, visible in
+            model.setAgendaPaneVisible(visible)
         }
         .onChange(of: scenePhase, initial: true) { _, phase in
             nearby.setForegroundEligible(phase == .active)

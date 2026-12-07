@@ -28,6 +28,35 @@ def finite_elapsed(value) -> float:
     return float(value) if math.isfinite(value) and value >= 0 else 0.0
 
 
+def span_duration(words: Sequence) -> float:
+    """Return spoken duration from word spans (last end minus first start), or 0.0."""
+    if not words:
+        return 0.0
+    try:
+        raw_start = words[0][0]
+        raw_end = words[-1][1]
+    except (IndexError, KeyError, TypeError):
+        return 0.0
+    if (
+        isinstance(raw_start, bool)
+        or isinstance(raw_end, bool)
+        or not isinstance(raw_start, (int, float))
+        or not isinstance(raw_end, (int, float))
+    ):
+        return 0.0
+    start = float(raw_start)
+    end = float(raw_end)
+    if (
+        not math.isfinite(start)
+        or not math.isfinite(end)
+        or start < 0.0
+        or end < 0.0
+        or end < start
+    ):
+        return 0.0
+    return end - start
+
+
 def project_document(
     document, ops: Sequence, *, session_dir=None, source_default_names=None
 ) -> Projection:
@@ -109,6 +138,7 @@ def project_document(
                             text,
                             finite_elapsed(entry.elapsed)
                             + finite_elapsed(segment[0][0]),
+                            duration=span_duration(segment),
                         )
                     )
                     speakers[identity] = state.assignments.get(identity, "unknown")
@@ -120,6 +150,7 @@ def project_document(
                     entry.source,
                     entry.text,
                     finite_elapsed(entry.elapsed),
+                    duration=span_duration(words),
                 )
             )
             # Fold removes the parent on a split even when words became invalid.

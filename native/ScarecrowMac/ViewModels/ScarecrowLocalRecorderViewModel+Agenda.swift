@@ -130,6 +130,7 @@ extension ScarecrowLocalRecorderViewModel {
         guard canEditAgenda else { return }
         removedAgendaItem = nil
         agendaNotice = nil
+        clearAgendaWrapUpPresentation()
         if isRecordingForAgenda {
             applyAgendaMutation(.clear)
         } else {
@@ -217,6 +218,7 @@ extension ScarecrowLocalRecorderViewModel {
 
         if isRecordingForAgenda {
             agenda = nextState
+            reconcileAgendaWrapUpAfterLocalMutation()
             guard supportsAgenda else { return }
             // Queue even while disconnected: the drain's own connection guard defers
             // sending, and reconnect restarts it, so the edit is not lost to a snapshot.
@@ -251,10 +253,12 @@ extension ScarecrowLocalRecorderViewModel {
            existing.sessionID.isEmpty || existing.sessionID == incoming.sessionID {
             if !isAwaitingStaleAgendaSnapshot { agendaServerState = incoming }
             agenda = existing.updatingCoverageAndWrapUp(from: incoming)
+            evaluateAgendaWrapUp()
             return
         }
         agendaServerState = incoming
         agenda = incoming
+        evaluateAgendaWrapUp()
     }
 
     private func resetAgendaCoordinatorState() {
@@ -270,15 +274,18 @@ extension ScarecrowLocalRecorderViewModel {
 
     func prepareAgendaForStart() {
         resetAgendaCoordinatorState()
+        resetAgendaWrapUpSessionState()
         removedAgendaItem = nil
         agendaNotice = nil
         stagedAgendaFlushInFlight = false
         stagedAgendaFlushFailed = false
         agenda = stagedAgenda.map(ScarecrowAgendaState.init(staged:))
+        recordingStartedForAgendaNotice()
     }
 
     func resetSessionAgendaTelemetry() {
         resetAgendaCoordinatorState()
+        resetAgendaWrapUpSessionState()
         removedAgendaItem = nil
         agendaNotice = nil
         stagedAgendaFlushInFlight = false
@@ -293,6 +300,7 @@ extension ScarecrowLocalRecorderViewModel {
     func agendaSessionChanged(to newSessionID: String) {
         guard agenda?.sessionID != newSessionID else { return }
         resetAgendaCoordinatorState()
+        clearAgendaWrapUpPresentation()
         agenda = stagedAgenda.map(ScarecrowAgendaState.init(staged:))
     }
 
@@ -553,6 +561,7 @@ extension ScarecrowLocalRecorderViewModel {
         } else if let existing = agenda {
             agenda = existing.updatingCoverageAndWrapUp(from: acknowledged)
         }
+        evaluateAgendaWrapUp()
     }
 
     private func handleAgendaSetError(code: String?, message: String?) {
