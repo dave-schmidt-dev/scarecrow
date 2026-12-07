@@ -2,6 +2,7 @@
 
 import json
 import logging
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -16,6 +17,8 @@ from scarecrow.summarizer.requests import (
     RequestJournal,
     bind_request_journal,
     canonical,
+    digest,
+    validate_call_evidence,
 )
 from scarecrow.summarizer.stored_snapshot import admission_events
 from tests.test_component_job_snapshots import fixture_bytes
@@ -111,6 +114,33 @@ def synthetic(root, *, segments=False):
 def fake_pdf(html, pdf):
     pdf.write_bytes(b"PDF:" + html.read_bytes())
     return True
+
+
+def test_optional_sampling_settings_survive_publication_and_reject_drift(tmp_path):
+    store, session, job = synthetic(tmp_path)
+    job = replace(
+        job, generation=replace(job.generation, presence_penalty=1.5, min_p=0.1)
+    )
+    admission = admit_generation(
+        store, "synthetic", 0, job, admission_id="sampling", context_budget=4096
+    )
+    outcome = generate_summary_version(
+        store, admission, owner=ExistingOwner(FakeCompletion()), pdf_adapter=fake_pdf
+    )
+    assert outcome.version is not None
+    records = RequestJournal(session / "summary_requests/sampling.jsonl").read()
+    record = next(row for row in records if row["kind"] == "request")
+    request = record["request"]
+    admitted = request["identity"]["job"]
+    for field in ("presence_penalty", "min_p"):
+        original = request["kwargs"].pop(field)
+        for override in (None, original / 2):
+            if override is not None:
+                request["kwargs"][field] = override
+            record["digest"] = digest(canonical(request))
+            with pytest.raises(ValueError, match="call_identity_mismatch"):
+                validate_call_evidence(records, job=admitted, context_budget=4096)
+        request["kwargs"][field] = original
 
 
 def test_initial_retry_exact_kwargs_and_frozen_identity(tmp_path, caplog):
