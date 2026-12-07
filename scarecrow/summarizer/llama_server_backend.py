@@ -126,6 +126,9 @@ class LlamaServerBackend:
             "on",
             "--threads",
             "2",
+            # A zero min_p is omitted from journaled calls; match it on the server.
+            "--min-p",
+            "0",
             "--parallel",
             "1",
             "--jinja",

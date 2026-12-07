@@ -119,7 +119,7 @@ def fake_pdf(html, pdf):
 def test_optional_sampling_settings_survive_publication_and_reject_drift(tmp_path):
     store, session, job = synthetic(tmp_path)
     job = replace(
-        job, generation=replace(job.generation, presence_penalty=1.5, min_p=0.1)
+        job, generation=replace(job.generation, presence_penalty=1.0, min_p=0.1)
     )
     admission = admit_generation(
         store, "synthetic", 0, job, admission_id="sampling", context_budget=4096
@@ -132,6 +132,11 @@ def test_optional_sampling_settings_survive_publication_and_reject_drift(tmp_pat
     record = next(row for row in records if row["kind"] == "request")
     request = record["request"]
     admitted = request["identity"]["job"]
+    request["kwargs"]["presence_penalty"] = True
+    record["digest"] = digest(canonical(request))
+    with pytest.raises(ValueError, match="call_identity_mismatch"):
+        validate_call_evidence(records, job=admitted, context_budget=4096)
+    request["kwargs"]["presence_penalty"] = 1.0
     for field in ("presence_penalty", "min_p"):
         original = request["kwargs"].pop(field)
         for override in (None, original / 2):

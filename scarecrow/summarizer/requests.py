@@ -282,7 +282,10 @@ def validate_call_evidence(
             or request["context_budget"] != context_budget
             or request["identity"]["job"] != job
             or set(kwargs) != {*expected, "messages"}
-            or any(kwargs[key] != value for key, value in expected.items())
+            or any(
+                isinstance(kwargs[key], bool) or kwargs[key] != value
+                for key, value in expected.items()
+            )
             or len(messages) not in (2, 3)
             or [message["role"] for message in messages[:2]] != ["system", "user"]
             or (

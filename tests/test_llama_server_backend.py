@@ -119,6 +119,7 @@ def test_server_uses_private_authenticated_loopback_and_reaps(tmp_path):
         assert command[command.index("--host") + 1] == "127.0.0.1"
         assert command[command.index("--model") + 1] == str(model_path)
         assert command[command.index("--alias") + 1] == MODEL_ALIAS
+        assert float(command[command.index("--min-p") + 1]) == 0
         assert options["env"]["LLAMA_API_KEY"]
         assert "SCARECROW_LLAMA_SERVER" not in options["env"]
         process = backend._process
