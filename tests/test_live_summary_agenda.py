@@ -300,6 +300,64 @@ def test_result_for_a_removed_item_writes_no_citation(tmp_path, monkeypatch):
     assert {"line_0", "line_1"} <= set(cov["processed_entry_ids"])
 
 
+def test_text_edit_during_inference_drops_that_items_citation(tmp_path, monkeypatch):
+    env = make_env(tmp_path, monkeypatch, [agenda_matches(1, 2)])
+    add_lines(env, 2)
+    store = env.runtime.agenda_store
+
+    def edit_item_text() -> None:
+        store.replace(
+            {
+                "items": [
+                    {"id": "a", "text": "Updated budget review", "priority": True},
+                    {"id": "b", "text": "Hiring plan", "priority": False},
+                ]
+            },
+            store.load().revision,
+        )
+
+    env.child.hook = edit_item_text
+    assert run_agenda(env)
+
+    cov = env.runtime.coverage_store.load()
+    assert "a" not in cov["citations"]
+    assert {"line_0", "line_1"} <= set(cov["processed_entry_ids"])
+
+
+def test_manual_and_planned_end_edits_during_inference_keep_citation(
+    tmp_path, monkeypatch
+):
+    env = make_env(tmp_path, monkeypatch, [agenda_matches(1, 2)])
+    add_lines(env, 2)
+    store = env.runtime.agenda_store
+
+    def mark_item_and_change_planned_end() -> None:
+        store.replace(
+            {
+                "items": [
+                    {
+                        "id": "a",
+                        "text": "Budget review",
+                        "priority": True,
+                        "manual": "done",
+                    },
+                    {"id": "b", "text": "Hiring plan", "priority": False},
+                ],
+                "planned_end": 1800,
+            },
+            store.load().revision,
+        )
+
+    env.child.hook = mark_item_and_change_planned_end
+    assert run_agenda(env)
+
+    cov = env.runtime.coverage_store.load()
+    assert [row["entry_id"] for row in cov["citations"]["a"]] == [
+        "line_0",
+        "line_1",
+    ]
+
+
 def test_abandoned_request_leaves_coverage_bytes_unchanged(tmp_path, monkeypatch):
     env = make_env(tmp_path, monkeypatch, [agenda_matches(1), agenda_matches(1, 2)])
     add_lines(env, 1)
@@ -484,3 +542,39 @@ def test_idle_polls_do_not_reread_the_sidecars(tmp_path, monkeypatch):
     add_lines(env, 1)
     with env.scheduler._lock:
         assert env.scheduler._agenda_candidate() is not None
+
+
+def test_agenda_edit_invalidates_idle_cache_without_reprocessing_lines(
+    tmp_path, monkeypatch
+):
+    env = make_env(tmp_path, monkeypatch, [agenda_matches(1)])
+    add_lines(env, 1)
+    assert run_agenda(env)
+    env.clock.advance(120)
+    with env.scheduler._lock:
+        assert env.scheduler._agenda_candidate() is None
+        idle_key = env.scheduler._agenda_idle_key
+
+    coverage_loads = []
+    real_load = env.runtime.coverage_store.load
+    monkeypatch.setattr(
+        env.runtime.coverage_store,
+        "load",
+        lambda: (coverage_loads.append(1), real_load())[1],
+    )
+    store = env.runtime.agenda_store
+    store.replace(
+        {
+            "items": [
+                {"id": "a", "text": "Revised budget review", "priority": True},
+                {"id": "b", "text": "Hiring plan", "priority": False},
+            ]
+        },
+        store.load().revision,
+    )
+
+    with env.scheduler._lock:
+        assert env.scheduler._agenda_candidate() is None
+        assert env.scheduler._agenda_idle_key != idle_key
+    assert len(coverage_loads) == 1
+    assert len(agenda_prompts(env)) == 1

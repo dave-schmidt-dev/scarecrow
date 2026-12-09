@@ -1,0 +1,33 @@
+[
+  {
+    "name": "manual marks override coverage",
+    "document": {
+      "items": [
+        {"id": "done", "text": "Done item", "priority": true, "manual": "done"},
+        {"id": "open", "text": "Open item", "priority": true, "manual": "open"},
+        {"id": "automatic", "text": "Automatic item", "priority": true}
+      ]
+    },
+    "states": {
+      "done": "uncovered",
+      "open": "discussed",
+      "automatic": "discussed"
+    },
+    "expected": ["open"]
+  },
+  {
+    "name": "only discussed priority items are covered",
+    "document": {
+      "items": [
+        {"id": "mentioned", "text": "Mentioned item", "priority": true},
+        {"id": "missing", "text": "Missing item", "priority": true},
+        {"id": "ordinary", "text": "Non-priority item", "priority": false}
+      ]
+    },
+    "states": {
+      "mentioned": {"state": "mentioned"},
+      "ordinary": "uncovered"
+    },
+    "expected": ["mentioned", "missing"]
+  }
+]

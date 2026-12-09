@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 from collections.abc import Callable
@@ -20,6 +21,11 @@ AGENDA_MIN_INTERVAL = 30.0
 AGENDA_BACKOFF_BASE = 1.0
 AGENDA_BACKOFF_MAX = 30.0
 AGENDA_MAX_BATCH_FAILURES = 3
+
+
+def _agenda_text_digest(text: str) -> str:
+    """Return a stable digest for an agenda item's cited text."""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 def _agenda_coverage_enabled() -> bool:
@@ -77,7 +83,7 @@ class LiveSummaryAgendaMixin:
         self._agenda_backoff_failures = 0
         self._agenda_batch_key: tuple[tuple[str, str], ...] | None = None
         self._agenda_batch_failures = 0
-        self._agenda_idle_key: int | None = None
+        self._agenda_idle_key: tuple[int, tuple[str, ...]] | None = None
         self._agenda_unavailable_emitted = False
         self._agenda_cited_ids: set[str] = set()
 
@@ -183,10 +189,9 @@ class LiveSummaryAgendaMixin:
     def _agenda_candidate(self):
         """Return the next bounded agenda coverage batch, or None if ineligible.
 
-        Called with the scheduler lock held. The two sidecar reads are bounded,
-        small files, the same cost class as the format cache write that
-        ``_format_reconcile`` already performs under this lock; neither store
-        takes the scheduler lock, so the lock order cannot invert.
+        Called with the scheduler lock held. The agenda read checks its
+        revision on every poll; once idle, the coverage sidecar is skipped
+        until the agenda revision or visible line set changes.
         """
         if not _agenda_coverage_enabled() or self._agenda_unavailable:
             return None
@@ -199,14 +204,14 @@ class LiveSummaryAgendaMixin:
         visible_lines = self._agenda_visible_lines_locked()
         if not visible_lines:
             return None
-        # This runs on every scheduler poll. Once every visible line is
-        # processed, skip the two sidecar reads until the line set changes.
-        idle_key = hash(tuple(line.entry_id for line in visible_lines))
-        if idle_key == self._agenda_idle_key:
-            return None
         try:
             doc = self._agenda_store.load()
         except (DocumentCorruptError, OSError):
+            return None
+        # Check the agenda revision each poll so edits invalidate the cached
+        # idle state; the coverage sidecar remains skipped until that changes.
+        idle_key = (doc.revision, tuple(line.entry_id for line in visible_lines))
+        if idle_key == self._agenda_idle_key:
             return None
         if not doc.items:
             return None
@@ -315,6 +320,7 @@ class LiveSummaryAgendaMixin:
         *,
         skipped: int,
         parsed: dict[str, list[str]] | None = None,
+        item_text_digests: dict[str, str] | None = None,
     ) -> tuple[list[str], set[str]] | None:
         """Write citations and the processed batch if the job still owns the session.
 
@@ -334,14 +340,21 @@ class LiveSummaryAgendaMixin:
             cited: set[str] = set()
             if parsed:
                 try:
-                    live_items = {item.id for item in agenda_store.load().items}
+                    live_items = {item.id: item for item in agenda_store.load().items}
                 except (DocumentCorruptError, OSError):
                     return None
                 visible = self._agenda_visible_ids_locked()
                 by_id = {line.entry_id: line for line in lines}
                 rows: dict[str, list[dict[str, object]]] = {}
                 for item_id, entry_ids in parsed.items():
-                    if item_id not in live_items:
+                    live_item = live_items.get(item_id)
+                    if live_item is None:
+                        continue
+                    requested_digest = (item_text_digests or {}).get(item_id)
+                    if (
+                        requested_digest is not None
+                        and requested_digest != _agenda_text_digest(live_item.text)
+                    ):
                         continue
                     for entry_id in entry_ids:
                         line = by_id.get(entry_id)
@@ -382,6 +395,9 @@ class LiveSummaryAgendaMixin:
             system, prompt, item_map, line_map = agenda_coverage.build_request(
                 [(item.id, item.text) for item in items], batch
             )
+            item_text_digests = {
+                item.id: _agenda_text_digest(item.text) for item in items
+            }
             request = Request(
                 system=system,
                 prompt=prompt,
@@ -407,7 +423,13 @@ class LiveSummaryAgendaMixin:
                     )
                 return
             landed = self._land_agenda(
-                fence, stores, batch, already_processed, skipped=0, parsed=parsed
+                fence,
+                stores,
+                batch,
+                already_processed,
+                skipped=0,
+                parsed=parsed,
+                item_text_digests=item_text_digests,
             )
             if landed is None:
                 return
