@@ -212,11 +212,33 @@ class RecordingDocumentsMixin(RecordingSpeakerCorrectionsMixin):
                 effective = effective_snapshot_for_document(
                     doc, self.document_store.validate_address(session_id)
                 )
+                latest_history = doc.history[-1] if doc.history else None
+                refresh_action = latest_history.action if latest_history else None
+                if latest_history is not None and latest_history.action == "undo":
+                    reverted_revision = latest_history.reverted_revision
+                    if reverted_revision is None:
+                        refresh_action = None
+                    else:
+                        # An undo may span several revisions; any undone
+                        # speaker action changes the summary's speaker labels.
+                        undone = {
+                            entry.action
+                            for entry in doc.history
+                            if reverted_revision
+                            < entry.revision
+                            < latest_history.revision
+                        }
+                        refresh_action = next(
+                            (
+                                action
+                                for action in ("assign_voice", "publish_live_speakers")
+                                if action in undone
+                            ),
+                            None,
+                        )
                 if (
                     cursor == 0
-                    and doc.history
-                    and doc.history[-1].action
-                    in {"assign_voice", "publish_live_speakers"}
+                    and refresh_action in {"assign_voice", "publish_live_speakers"}
                     and (
                         not effective.selected_summary_version_id
                         or effective.to_dict().get("selected_summary_stale")

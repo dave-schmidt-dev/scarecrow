@@ -193,6 +193,100 @@ def test_read_recovers_persisted_correction_after_restart(tmp_path):
         runtime.shutdown()
 
 
+def test_read_recovers_speaker_undo_after_restart(tmp_path):
+    from scarecrow.native_runtime import RuntimeCoordinator
+    from tests.test_native_summary_regeneration import Capture
+    from tests.test_recording_voice_assignments import assign
+    from tests.test_summary_requests import ExistingOwner, FakeCompletion
+
+    runtime, store, _, _ = setup(tmp_path)
+    doc = store.load_document("recording")
+    assign(store)
+    doc = store.load_document("recording")
+    store.undo(
+        "recording",
+        mutation_id="undo-speaker",
+        expected_revision=doc.revision,
+        expected_source_sha256=doc.source_sha256,
+    )
+    runtime.shutdown()
+
+    restarted = RuntimeCoordinator(
+        capture=Capture(),
+        recordings_root=tmp_path,
+        component_processing_owner=ExistingOwner(FakeCompletion()),
+    )
+    refresh_requests = []
+    restarted.speaker_summary_refresh.request = lambda *args: refresh_requests.append(
+        args
+    )
+    try:
+        response = restarted.dispatch(
+            RuntimeCommand(
+                CommandName.RECORDING_READ,
+                "read-after-undo",
+                payload={"session_id": "recording", "cursor": 0},
+            )
+        )
+        assert response.ok, response
+        assert refresh_requests == [("recording", 2)]
+    finally:
+        restarted.shutdown()
+
+
+def test_read_does_not_recover_text_edit_undo_after_restart(tmp_path):
+    from scarecrow.native_runtime import RuntimeCoordinator
+    from tests.test_native_summary_regeneration import Capture
+    from tests.test_summary_requests import ExistingOwner, FakeCompletion
+
+    runtime, store, _, _ = setup(tmp_path)
+    doc = store.load_document("recording")
+    entry = doc.entries[0]
+    store.apply_edits(
+        "recording",
+        edits=[
+            {
+                "entry_id": entry.entry_id,
+                "expected_digest": entry.source_digest,
+                "text": "edited text",
+            }
+        ],
+        mutation_id="text-edit",
+        expected_revision=doc.revision,
+        expected_source_sha256=doc.source_sha256,
+    )
+    doc = store.load_document("recording")
+    store.undo(
+        "recording",
+        mutation_id="undo-text",
+        expected_revision=doc.revision,
+        expected_source_sha256=doc.source_sha256,
+    )
+    runtime.shutdown()
+
+    restarted = RuntimeCoordinator(
+        capture=Capture(),
+        recordings_root=tmp_path,
+        component_processing_owner=ExistingOwner(FakeCompletion()),
+    )
+    refresh_requests = []
+    restarted.speaker_summary_refresh.request = lambda *args: refresh_requests.append(
+        args
+    )
+    try:
+        response = restarted.dispatch(
+            RuntimeCommand(
+                CommandName.RECORDING_READ,
+                "read-after-text-undo",
+                payload={"session_id": "recording", "cursor": 0},
+            )
+        )
+        assert response.ok, response
+        assert refresh_requests == []
+    finally:
+        restarted.shutdown()
+
+
 def test_proofless_reads_do_not_accumulate_recovery_addresses(tmp_path):
     runtime, store, _session, _child = setup(tmp_path)
     try:
