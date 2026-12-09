@@ -149,6 +149,7 @@ class HeadlessCaptureExecutor(
 
         self._runtime: RuntimeCoordinator | None = None
         self._address_book = None  # injected by bind_runtime (native path only)
+        self._rename_recovery_done = False
         # LiveSessionBinder (on_turn target), injected by bind_runtime with the
         # runtime's LivePublisher; None means no live publication.
         self.live_turn_sink = None
@@ -260,8 +261,12 @@ class HeadlessCaptureExecutor(
         super().bind_runtime(runtime)
         self._runtime = runtime
         build = getattr(runtime, "build_address_book", None)
-        if callable(build):
+        if callable(build) and not self._rename_recovery_done:
             self._address_book = build()
+            from scarecrow.session.rename_recovery import recover_pending_renames
+
+            recover_pending_renames(self._address_book)
+            self._rename_recovery_done = True
         publisher = getattr(runtime, "live_publisher", None)
         if publisher is not None:
             from scarecrow.batch_jobs.live_sink import LiveSessionBinder

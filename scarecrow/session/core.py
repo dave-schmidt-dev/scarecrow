@@ -202,12 +202,18 @@ class Session(SessionMarkerMixin, RenameMixin):
                     persist_automatic_report_start_index_failure,
                 )
 
-                with contextlib.suppress(Exception):
+                try:
                     persist_automatic_report_start_index_failure(
                         self._session_dir,
                         self._session_dir.name,
                         self._automatic_report_template,
                         error="automatic_report_index_unavailable",
+                    )
+                except Exception:
+                    log.warning(
+                        "Could not persist automatic-report index failure for %s",
+                        self._session_dir.name,
+                        exc_info=True,
                     )
         with contextlib.suppress(OSError):
             marker = {
@@ -288,16 +294,26 @@ class Session(SessionMarkerMixin, RenameMixin):
         """Keep the global auto-report index resolvable across directory moves."""
         old_dir = self._session_dir
         indexed = getattr(self, "_automatic_report_indexed", False)
+        alias_prepared = False
         if indexed:
             from scarecrow.automatic_report_index import (
                 prepare_pending_automatic_report_rename,
             )
 
-            prepare_pending_automatic_report_rename(
-                old_dir.parent, old_dir.name, new_dir.name
-            )
+            try:
+                prepare_pending_automatic_report_rename(
+                    old_dir.parent, old_dir.name, new_dir.name
+                )
+                alias_prepared = True
+            except Exception:
+                log.warning(
+                    "Could not prepare automatic-report index address %s; "
+                    "continuing rename without removing the old index entry",
+                    old_dir.name,
+                    exc_info=True,
+                )
         super()._move_session_dir(new_dir)
-        if indexed:
+        if indexed and alias_prepared:
             from scarecrow.automatic_report_index import (
                 remove_pending_automatic_report,
             )
@@ -311,9 +327,9 @@ class Session(SessionMarkerMixin, RenameMixin):
                     exc_info=True,
                 )
 
-    def finalize_rename(self):
+    def finalize_rename(self, target: str | None = None):
         self._guard_archive_rename()
-        return super().finalize_rename()
+        return super().finalize_rename(target=target)
 
     def _guard_archive_rename(self):
         journal = getattr(self, "archive_turn_journal", None)

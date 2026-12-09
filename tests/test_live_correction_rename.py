@@ -2,6 +2,7 @@
 
 import os
 import threading
+import time
 
 import pytest
 
@@ -310,6 +311,20 @@ def test_rename_never_replaces_an_existing_recording(tmp_path):
     assert b"session_renamed" in (session.session_dir / "transcript.jsonl").read_bytes()
 
 
+def test_finalize_rename_rejects_a_target_that_differs_from_the_journal(tmp_path):
+    session = _stopped_session_with_name(tmp_path)
+    original = session.session_dir
+    expected = session.pending_rename_target()
+    with pytest.raises(RuntimeError, match="journaled address"):
+        session.finalize_rename(target=f"{expected}-other")
+    assert session.session_dir == original
+    assert original.is_dir()
+    assert session.pending_rename_target() == expected
+
+    session.finalize_rename(target=expected)
+    assert session.session_dir.name == expected
+
+
 def test_unregistered_session_rename_is_journaled(tmp_path):
     from types import SimpleNamespace
 
@@ -319,7 +334,11 @@ def test_unregistered_session_rename_is_journaled(tmp_path):
     old = session.session_dir.name
     book = AddressBook(tmp_path)
     assert book.resolve(old).recording_id is None
-    owner = SimpleNamespace(_address_book=book)
+    owner = SimpleNamespace(
+        _address_book=book,
+        _terminal_deadline=lambda: time.monotonic() + 30.0,
+        _runtime_status=lambda *_args, **_kwargs: None,
+    )
     TeardownMixin._finalize_session_rename(owner, session)
     new = session.session_dir.name
     assert new == f"{old[:19]}_team-sync"

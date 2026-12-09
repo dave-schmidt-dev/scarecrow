@@ -113,7 +113,7 @@ class RenameMixin:
             self._pending_name = name
             self._pending_slug = slug
 
-    def finalize_rename(self) -> None:
+    def finalize_rename(self, target: str | None = None) -> None:
         """Apply a name set via ``set_pending_name()``, moving the session
         directory now that recording has durably stopped.
 
@@ -126,7 +126,7 @@ class RenameMixin:
         the duration of the move.
         """
         with self._mutation_lock:
-            self._finalize_rename_locked()
+            self._finalize_rename_locked(target=target)
 
     def pending_rename_target(self) -> str | None:
         """Directory name ``finalize_rename()`` will move to, or None."""
@@ -135,7 +135,7 @@ class RenameMixin:
                 return None
             return self._rename_target(self._pending_slug).name
 
-    def _finalize_rename_locked(self) -> None:
+    def _finalize_rename_locked(self, *, target: str | None = None) -> None:
         if self._pending_slug is None:
             return
         if not self._session_dir.is_dir():
@@ -157,6 +157,11 @@ class RenameMixin:
         self._close_transcript_file()
 
         new_dir = self._rename_target(slug)
+        if target is not None and new_dir.name != target:
+            raise RuntimeError(
+                f"Rename target changed from journaled address {target!r} "
+                f"to {new_dir.name!r}"
+            )
         unchanged = new_dir == self._session_dir
         if not unchanged:
             self._move_session_dir(new_dir)

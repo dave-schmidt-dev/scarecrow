@@ -142,6 +142,14 @@ class AddressBook:
         record = self._records.get(recording_id)
         return record["current"] if record else None
 
+    def pending_recording_ids(self) -> tuple[str, ...]:
+        """Return the stable ids with a journaled handoff awaiting recovery."""
+        return tuple(
+            rid
+            for rid, record in self._records.items()
+            if record["pending"] is not None
+        )
+
     def _resolve_locked(self, address: str) -> Resolution:
         try:
             _contained(self.root, address)
@@ -217,12 +225,24 @@ class AddressBook:
             )
 
     # -- handoff --------------------------------------------------------
-    def handoff(self, recording_id, new_address, *, session_lock=None, mover=None):
+    def handoff(
+        self,
+        recording_id,
+        new_address,
+        *,
+        session_lock=None,
+        mover=None,
+        wait_timeout: float = 5.0,
+    ):
         """Retain root admission throughout the existing rename transaction."""
         address = self._records[recording_id]["current"]
         with RecordingFence(self.root).admission(address):
             return self._handoff(
-                recording_id, new_address, session_lock=session_lock, mover=mover
+                recording_id,
+                new_address,
+                session_lock=session_lock,
+                mover=mover,
+                wait_timeout=wait_timeout,
             )
 
     def _handoff(
@@ -232,6 +252,7 @@ class AddressBook:
         *,
         session_lock: contextlib.AbstractContextManager | None = None,
         mover: Callable[[Path, Path], object] | None = None,
+        wait_timeout: float = 5.0,
     ) -> HandoffReceipt:
         """Freeze, drain, move, rebind and publish; recoverable on any failure."""
         record = self._records[recording_id]
@@ -247,8 +268,14 @@ class AddressBook:
             if recording_id in self._frozen or record["pending"] is not None:
                 return HandoffReceipt("recovery", recording_id, old, old, "busy")
             self._frozen.add(recording_id)
-            self._cond.wait_for(lambda: self._inflight.get(recording_id, 0) == 0)
         try:
+            with self._cond:
+                drained = self._cond.wait_for(
+                    lambda: self._inflight.get(recording_id, 0) == 0,
+                    timeout=max(0.0, wait_timeout),
+                )
+            if not drained:
+                return self._abort(recording_id, old, "busy")
             self._drain()  # publication drain with no lock held
             old_dir, new_dir = self.root / old, self.root / new_address
             if not old_dir.is_dir() or new_dir.exists():
@@ -310,29 +337,9 @@ class AddressBook:
 
     def recover(self, recording_id: str) -> HandoffReceipt:
         """Finish or roll back an interrupted handoff from its durable journal."""
-        with self._cond:
-            record = self._records[recording_id]
-            pending = record["pending"]
-            if pending is None:
-                cur = record["current"]
-                return HandoffReceipt("unchanged", recording_id, cur, cur)
-            if recording_id in self._frozen:
-                return HandoffReceipt(
-                    "recovery", recording_id, pending["old"], "", "busy"
-                )
-            self._frozen.add(recording_id)
-        try:
-            old, new = pending["old"], pending["new"]
-            old_ok, new_ok = (self.root / old).is_dir(), (self.root / new).is_dir()
-            if pending["state"] == "moved" or (new_ok and not old_ok):
-                pending["state"] = "moved"
-                return self._complete(recording_id)
-            if old_ok and not new_ok:
-                return self._abort(recording_id, old, "rolled back")
-            return HandoffReceipt("recovery", recording_id, old, old, "ambiguous")
-        finally:
-            with self._cond:
-                self._frozen.discard(recording_id)
+        from .rename_recovery import recover_handoff
+
+        return recover_handoff(self, recording_id)
 
 
 class RecordingFence:

@@ -14,6 +14,7 @@ from scarecrow.batch_jobs.dropped_intervals import write_sidecar
 from scarecrow.batching import BatchCoordinator, BatchTerminalError
 from scarecrow.recorder import AudioRecorder
 from scarecrow.recording_document import DocumentValidationError
+from scarecrow.session.rename_handoff import RecordingFence
 from scarecrow.sys_audio import SystemAudioCapture
 from scarecrow.system_audio_terminal import SystemAudioTerminalError
 
@@ -292,34 +293,83 @@ class TeardownMixin:
 
     def _finalize_session_rename(self, session) -> None:
         """Run the fenced rename handoff when one is injected, else rename inline."""
-        book = getattr(self, "_address_book", None)
-        target = session.pending_rename_target()
-        rid = book.resolve(session.session_dir.name).recording_id if book else None
-        if (
-            book is not None
-            and rid is None
-            and target is not None
-            and session.session_dir.parent.resolve() == book.root.resolve()
-        ):
-            # Journal the move even when the session was never registered,
-            # but only in the book's own root; elsewhere rename inline.
-            address = session.session_dir.name
+
+        def warn(detail: str) -> None:
+            message = f"Session rename remains pending: {detail}"
+            log.warning(message)
             try:
-                book.register(address, address)
-                rid = book.resolve(address).recording_id
-            except DocumentValidationError:
-                log.warning("Session outside the address book root; rename inline")
-        if rid is None or target is None:
-            session.finalize_rename()
-            return
-        receipt = book.handoff(
-            rid,
-            target,
-            session_lock=session._mutation_lock,
-            mover=lambda _old, _new: session.finalize_rename(),
-        )
-        if receipt.status not in ("renamed", "unchanged"):
-            raise RuntimeError(f"Rename handoff {receipt.status}: {receipt.detail}")
+                self._runtime_status(message, warning=True)
+            except Exception:
+                log.exception("Could not emit session rename warning status")
+
+        try:
+            book = getattr(self, "_address_book", None)
+            target = session.pending_rename_target()
+            rid = book.resolve(session.session_dir.name).recording_id if book else None
+            if (
+                book is not None
+                and rid is None
+                and target is not None
+                and session.session_dir.parent.resolve() == book.root.resolve()
+            ):
+                # Journal the move even when the session was never registered,
+                # but only in the book's own root; elsewhere rename inline.
+                address = session.session_dir.name
+                try:
+                    book.register(address, address)
+                    rid = book.resolve(address).recording_id
+                except DocumentValidationError:
+                    log.warning("Session outside the address book root; rename inline")
+            if rid is None or target is None:
+                session.finalize_rename()
+                return
+
+            def handoff():
+                return book.handoff(
+                    rid,
+                    target,
+                    session_lock=session._mutation_lock,
+                    mover=lambda _old, new: session.finalize_rename(target=new.name),
+                    wait_timeout=min(
+                        5.0, max(0.0, self._terminal_deadline() - time.monotonic())
+                    ),
+                )
+
+            receipt = handoff()
+            if receipt.status == "aborted":
+                receipt = handoff()
+            recovered = receipt.status == "recovery"
+            if recovered:
+                current = book.current_address(rid)
+                recovery_address = (
+                    target
+                    if (book.root / target).is_dir()
+                    and (current is None or not (book.root / current).is_dir())
+                    else current
+                )
+                if recovery_address is None:
+                    recovery_address = target
+                fence = RecordingFence(book.root)
+                with fence.lease(
+                    recovery_address,
+                    exclusive=True,
+                    timeout=min(
+                        5.0, max(0.0, self._terminal_deadline() - time.monotonic())
+                    ),
+                ):
+                    fence.check(recovery_address)
+                    receipt = book.recover(rid)
+            if receipt.status == "unchanged":
+                session.finalize_rename(target=receipt.address if recovered else target)
+            elif (
+                receipt.status == "renamed"
+                and session.pending_rename_target() is not None
+            ):
+                session.finalize_rename(target=receipt.address)
+            if receipt.status not in ("renamed", "unchanged"):
+                warn(f"{receipt.status}: {receipt.detail}")
+        except Exception as exc:
+            warn(str(exc))
 
     def _terminate_batch(self, batch, mic, system, deadline, *, flush):
         """Use the typed batch domain; retain the explicit legacy injected seam."""

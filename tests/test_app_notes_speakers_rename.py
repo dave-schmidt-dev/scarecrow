@@ -5,8 +5,6 @@ from __future__ import annotations
 from pathlib import Path
 from unittest.mock import patch
 
-import pytest
-
 from scarecrow.native_runtime import CommandName, RuntimeCommand
 from tests.helpers import _read_jsonl
 from tests.native_pipeline_harness import (
@@ -73,7 +71,7 @@ async def test_mn_finalize_rename_moves_dir_only_after_durable_close() -> None:
         assert system.is_durably_closed is False
         rename, observations, original_wavs = session.finalize_rename, [], {}
 
-        def after_durable_close():
+        def after_durable_close(target=None):
             assert mic.is_durably_closed is True and system.is_durably_closed is True
             assert aec._terminal_outcome.ok and batch._impl._terminal_outcome.ok
             assert session._finalized and session._transcript_file is None
@@ -88,13 +86,14 @@ async def test_mn_finalize_rename_moves_dir_only_after_durable_close() -> None:
                     for name in ("audio.wav", "audio_sys.wav")
                 }
             )
-            return rename()
+            return rename(target=target)
 
         with patch.object(
             session, "finalize_rename", side_effect=after_durable_close
         ) as effect:
             assert _command(owner, CommandName.STOP).ok
-            effect.assert_called_once_with()
+            effect.assert_called_once()
+            assert effect.call_args.kwargs["target"].endswith("_jordan-and-theo")
         assert observations == [original_dir]
         renamed_dir = session.session_dir
         assert renamed_dir != original_dir, "finalize_rename must have moved the dir"
@@ -116,7 +115,7 @@ async def test_mn_finalize_rename_moves_dir_only_after_durable_close() -> None:
                 f"stray artifact left behind: {stray}"
             )
 
-    # Real filesystem relocation failure retains the native primary and marker.
+    # Real filesystem relocation failure keeps the audio and the pending name.
     async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
         session, mic, system = owner.session, owner.audio_recorder, owner.sys_capture
         original_dir = session.session_dir
@@ -143,20 +142,15 @@ async def test_mn_finalize_rename_moves_dir_only_after_durable_close() -> None:
             rename_module, "rename_noreplace", side_effect=failed_move
         ) as effect:
             response = _command(owner, CommandName.STOP)
-            error = owner._terminal_error
-            assert not response.ok and isinstance(error, RuntimeError)
-            assert str(primary) in str(error) and response.error == str(error)
-            assert owner.resource_snapshot.state.value == "quarantined"
+            # Regression (audit L1): a failed rename warns and keeps the
+            # pending name; it never fails Stop or quarantines the recording.
+            assert response.ok, response.error
+            assert owner._terminal_error is None
+            assert owner.resource_snapshot.state.value != "quarantined"
             assert session.session_dir == original_dir and original_dir.exists()
-            assert (
-                session.active_marker_path.exists()
-                and not owner.post_processing_pending
-            )
+            assert session.pending_rename_target() is not None
             assert set(saved) == {"audio.wav", "audio_sys.wav"}
             assert all(
                 (original_dir / name).read_bytes() == raw for name, raw in saved.items()
             )
-            with pytest.raises(RuntimeError) as replay:
-                owner.stop()
-            assert replay.value is error
-            effect.assert_called_once()
+            assert 1 <= effect.call_count <= 2  # one retry after an abort

@@ -585,6 +585,31 @@ async def test_actual_session_finalization_error_is_cached_and_retains_marker(ef
         batch, session = owner._batch, owner.session
         source, raw = owner.aec_capture, owner.audio_recorder
         primary = OSError(f"synthetic {effect} failure")
+        if effect == "finalize_rename":
+            session.set_pending_name("Pending Name")
+            with (
+                patch.object(session, effect, side_effect=primary) as failed,
+                patch.object(
+                    owner, "_runtime_status", wraps=owner._runtime_status
+                ) as status,
+            ):
+                result = owner.stop()
+                assert result == str(session.session_dir)
+                assert failed.call_count == 1
+                assert owner.post_processing_pending
+                assert session.active_marker_path.exists()
+                assert session.pending_rename_target() == (
+                    f"{session.session_dir.name[:19]}_pending-name"
+                )
+                assert any(
+                    call.kwargs.get("warning")
+                    and f"synthetic {effect} failure" in call.args[0]
+                    for call in status.call_args_list
+                )
+            owner.complete_postprocessing()
+            assert not session.active_marker_path.exists()
+            return
+
         with patch.object(session, effect, side_effect=primary) as failed:
             with pytest.raises(OSError) as caught:
                 owner.stop()
