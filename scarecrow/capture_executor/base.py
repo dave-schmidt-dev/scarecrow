@@ -10,9 +10,15 @@ import time
 from collections.abc import Callable, Mapping
 
 from scarecrow.capture_resources import ResourceGraph, ResourceSnapshot
+from scarecrow.runtime_protocol import RuntimeErrorCode
 
 from .controls import CaptureControlsMixin
-from .primitives import _UNSET, CaptureResourceView, _null_speaker_recall
+from .primitives import (
+    _UNSET,
+    CaptureResourceView,
+    RuntimeCommandError,
+    _null_speaker_recall,
+)
 
 
 class CaptureExecutor:
@@ -119,7 +125,10 @@ class CaptureExecutor:
         """
         callback = self._operation_callbacks[name]
         if callback is None:
-            raise RuntimeError(f"{name.replace('_', ' ')} is unavailable")
+            raise RuntimeCommandError(
+                RuntimeErrorCode.UNAVAILABLE,
+                f"{name.replace('_', ' ')} is unavailable",
+            )
 
         def invoke() -> object:
             return callback(*args, **kwargs)
@@ -390,7 +399,12 @@ class CaptureExecutor:
                         resource=resource,
                         reason=error,
                     )
-                raise RuntimeError(f"hardware open denied: {error}")
+                code = (
+                    RuntimeErrorCode.STALE
+                    if "stale" in error
+                    else RuntimeErrorCode.CAPTURE_FAILURE
+                )
+                raise RuntimeCommandError(code, f"hardware open denied: {error}")
 
     def start(self, payload: Mapping[str, object]) -> object:
         callback = self._operation_callbacks["start"]
@@ -431,7 +445,9 @@ class CaptureExecutor:
     ) -> object:
         callback = self._operation_callbacks["append_annotation"]
         if callback is None:
-            raise RuntimeError("annotations are unavailable")
+            raise RuntimeCommandError(
+                RuntimeErrorCode.UNAVAILABLE, "annotations are unavailable"
+            )
         return self._invoke_operation_callback(
             "append_annotation", kind, text, source=source, annotation_id=annotation_id
         )
@@ -439,12 +455,16 @@ class CaptureExecutor:
     def update_annotation(
         self, annotation_id: str, text: str, *, operation_id: str, source: str
     ) -> object:
-        raise RuntimeError("annotation updates are unavailable")
+        raise RuntimeCommandError(
+            RuntimeErrorCode.UNAVAILABLE, "annotation updates are unavailable"
+        )
 
     def delete_annotation(
         self, annotation_id: str, *, operation_id: str, source: str
     ) -> object:
-        raise RuntimeError("annotation deletes are unavailable")
+        raise RuntimeCommandError(
+            RuntimeErrorCode.UNAVAILABLE, "annotation deletes are unavailable"
+        )
 
     def annotation_snapshot(self) -> object:
         return {"annotations": [], "session_id": "", "revision": 0}
@@ -455,37 +475,49 @@ class CaptureExecutor:
     def force_flush(self) -> object:
         callback = self._operation_callbacks["force_flush"]
         if callback is None:
-            raise RuntimeError("force flush is unavailable")
+            raise RuntimeCommandError(
+                RuntimeErrorCode.UNAVAILABLE, "force flush is unavailable"
+            )
         return self._invoke_operation_callback("force_flush")
 
     def set_meeting_type(self, meeting_type: str) -> object:
         callback = self._operation_callbacks["set_meeting_type"]
         if callback is None:
-            raise RuntimeError("meeting type control is unavailable")
+            raise RuntimeCommandError(
+                RuntimeErrorCode.UNAVAILABLE, "meeting type control is unavailable"
+            )
         return self._invoke_operation_callback("set_meeting_type", meeting_type)
 
     def set_muted(self, source: str, muted: bool) -> object:
         callback = self._operation_callbacks["set_muted"]
         if callback is None:
-            raise RuntimeError("mute control is unavailable")
+            raise RuntimeCommandError(
+                RuntimeErrorCode.UNAVAILABLE, "mute control is unavailable"
+            )
         return self._invoke_operation_callback("set_muted", source, muted)
 
     def set_gain(self, source: str, preset: str) -> object:
         callback = self._operation_callbacks["set_gain"]
         if callback is None:
-            raise RuntimeError("gain control is unavailable")
+            raise RuntimeCommandError(
+                RuntimeErrorCode.UNAVAILABLE, "gain control is unavailable"
+            )
         return self._invoke_operation_callback("set_gain", source, preset)
 
     def input_devices(self) -> object:
         callback = self._operation_callbacks["input_devices"]
         if callback is None:
-            raise RuntimeError("input device inventory is unavailable")
+            raise RuntimeCommandError(
+                RuntimeErrorCode.UNAVAILABLE, "input device inventory is unavailable"
+            )
         return self._invoke_operation_callback("input_devices")
 
     def switch_input(self, device_id: int) -> object:
         callback = self._operation_callbacks["switch_input"]
         if callback is None:
-            raise RuntimeError("input switching is unavailable")
+            raise RuntimeCommandError(
+                RuntimeErrorCode.UNAVAILABLE, "input switching is unavailable"
+            )
         return self._invoke_operation_callback("switch_input", device_id)
 
     def durable_close(self) -> object:

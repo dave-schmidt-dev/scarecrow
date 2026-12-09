@@ -12,6 +12,7 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 from .atomic_io import atomic_write_bytes
+from .runtime_protocol import RuntimeCommandError, RuntimeErrorCode
 
 GAIN_PRESETS = {"low": 0.5, "normal": 1.0, "high": 2.0}
 SELF_BUNDLE_IDS = frozenset({"com.zerodelta.scarecrow.mac"})
@@ -101,7 +102,10 @@ class CapturePreferencesStore:
             except FileNotFoundError:
                 return CapturePreferences()
             except OSError as exc:
-                raise RuntimeError("capture preferences load unavailable") from exc
+                raise RuntimeCommandError(
+                    RuntimeErrorCode.UNAVAILABLE,
+                    "capture preferences load unavailable",
+                ) from exc
             try:
                 if len(raw) > MAX_PREFERENCES_BYTES:
                     raise ValueError("capture preferences exceed capacity")
@@ -134,7 +138,9 @@ class CapturePreferencesStore:
             # Validate before creating any filesystem state, including on corrupt loads.
             current = self.snapshot()
             if current.revision != expected_revision:
-                raise RuntimeError("stale capture preferences revision")
+                raise RuntimeCommandError(
+                    RuntimeErrorCode.STALE, "stale capture preferences revision"
+                )
             desired = validate_preferences(
                 {**current.to_dict(), **changes}, self_bundle_ids=self.self_bundle_ids
             )
@@ -153,11 +159,16 @@ class CapturePreferencesStore:
                         fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     except OSError as exc:
                         if exc.errno in (errno.EACCES, errno.EAGAIN):
-                            raise RuntimeError("capture preferences busy") from exc
+                            raise RuntimeCommandError(
+                                RuntimeErrorCode.BUSY, "capture preferences busy"
+                            ) from exc
                         raise
                     current = self.snapshot()
                     if current.revision != expected_revision:
-                        raise RuntimeError("stale capture preferences revision")
+                        raise RuntimeCommandError(
+                            RuntimeErrorCode.STALE,
+                            "stale capture preferences revision",
+                        )
                     desired = validate_preferences(
                         {**current.to_dict(), **changes},
                         self_bundle_ids=self.self_bundle_ids,
@@ -168,7 +179,10 @@ class CapturePreferencesStore:
                     atomic_write_bytes(self.path, data, mode=0o600)
                     return desired
             except OSError as exc:
-                raise RuntimeError("capture preferences write unavailable") from exc
+                raise RuntimeCommandError(
+                    RuntimeErrorCode.UNAVAILABLE,
+                    "capture preferences write unavailable",
+                ) from exc
 
     @staticmethod
     def _encode_update(desired, current) -> tuple[CapturePreferences, bytes]:

@@ -459,7 +459,9 @@ class HeadlessCaptureExecutor(
         """Pause active sources immediately, then drain the VAD window."""
         with self._lock:
             if not self._recording:
-                raise RuntimeError("capture is not active")
+                raise RuntimeCommandError(
+                    RuntimeErrorCode.INVALID_STATE, "capture is not active"
+                )
             if self._paused:
                 return None
             batch = self._batch
@@ -527,7 +529,9 @@ class HeadlessCaptureExecutor(
         self._join_pause_drain_locked()
         with self._lock:
             if not self._recording:
-                raise RuntimeError("capture is not active")
+                raise RuntimeCommandError(
+                    RuntimeErrorCode.INVALID_STATE, "capture is not active"
+                )
             if not self._paused:
                 return None
             if self._pause_drain_error is not None:

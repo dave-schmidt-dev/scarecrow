@@ -41,6 +41,7 @@ from scarecrow.runtime_protocol import (
     DEFAULT_EVENT_CAPACITY,
     VOICE_CLIP_COMMANDS,
     VOICE_INFERENCE_COMMANDS,
+    CommandName,
     EventName,
     RuntimeCommand,
     RuntimeErrorCode,
@@ -76,6 +77,40 @@ from .summary_admission import SummaryAdmissionMixin
 from .summary_versions import SummaryVersionsMixin
 from .voice_inference import RuntimeVoiceInferenceMixin
 from .voices import RuntimeVoicesMixin
+
+_READ_ONLY_COMMANDS = frozenset(
+    {
+        CommandName.CAPTURE_SNAPSHOT,
+        CommandName.CAPTURE_PREFERENCES,
+        CommandName.CAPTURE_INVENTORY,
+        CommandName.LIVE_SUMMARY_SNAPSHOT,
+        CommandName.AGENDA_SNAPSHOT,
+        CommandName.INPUT_DEVICES,
+        CommandName.ANNOTATIONS,
+        CommandName.STATUS,
+        CommandName.HEARTBEAT,
+        CommandName.SPEAKER_RECALL,
+        CommandName.ARCHIVE_JOB_STATUS,
+        CommandName.COMPONENT_INSPECT,
+        CommandName.COMPONENT_LIST,
+        CommandName.COMPONENT_STATUS,
+        CommandName.IMPORT_AUDIO_STATUS,
+        CommandName.PHONE_IMPORT_STATUS,
+        CommandName.PHONE_RESULT_SNAPSHOT,
+        CommandName.RECORDING_DOCUMENT,
+        CommandName.RECORDING_READ,
+        CommandName.RECORDING_REPORT_STATUS,
+        CommandName.RECORDING_REPORT_TEMPLATES,
+        CommandName.RECORDING_SEARCH,
+        CommandName.RECORDING_SNAPSHOT,
+        CommandName.RECORDING_SUMMARY_LIST,
+        CommandName.RECORDING_SUMMARY_READ,
+        CommandName.RECORDING_TRASH_STATUS,
+        CommandName.RECORDING_VOICE_READ,
+        CommandName.VOICE_INFERENCE_STATUS,
+    }
+)
+"""Commands whose failure never moves the runtime to ERROR: they change no state."""
 
 
 class RuntimeCoordinator(
@@ -353,8 +388,9 @@ class RuntimeCoordinator(
                     )
                 except Exception as exc:
                     log.exception("runtime command %s failed", parsed.name.value)
-                    with self._lock:
-                        self._state = RuntimeState.ERROR
+                    if parsed.name not in _READ_ONLY_COMMANDS:
+                        with self._lock:
+                            self._state = RuntimeState.ERROR
                     self._emit(
                         EventName.ERROR,
                         code=RuntimeErrorCode.CAPTURE_FAILURE.value,

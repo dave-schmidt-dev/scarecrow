@@ -8,8 +8,9 @@ from scarecrow.capture_devices import DeviceRebuildTransaction, PreparedDeviceRe
 from scarecrow.capture_lifecycle import OperationKind
 from scarecrow.capture_resources import ResourceState
 from scarecrow.devices.identity import external_device_count, self_excluded_uids
+from scarecrow.runtime_protocol import RuntimeErrorCode
 
-from .primitives import log
+from .primitives import RuntimeCommandError, log
 
 
 class TopologyMixin:
@@ -171,7 +172,9 @@ class TopologyMixin:
         with self._lock:
             session = self._session if session is None else session
             if not self._recording or self._paused or session is not self._session:
-                raise RuntimeError("stale topology refresh session")
+                raise RuntimeCommandError(
+                    RuntimeErrorCode.STALE, "stale topology refresh session"
+                )
             next_segment = self._segment + 1
             while (
                 session.audio_path_for_segment(next_segment).exists()
@@ -344,8 +347,9 @@ class TopologyMixin:
                     proof = boundary.fresh_proof()
                     resumed = proof is not None and boundary.resume(proof)
                     if boundary.provenance is not None and not resumed:
-                        raise RuntimeError(
-                            "fresh topology system source proof unavailable"
+                        raise RuntimeCommandError(
+                            RuntimeErrorCode.UNAVAILABLE,
+                            "fresh topology system source proof unavailable",
                         )
                 self._start_controlled_source(fresh["sys"], "sys")
                 if holder is not None:
@@ -377,7 +381,9 @@ class TopologyMixin:
             with self._lock:
                 self._assert_hardware_open_admitted(token)
                 if not self._recording or session is not self._session or self._paused:
-                    raise RuntimeError("stale topology result")
+                    raise RuntimeCommandError(
+                        RuntimeErrorCode.STALE, "stale topology result"
+                    )
                 self._audio_recorder, self._sys_capture, self._aec_capture = (
                     result.mic_recorder,
                     result.sys_capture,

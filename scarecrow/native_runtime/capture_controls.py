@@ -58,6 +58,8 @@ class RuntimeCaptureControlsMixin:
         except RuntimeCommandError:
             raise
         except (RuntimeError, OSError) as exc:
+            # Compatibility for untyped collaborators outside the capture executor:
+            # audio_app_inventory.py and tap_routing.py.
             message = str(exc)
             if "busy" in message:
                 code = RuntimeErrorCode.BUSY

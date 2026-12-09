@@ -151,6 +151,14 @@ class RuntimeErrorCode(StrEnum):
     TRANSCRIPTION_GAP = "transcription_gap"
 
 
+class RuntimeCommandError(RuntimeError):
+    """Expected, typed command failure raised by the concrete executor."""
+
+    def __init__(self, code: RuntimeErrorCode, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
 def _bounded_text(value: object, *, field_name: str = "text") -> str:
     if not isinstance(value, str):
         raise ValueError(f"{field_name} must be a string")

@@ -11,7 +11,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
 
-from scarecrow.runtime_protocol import (
+from scarecrow.runtime_protocol import (  # noqa: F401 - re-exported
+    RuntimeCommandError,
     RuntimeErrorCode,
 )
 
@@ -113,14 +114,6 @@ class CaptureOwner(Protocol):
     def set_gain(self, source: str, preset: str) -> object: ...
     def input_devices(self) -> object: ...
     def switch_input(self, device_id: int) -> object: ...
-
-
-class RuntimeCommandError(RuntimeError):
-    """Expected, typed command failure raised by the concrete executor."""
-
-    def __init__(self, code: RuntimeErrorCode, message: str) -> None:
-        super().__init__(message)
-        self.code = code
 
 
 @dataclass(frozen=True, slots=True)

@@ -14,8 +14,9 @@ from scarecrow.aec_recovery import (
 from scarecrow.capture_aec import AECReplacementTransaction, prepare_aec_replacement
 from scarecrow.capture_lifecycle import OperationKind, OperationToken
 from scarecrow.capture_resources import ResourceState
+from scarecrow.runtime_protocol import RuntimeErrorCode
 
-from .primitives import log
+from .primitives import RuntimeCommandError, log
 
 
 class AecRecoveryMixin:
@@ -303,7 +304,9 @@ class AecRecoveryMixin:
                 self._assert_hardware_open_admitted(token, resource=fresh)
                 active = self._runtime.lifecycle.active if self._runtime else None
                 if active is None or active.token.operation_id != token.operation_id:
-                    raise RuntimeError("stale AEC replacement result")
+                    raise RuntimeCommandError(
+                        RuntimeErrorCode.STALE, "stale AEC replacement result"
+                    )
                 transaction.commit()
         except Exception as error:
             if typed_handoff:

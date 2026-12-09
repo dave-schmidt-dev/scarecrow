@@ -105,7 +105,9 @@ class StatusMixin:
         with self._lock:
             session = self._session
             if not self._recording or session is None:
-                raise RuntimeError("capture is not active")
+                raise RuntimeCommandError(
+                    RuntimeErrorCode.INVALID_STATE, "capture is not active"
+                )
             event = {
                 "type": "note",
                 "tag": ANNOTATION_TAGS[kind],
@@ -127,7 +129,9 @@ class StatusMixin:
         with self._lock:
             session = self._session
             if not self._recording or session is None:
-                raise RuntimeError("capture is not active")
+                raise RuntimeCommandError(
+                    RuntimeErrorCode.INVALID_STATE, "capture is not active"
+                )
             event = {
                 "type": "meeting_type",
                 "meeting_type": normalized,
@@ -145,7 +149,9 @@ class StatusMixin:
         with self._lock:
             session = self._session
             if not self._recording or session is None:
-                raise RuntimeError("capture is not active")
+                raise RuntimeCommandError(
+                    RuntimeErrorCode.INVALID_STATE, "capture is not active"
+                )
             normalized_operation_id = self._operation_id(operation_id)
             duplicate = self._prior_annotation_operation(normalized_operation_id)
             if duplicate is not None:
@@ -190,7 +196,9 @@ class StatusMixin:
         with self._lock:
             session = self._session
             if not self._recording or session is None:
-                raise RuntimeError("capture is not active")
+                raise RuntimeCommandError(
+                    RuntimeErrorCode.INVALID_STATE, "capture is not active"
+                )
             normalized_operation_id = self._operation_id(operation_id)
             duplicate = self._prior_annotation_operation(normalized_operation_id)
             if duplicate is not None:
@@ -313,7 +321,9 @@ class StatusMixin:
         with self._lock:
             session = self._session
             if not self._recording or session is None:
-                raise RuntimeError("capture is not active")
+                raise RuntimeCommandError(
+                    RuntimeErrorCode.INVALID_STATE, "capture is not active"
+                )
             return {
                 "annotations": [
                     _annotation_snapshot_item(note)
@@ -336,7 +346,9 @@ class StatusMixin:
         with self._lock:
             session = self._session
             if not self._recording or session is None:
-                raise RuntimeError("capture is not active")
+                raise RuntimeCommandError(
+                    RuntimeErrorCode.INVALID_STATE, "capture is not active"
+                )
             base_dir = self._default_cfg().DEFAULT_RECORDINGS_DIR
             session_dir = session.session_dir
         # The lookup walks every sibling session directory and may read a

@@ -8,8 +8,14 @@ from dataclasses import replace
 from scarecrow import thread_priority
 from scarecrow.capture_lifecycle import OperationKind, OperationToken
 from scarecrow.capture_resources import ResourceState
+from scarecrow.runtime_protocol import RuntimeErrorCode
 
-from .primitives import _ACTIVE_LEASE_LOG_INTERVAL, _SLOW_ACTIVE_LEASE, log
+from .primitives import (
+    _ACTIVE_LEASE_LOG_INTERVAL,
+    _SLOW_ACTIVE_LEASE,
+    RuntimeCommandError,
+    log,
+)
 
 # A failing poll step repeats every tick; report the first failure at once,
 # then at most one summary line (and one warning) per interval.
@@ -163,7 +169,9 @@ class RotationMixin:
         self._assert_hardware_open_admitted(token)
         with self._controls_lock, self._lock:
             if not self._raw_restart_current(token, recorder, session, generation):
-                raise RuntimeError("stale raw microphone restart")
+                raise RuntimeCommandError(
+                    RuntimeErrorCode.STALE, "stale raw microphone restart"
+                )
         # Hold neither state nor controls locks across a potentially slow open.
         # The lifecycle lease fences commands while status remains responsive.
         restart_error = None
@@ -187,7 +195,9 @@ class RotationMixin:
                 return True
         # An expired operation cannot leave a reopened stream admitting PCM.
         # Keep current capture intent intact so a later admitted retry can recover.
-        error = restart_error or RuntimeError("raw microphone restart became stale")
+        error = restart_error or RuntimeCommandError(
+            RuntimeErrorCode.STALE, "raw microphone restart became stale"
+        )
         stream = recorder._stream
         try:
             if retired:

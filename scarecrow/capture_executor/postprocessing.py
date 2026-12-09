@@ -17,7 +17,7 @@ from scarecrow.recording_live_publication import (
     retry_live_speaker_publication,
     write_after_release_signature,
 )
-from scarecrow.runtime_protocol import DecisionRequest
+from scarecrow.runtime_protocol import DecisionRequest, RuntimeErrorCode
 from scarecrow.runtime_protocol import ProcessingStepName as Step
 from scarecrow.session import (
     PHASE_AWAITING_DECISION,
@@ -28,7 +28,7 @@ from scarecrow.session_layout import NATIVE_PROCESSING_CONTROL
 
 from .gap_recovery import recover_gaps_before_summary
 from .postprocessing_recovery import PostprocessingRecoveryMixin
-from .primitives import log
+from .primitives import RuntimeCommandError, log
 
 
 class PostprocessingMixin(PostprocessingRecoveryMixin):
@@ -503,7 +503,9 @@ class PostprocessingMixin(PostprocessingRecoveryMixin):
         with self._lock:
             session = self._session
             if session is None:
-                raise RuntimeError("processing session is unavailable")
+                raise RuntimeCommandError(
+                    RuntimeErrorCode.UNAVAILABLE, "processing session is unavailable"
+                )
             if self._settled_processing_session is session:
                 raise RuntimeError("processing controls are settled")
             path = NATIVE_PROCESSING_CONTROL.at(session.session_dir)

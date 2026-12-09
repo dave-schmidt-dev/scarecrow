@@ -11,9 +11,10 @@ from dataclasses import replace
 from scarecrow.capture_devices import DeviceRebuildTransaction
 from scarecrow.capture_lifecycle import OperationKind, OperationToken
 from scarecrow.capture_resources import ResourceState
+from scarecrow.runtime_protocol import RuntimeErrorCode
 
 from .controls import active_input_device_id
-from .primitives import _PreparedInputSwitch
+from .primitives import RuntimeCommandError, _PreparedInputSwitch
 
 
 class DeviceControlMixin:
@@ -23,7 +24,9 @@ class DeviceControlMixin:
         """Drain both active VAD windows and fsync the canonical JSONL."""
         with self._lock:
             if not self._recording or self._session is None:
-                raise RuntimeError("capture is not active")
+                raise RuntimeCommandError(
+                    RuntimeErrorCode.INVALID_STATE, "capture is not active"
+                )
             batch = self._batch
             mic = self._stt_source()
             system = self._sys_capture
@@ -62,12 +65,16 @@ class DeviceControlMixin:
         source = self._validate_source(source)
         with self._lock:
             if not self._recording or self._session is None:
-                raise RuntimeError("capture is not active")
+                raise RuntimeCommandError(
+                    RuntimeErrorCode.INVALID_STATE, "capture is not active"
+                )
             if not muted and not self._paused:
                 self._assert_hardware_open_admitted()
             resource = self._audio_recorder if source == "mic" else self._sys_capture
             if resource is None:
-                raise RuntimeError(f"{source} capture is unavailable")
+                raise RuntimeCommandError(
+                    RuntimeErrorCode.UNAVAILABLE, f"{source} capture is unavailable"
+                )
             setattr(self, f"_{source}_muted", bool(muted))
             paused = self._paused
             if muted and not paused:
@@ -134,7 +141,9 @@ class DeviceControlMixin:
             raise ValueError("gain preset must be low, normal, or high")
         with self._lock:
             if not self._recording or self._session is None:
-                raise RuntimeError("capture is not active")
+                raise RuntimeCommandError(
+                    RuntimeErrorCode.INVALID_STATE, "capture is not active"
+                )
             cfg = self._default_cfg()
             setattr(cfg, "MIC_GAIN" if source == "mic" else "SYS_GAIN", presets[preset])
             if source == "sys" and self._sys_capture is not None:
@@ -159,7 +168,9 @@ class DeviceControlMixin:
         try:
             raw = provider()
         except Exception as exc:
-            raise RuntimeError("input device inventory is unavailable") from exc
+            raise RuntimeCommandError(
+                RuntimeErrorCode.UNAVAILABLE, "input device inventory is unavailable"
+            ) from exc
         entries = [raw] if isinstance(raw, Mapping) else list(raw)
         devices = [
             {"id": index, "name": str(device.get("name", f"Device {index}"))}
@@ -191,7 +202,15 @@ class DeviceControlMixin:
             )
             outcome = handle.wait(timeout=32.0)
             if not outcome.ok:
-                raise RuntimeError(outcome.error or "input device switch failed")
+                try:
+                    code = RuntimeErrorCode(
+                        outcome.error_code or RuntimeErrorCode.CAPTURE_FAILURE.value
+                    )
+                except ValueError:
+                    code = RuntimeErrorCode.CAPTURE_FAILURE
+                raise RuntimeCommandError(
+                    code, outcome.error or "input device switch failed"
+                )
             return outcome.result
         if token is None:
             raise RuntimeError("input device switch requires lifecycle admission")
@@ -202,10 +221,14 @@ class DeviceControlMixin:
         self._assert_hardware_open_admitted(token)
         with self._lock:
             if not self._recording or self._session is None:
-                raise RuntimeError("capture is not active")
+                raise RuntimeCommandError(
+                    RuntimeErrorCode.INVALID_STATE, "capture is not active"
+                )
             devices = self._input_device_entries()
             if not any(item["id"] == device_id for item in devices):
-                raise RuntimeError("input device is unavailable")
+                raise RuntimeCommandError(
+                    RuntimeErrorCode.UNAVAILABLE, "input device is unavailable"
+                )
         transaction = DeviceRebuildTransaction(
             prepare=lambda: self._input_switcher(device_id),
             resources=lambda result: (
@@ -221,7 +244,9 @@ class DeviceControlMixin:
                 self._assert_hardware_open_admitted(token)
                 lease = self._runtime.lifecycle.active if self._runtime else None
                 if lease is None or lease.token.operation_id != token.operation_id:
-                    raise RuntimeError("stale input switch result")
+                    raise RuntimeCommandError(
+                        RuntimeErrorCode.STALE, "stale input switch result"
+                    )
                 transaction.commit()
                 if isinstance(result, _PreparedInputSwitch):
                     self._audio_recorder = result.mic_recorder
@@ -386,7 +411,9 @@ class DeviceControlMixin:
             paused = self._paused
             cfg = self._default_cfg()
         if session is None:
-            raise RuntimeError("microphone capture is unavailable")
+            raise RuntimeCommandError(
+                RuntimeErrorCode.UNAVAILABLE, "microphone capture is unavailable"
+            )
         names = {item["id"]: str(item["name"]) for item in self._input_device_entries()}
         device_name = names.get(device_id)
         original_device_id = active_input_device_id(self)
@@ -457,8 +484,9 @@ class DeviceControlMixin:
             self._assert_hardware_open_admitted(resource=fresh_aec)
             if fresh_aec is None:
                 if requires_aec:
-                    raise RuntimeError(
-                        "Replacement AEC is unavailable for the owned capture graph"
+                    raise RuntimeCommandError(
+                        RuntimeErrorCode.UNAVAILABLE,
+                        "Replacement AEC is unavailable for the owned capture graph",
                     )
             else:
                 # Flags go on before start so a paused or muted source never
