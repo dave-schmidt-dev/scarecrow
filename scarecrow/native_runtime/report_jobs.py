@@ -9,6 +9,7 @@ import os
 from scarecrow.recording_document import DocumentConflictError, RecordingDocumentError
 from scarecrow.recording_export.render import canonical, sha256
 from scarecrow.recording_export.storage import _regular
+from scarecrow.recording_identity import recording_id_from_intent_id
 from scarecrow.report_templates.jobs import (
     SYSTEM,
     freeze_template,
@@ -61,7 +62,7 @@ def report_status(runtime, intent_id):
     except KeyError:
         if isinstance(intent_id, str) and intent_id.startswith("auto-report-"):
             return report_status_for_recording(
-                runtime, intent_id[len("auto-report-") :]
+                runtime, recording_id_from_intent_id(intent_id)
             )
         raise
     with runtime._archive_jobs_lock:

@@ -89,6 +89,7 @@ def test_stale_revision_fails_before_session_factory(tmp_path):
 
 def test_pre_start_title_becomes_pending_rename_not_directory(tmp_path):
     """Regression: "CB Ricki Call" became the folder name and broke the recording ID."""
+    from scarecrow.recording_identity import is_capture_dir_name, is_recording_id
     from scarecrow.session import Session
     from scarecrow.summarizer.requests import safe_id
 
@@ -103,6 +104,8 @@ def test_pre_start_title_becomes_pending_rename_not_directory(tmp_path):
         owner, {"recordings_dir": tmp_path, "session_name": "CB Ricki Call"}
     )
     try:
+        assert is_capture_dir_name(session.session_dir.name)
+        assert is_recording_id(session.session_dir.name)
         assert safe_id(session.session_dir.name) == session.session_dir.name
         assert len(session.session_dir.name) == 19
         assert owner._start_session_title == "CB Ricki Call"
@@ -115,11 +118,14 @@ def test_pre_start_title_becomes_pending_rename_not_directory(tmp_path):
 
 def test_timestamp_led_session_name_is_kept_verbatim():
     from scarecrow.capture_executor.session_naming import split_start_name
+    from scarecrow.recording_identity import is_capture_dir_name
 
+    assert is_capture_dir_name("2026-10-30_12-00-00_legacy")
     assert split_start_name("2026-10-30_12-00-00_legacy") == (
         None,
         "2026-10-30_12-00-00_legacy",
     )
+    assert not is_capture_dir_name("2026-10-30_12-00-00_Mixed")
     assert split_start_name("Standup") == ("Standup", None)
     assert split_start_name("a/b") == ("a/b", None)
     assert split_start_name("-lead") == ("-lead", None)

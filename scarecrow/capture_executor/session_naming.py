@@ -2,15 +2,13 @@
 
 from __future__ import annotations
 
-import re
+from scarecrow.recording_identity import CAPTURE_DIR_NAME_PATTERN
 
 # A recording directory starts with its creation timestamp: the Mac Library
-# hides any folder without it and rename keeps the first 19 characters. The
-# whole name must also pass ``summarizer.requests.safe_id`` and the enrichment
-# identifier rule.
-SESSION_DIR_NAME = re.compile(
-    r"\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}(?:_[a-z0-9-]{1,60})?(?:-\d{1,2})?"
-)
+# hides any folder without it and rename keeps the first 19 characters.
+# The strict creation rule is shared with recording_identity; reader validation
+# remains deliberately more permissive.
+SESSION_DIR_NAME = CAPTURE_DIR_NAME_PATTERN
 
 
 def split_start_name(name: str | None) -> tuple[str | None, str | None]:

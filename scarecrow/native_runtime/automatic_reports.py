@@ -10,6 +10,7 @@ import stat
 from pathlib import Path
 
 from scarecrow.recording_export.storage import _regular
+from scarecrow.recording_identity import automatic_report_intent_id
 from scarecrow.report_templates.jobs import (
     SYSTEM,
     freeze_template,
@@ -21,7 +22,6 @@ from scarecrow.session_layout import ARCHIVE_JOBS
 from scarecrow.summarizer.requests import digest, safe_id
 
 log = logging.getLogger(__name__)
-_AUTO_REPORT_PREFIX = "auto-report-"
 _AUTO_STATUS_NAME = "status.json"
 _AUTO_STATUS_LOCK = ".status.lock"
 
@@ -36,7 +36,8 @@ def _digest(value):
 
 
 def _automatic_report_intent_id(recording_id: str) -> str:
-    return safe_id(_AUTO_REPORT_PREFIX + recording_id)
+    """Keep the established runtime helper as an alias for the shared rule."""
+    return automatic_report_intent_id(recording_id)
 
 
 def _automatic_status_directory(runtime, recording_id: str, intent_id: str) -> Path:

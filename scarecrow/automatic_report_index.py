@@ -11,6 +11,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from scarecrow.atomic_io import atomic_write_text, fsync_directory
+from scarecrow.recording_identity import automatic_report_intent_id
 from scarecrow.session_layout import ARCHIVE_JOBS
 from scarecrow.summarizer.requests import safe_id
 
@@ -278,7 +279,7 @@ def persist_automatic_report_start_index_failure(
         or len(error) > 128
     ):
         raise ValueError("automatic_report_start_failure_invalid")
-    intent_id = safe_id("auto-report-" + recording_id)
+    intent_id = automatic_report_intent_id(recording_id)
     directory = ARCHIVE_JOBS.at(Path(session_dir)) / intent_id
     if directory.is_symlink():
         raise ValueError("automatic_report_status_directory_invalid")
