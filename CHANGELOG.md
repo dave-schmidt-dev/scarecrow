@@ -7,7 +7,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 
 ### Fixed
 
-- A Name typed before Start containing spaces or punctuation (for example "CB Ricki Call") no longer interrupts the recording on Start. The folder starts under its timestamp and takes the Name at Stop, as an in-recording Name does.
+- A Name typed before Start containing spaces or punctuation (for example "CB Ricki Call") no longer interrupts the recording on Start. The folder starts under its timestamp and takes the Name at Stop, as an in-recording Name does. One-word Names now follow the same path, so their recordings appear in the Library.
 
 ### Changed
 

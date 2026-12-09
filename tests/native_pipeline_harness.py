@@ -190,7 +190,7 @@ async def native_pipeline(
     prepare_aggregate=True,
     aec_open_error=None,
     recordings_dir=None,
-    session_name="synthetic",
+    session_name="2026-01-01_00-00-00",
     start=True,
     raw_only=False,
     aggregate_uid_prefix="synthetic-aggregate-",

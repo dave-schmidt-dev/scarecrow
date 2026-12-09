@@ -14,7 +14,7 @@ from tests.native_pipeline_harness import SyntheticInputStream, native_pipeline
 
 def _start(owner):
     return owner._runtime.dispatch(
-        RuntimeCommand(CommandName.START, "start", {"name": "synthetic"})
+        RuntimeCommand(CommandName.START, "start", {"name": "2026-01-01_00-00-00"})
     )
 
 
@@ -29,7 +29,7 @@ async def test_start_recording_handles_session_creation_failure() -> None:
         mkdir = Path.mkdir
 
         def disk_full(path, *args, **kwargs):
-            if path.name == "synthetic":
+            if path.name == "2026-01-01_00-00-00":
                 raise OSError("disk full")
             return mkdir(path, *args, **kwargs)
 
@@ -54,7 +54,7 @@ async def test_start_recording_releases_active_marker_when_recorder_start_fails(
             response = _start(owner)
         assert not response.ok and "device busy" in response.error
         assert owner.session is None and not owner._recording
-        assert not (tmp_path / "synthetic" / ".active").exists()
+        assert not (tmp_path / "2026-01-01_00-00-00" / ".active").exists()
         assert owner.audio_recorder is None
 
 

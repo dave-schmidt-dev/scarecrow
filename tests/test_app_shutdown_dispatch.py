@@ -179,7 +179,9 @@ async def test_start_recording_unwinds_recorder_when_recorder_start_fails(
     ) as owner:
         with patch.object(SyntheticInputStream, "start", new=fail):
             result = owner._runtime.dispatch(
-                RuntimeCommand(CommandName.START, payload={"name": "synthetic"})
+                RuntimeCommand(
+                    CommandName.START, payload={"name": "2026-01-01_00-00-00"}
+                )
             )
         assert not result.ok and "mic unavailable" in result.error
         assert (
@@ -189,4 +191,4 @@ async def test_start_recording_unwinds_recorder_when_recorder_start_fails(
         )
         assert owner._runtime.state is RuntimeState.ERROR
         assert len(streams) == 1 and streams[0].closed and streams[0].close_count == 1
-        assert not (tmp_path / "synthetic" / ".active").exists()
+        assert not (tmp_path / "2026-01-01_00-00-00" / ".active").exists()

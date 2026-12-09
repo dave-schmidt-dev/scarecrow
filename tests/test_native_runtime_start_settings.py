@@ -120,7 +120,7 @@ def test_timestamp_led_session_name_is_kept_verbatim():
         None,
         "2026-10-30_12-00-00_legacy",
     )
-    assert split_start_name("synthetic") == (None, "synthetic")
+    assert split_start_name("Standup") == ("Standup", None)
     assert split_start_name("a/b") == ("a/b", None)
     assert split_start_name("-lead") == ("-lead", None)
     assert split_start_name("  ") == (None, None)
