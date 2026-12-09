@@ -326,11 +326,11 @@ class CommandRouterMixin(LiveSpeakersMixin, LiveSummaryMixin, AgendaMixin):
                 {RuntimeState.RECORDING, RuntimeState.PAUSED}, name.value
             )
             try:
-                annotation_id = ScarecrowHeadlessCaptureOwner._annotation_id(
-                    payload.get("annotation_id")
+                operation_id = ScarecrowHeadlessCaptureOwner._operation_id(
+                    payload.get("operation_id")
                 )
-                operation_id = ScarecrowHeadlessCaptureOwner._annotation_id(
-                    payload.get("operation_id"), field_name="operation_id"
+                annotation_id = ScarecrowHeadlessCaptureOwner._annotation_id(
+                    payload.get("annotation_id"), generate=False
                 )
                 source = (
                     _bounded_text(
@@ -408,7 +408,7 @@ class CommandRouterMixin(LiveSpeakersMixin, LiveSummaryMixin, AgendaMixin):
             try:
                 source = _bounded_text(raw_source, field_name="source") or "native"
                 annotation_id = ScarecrowHeadlessCaptureOwner._annotation_id(
-                    payload.get("annotation_id")
+                    payload.get("annotation_id"), require_uuid=True
                 )
             except ValueError as exc:
                 raise RuntimeCommandError(

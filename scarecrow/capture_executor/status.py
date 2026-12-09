@@ -9,9 +9,11 @@ from pathlib import Path
 
 from scarecrow.annotations import active_annotations, project_annotations
 from scarecrow.meeting_types import normalize_meeting_type
+from scarecrow.runtime_protocol import RuntimeErrorCode
 
 from .primitives import (
     ANNOTATION_TAGS,
+    RuntimeCommandError,
     _annotation_snapshot_item,
     _null_speaker_recall,
     log,
@@ -30,22 +32,64 @@ class StatusMixin:
 
     @staticmethod
     def _annotation_id(
-        value: object | None = None, *, field_name: str = "annotation_id"
+        value: object | None = None,
+        *,
+        field_name: str = "annotation_id",
+        generate: bool = True,
+        require_uuid: bool = False,
     ) -> str:
-        """Validate a client ID, generating one only for legacy create callers."""
+        """Validate a client ID, generating one only for legacy create callers.
+
+        UUID-parsable values return the canonical form. With ``require_uuid``
+        (new notes) any other value is rejected; update/delete targets accept
+        any bounded non-empty string so legacy notes stay editable.
+        """
         if value is None:
-            return str(uuid.uuid4())
+            if generate:
+                return str(uuid.uuid4())
+            raise ValueError(f"{field_name} must be a UUID")
         if not isinstance(value, str):
             raise ValueError(f"{field_name} must be a string")
-        result = value.strip()
-        if not result or len(result) > 128:
+        stripped = value.strip()
+        try:
+            return str(uuid.UUID(stripped))
+        except ValueError as exc:
+            if require_uuid:
+                raise ValueError(f"{field_name} must be a UUID") from exc
+        if not stripped or len(stripped) > 128:
             raise ValueError(
                 f"{field_name} must be non-empty and at most 128 characters"
             )
+        return stripped
+
+    @staticmethod
+    def _operation_id(value: object) -> str:
+        """Validate a bounded, non-empty mutation operation ID."""
+        if not isinstance(value, str):
+            raise ValueError("operation_id must be a string")
+        result = value.strip()
+        if not result or len(result) > 128:
+            raise ValueError(
+                "operation_id must be non-empty and at most 128 characters"
+            )
         return result
 
+    def _prior_annotation_operation(self, operation_id: str) -> dict | None:
+        for prior in self._annotation_history:
+            prior_operation_id = prior.get("operation_id")
+            if (
+                prior.get("type") in {"annotation_update", "annotation_delete"}
+                and isinstance(prior_operation_id, str)
+                and prior_operation_id.strip() == operation_id
+            ):
+                return prior
+        return None
+
     def _refresh_active_annotations(self, session: object) -> list[dict]:
-        """Project history and keep pending filename aligned with active Names."""
+        """Project history and keep pending filename aligned with active Names.
+
+        The effective Name is the last active NAME note.
+        """
         active = active_annotations(self._annotation_history)
         names = [note.get("text") for note in active if note.get("tag") == "NAME"]
         pending_name = names[-1] if names else None
@@ -66,7 +110,7 @@ class StatusMixin:
                 "type": "note",
                 "tag": ANNOTATION_TAGS[kind],
                 "text": text,
-                "annotation_id": self._annotation_id(annotation_id),
+                "annotation_id": self._annotation_id(annotation_id, require_uuid=True),
                 **self._event_provenance(source),
             }
             if session.append_event(event) is not True:
@@ -102,15 +146,28 @@ class StatusMixin:
             session = self._session
             if not self._recording or session is None:
                 raise RuntimeError("capture is not active")
+            normalized_operation_id = self._operation_id(operation_id)
+            duplicate = self._prior_annotation_operation(normalized_operation_id)
+            if duplicate is not None:
+                return {
+                    "event": duplicate,
+                    "applied": False,
+                    **self._annotation_snapshot_locked(session),
+                }
             event = {
                 "type": "annotation_update",
-                "annotation_id": self._annotation_id(annotation_id),
-                "operation_id": self._annotation_id(
-                    operation_id, field_name="operation_id"
-                ),
+                "annotation_id": self._annotation_id(annotation_id, generate=False),
+                "operation_id": normalized_operation_id,
                 "text": text,
                 **self._event_provenance(source),
             }
+            if not any(
+                note.get("annotation_id") == event["annotation_id"]
+                for note in active_annotations(self._annotation_history)
+            ):
+                raise RuntimeCommandError(
+                    RuntimeErrorCode.STALE, "annotation target is stale or inactive"
+                )
             before = project_annotations(self._annotation_history)
             self._annotation_history.append(event)
             after = project_annotations(self._annotation_history)
@@ -134,14 +191,27 @@ class StatusMixin:
             session = self._session
             if not self._recording or session is None:
                 raise RuntimeError("capture is not active")
+            normalized_operation_id = self._operation_id(operation_id)
+            duplicate = self._prior_annotation_operation(normalized_operation_id)
+            if duplicate is not None:
+                return {
+                    "event": duplicate,
+                    "applied": False,
+                    **self._annotation_snapshot_locked(session),
+                }
             event = {
                 "type": "annotation_delete",
-                "annotation_id": self._annotation_id(annotation_id),
-                "operation_id": self._annotation_id(
-                    operation_id, field_name="operation_id"
-                ),
+                "annotation_id": self._annotation_id(annotation_id, generate=False),
+                "operation_id": normalized_operation_id,
                 **self._event_provenance(source),
             }
+            if not any(
+                note.get("annotation_id") == event["annotation_id"]
+                for note in active_annotations(self._annotation_history)
+            ):
+                raise RuntimeCommandError(
+                    RuntimeErrorCode.STALE, "annotation target is stale or inactive"
+                )
             before = project_annotations(self._annotation_history)
             self._annotation_history.append(event)
             after = project_annotations(self._annotation_history)

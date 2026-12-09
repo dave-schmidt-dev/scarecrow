@@ -84,8 +84,8 @@ def test_updating_the_saved_note_with_rows_reapplies_the_roster(tmp_path) -> Non
     """The editor updates the latest Participants note; the roster follows the edit."""
     session = _Session(tmp_path)
     (first, first_mic, first_sys), (second, second_mic, second_sys) = FIXTURES[::2]
-    assert session.speaker(first, "n1").ok
-    assert session.update("n1", second).ok
+    assert session.speaker(first, "00000000-0000-0000-0000-0000000000a1").ok
+    assert session.update("00000000-0000-0000-0000-0000000000a1", second).ok
 
     rosters = session.rosters()
     assert len(rosters) == 2

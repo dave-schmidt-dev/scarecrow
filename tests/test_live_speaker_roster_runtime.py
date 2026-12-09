@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import threading
 import time
+import uuid
 from pathlib import Path
 
 import pytest
@@ -45,6 +46,11 @@ from tests.test_native_runtime_live_speakers import (
 )
 
 NOTE = "mic:A sys:B,C"
+
+
+def _nid(label: str) -> str:
+    """Return a stable real UUID string for a readable test note label."""
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, f"scarecrow-test-note:{label}"))
 
 
 class _NotesCapture(_FakeLiveCapture):
@@ -151,7 +157,7 @@ def _pairs(op: dict) -> list[tuple[str, str]]:
 
 def test_create_update_delete_each_append_exactly_one_roster_op(tmp_path) -> None:
     s = _Session(tmp_path)
-    reply = s.speaker(NOTE, "n1")
+    reply = s.speaker(NOTE, _nid("n1"))
     assert reply.ok and "warnings" not in reply.payload
     assert len(s.rosters()) == 1
     assert _pairs(s.rosters()[0]) == [("A", "mic"), ("B", "sys"), ("C", "sys")]
@@ -159,12 +165,12 @@ def test_create_update_delete_each_append_exactly_one_roster_op(tmp_path) -> Non
     assert [m["name"] for m in snap["roster"]] == ["A", "B", "C"]
     assert [sp["name"] for sp in snap["speakers"]] == ["A", "B", "C"]
 
-    assert s.update("n1", "mic:A sys:B").ok
+    assert s.update(_nid("n1"), "mic:A sys:B").ok
     assert len(s.rosters()) == 2
     assert _pairs(s.rosters()[1]) == [("A", "mic"), ("B", "sys")]
     assert [m["name"] for m in s.snapshot()["roster"]] == ["A", "B"]
 
-    assert s.delete("n1").ok
+    assert s.delete(_nid("n1")).ok
     assert len(s.rosters()) == 3
     assert s.rosters()[2]["members"] == []
     assert "roster" not in s.snapshot()  # open-set again
@@ -173,42 +179,42 @@ def test_create_update_delete_each_append_exactly_one_roster_op(tmp_path) -> Non
 def test_each_change_emits_one_live_speakers_event(tmp_path) -> None:
     s = _Session(tmp_path)
     s.coordinator.drain_events()
-    s.speaker(NOTE, "n1")
+    s.speaker(NOTE, _nid("n1"))
     events = s.live_speaker_events()
     assert len(events) == 1 and len(events[0].payload["roster"]) == 3
 
 
 def test_unchanged_note_appends_nothing(tmp_path) -> None:
     s = _Session(tmp_path)
-    s.speaker(NOTE, "n1")
+    s.speaker(NOTE, _nid("n1"))
     s.coordinator.drain_events()
-    assert s.update("n1", NOTE).ok  # same text
-    assert s.speaker("mic:A,sys:B,C", "n2").ok  # same members, other spelling
+    assert s.update(_nid("n1"), NOTE).ok  # same text
+    assert s.speaker("mic:A,sys:B,C", _nid("n2")).ok  # same members, other spelling
     assert len(s.rosters()) == 1
     # Deleting the duplicate falls back to the first note: same members again.
-    assert s.delete("n2").ok and len(s.rosters()) == 1
+    assert s.delete(_nid("n2")).ok and len(s.rosters()) == 1
 
 
 def test_editing_an_older_note_leaves_the_effective_roster_alone(tmp_path) -> None:
     s = _Session(tmp_path)
-    s.speaker(NOTE, "n1")
-    s.speaker("mic:A sys:B", "n2")  # the latest note wins
+    s.speaker(NOTE, _nid("n1"))
+    s.speaker("mic:A sys:B", _nid("n2"))  # the latest note wins
     assert len(s.rosters()) == 2
-    assert s.update("n1", "mic:A sys:C").ok
-    assert s.delete("n1").ok
+    assert s.update(_nid("n1"), "mic:A sys:C").ok
+    assert s.delete(_nid("n1")).ok
     assert len(s.rosters()) == 2
     # Deleting the latest note falls back to the previous note's members.
-    s.speaker("mic:A sys:C", "n3")
-    assert s.delete("n3").ok
+    s.speaker("mic:A sys:C", _nid("n3"))
+    assert s.delete(_nid("n3")).ok
     assert [p[0] for p in _pairs(s.rosters()[-1])] == ["A", "B"]
 
 
 def test_other_annotations_never_touch_the_roster(tmp_path) -> None:
     s = _Session(tmp_path)
-    s.speaker(NOTE, "n1")
+    s.speaker(NOTE, _nid("n1"))
     s.coordinator.drain_events()
-    assert s.send(CommandName.NOTE, text="remember", annotation_id="x1").ok
-    assert s.update("x1", "remember more").ok and s.delete("x1").ok
+    assert s.send(CommandName.NOTE, text="remember", annotation_id=_nid("x1")).ok
+    assert s.update(_nid("x1"), "remember more").ok and s.delete(_nid("x1")).ok
     assert s.update("missing", "text").ok
     assert len(s.rosters()) == 1
     assert s.live_speaker_events() == []
@@ -220,7 +226,7 @@ def test_capture_owner_without_annotation_listing_uses_the_note_text(tmp_path) -
             return {"kind": kind, "text": text}
 
     s = _Session(tmp_path, capture_cls=Bare)
-    assert s.speaker(NOTE, "n1").ok
+    assert s.speaker(NOTE, _nid("n1")).ok
     assert [_pairs(op) for op in s.rosters()] == [
         [("A", "mic"), ("B", "sys"), ("C", "sys")]
     ]
@@ -228,7 +234,7 @@ def test_capture_owner_without_annotation_listing_uses_the_note_text(tmp_path) -
 
 def test_roster_failure_never_fails_the_note(tmp_path) -> None:
     s = _Session(tmp_path, is_live=False)  # no .active marker: roster refused
-    reply = s.speaker(NOTE, "n1")
+    reply = s.speaker(NOTE, _nid("n1"))
     assert reply.ok and reply.payload["warnings"] == ["roster_unavailable"]
     assert [n["text"] for n in active_annotations(s.capture.history)] == [NOTE]
     assert s.rosters() == []
@@ -243,7 +249,7 @@ def _names(count: int) -> str:
 
 def test_more_than_twelve_names_warns_and_stays_open_set(tmp_path) -> None:
     s = _Session(tmp_path)
-    reply = s.speaker(_names(13), "n1")
+    reply = s.speaker(_names(13), _nid("n1"))
     assert reply.ok
     assert reply.payload["warnings"] == ["participants_over_limit"]
     assert s.rosters() == [] and "roster" not in s.snapshot()
@@ -256,10 +262,10 @@ def test_twelve_names_are_accepted_and_duplicates_dedupe_before_counting(
     tmp_path,
 ) -> None:
     s = _Session(tmp_path)
-    assert "warnings" not in s.speaker(_names(12), "n1").payload
+    assert "warnings" not in s.speaker(_names(12), _nid("n1")).payload
     assert len(s.rosters()[0]["members"]) == 12
     t = _Session(tmp_path / "dup")
-    assert "warnings" not in t.speaker(_names(12) + ",p0,P11", "n1").payload
+    assert "warnings" not in t.speaker(_names(12) + ",p0,P11", _nid("n1")).payload
     assert len(t.rosters()[0]["members"]) == 12
 
 
@@ -277,7 +283,7 @@ def test_roster_rejects_client_split_but_allows_detector_split_and_rejoin(
 
     roster_session = _Session(tmp_path / "roster")
     entry_id = add_words(roster_session.dir)
-    assert roster_session.speaker(NOTE, "n1").ok
+    assert roster_session.speaker(NOTE, _nid("n1")).ok
     journal = roster_session.dir / "speaker_ops.jsonl"
     before = journal.read_bytes()
     with pytest.raises(RuntimeCommandError) as caught:
@@ -311,13 +317,13 @@ def test_roster_rejects_client_split_but_allows_detector_split_and_rejoin(
 def test_over_limit_update_returns_to_open_set_and_undo_restores(tmp_path) -> None:
     """With a roster active, 13 names append an empty roster (open-set again)."""
     s = _Session(tmp_path)
-    s.speaker(NOTE, "n1")
-    reply = s.update("n1", _names(13))
+    s.speaker(NOTE, _nid("n1"))
+    reply = s.update(_nid("n1"), _names(13))
     assert reply.ok and reply.payload["warnings"] == ["participants_over_limit"]
     assert len(s.rosters()) == 2 and s.rosters()[1]["members"] == []
     assert "roster" not in s.snapshot()
     # A repeat while already open-set appends nothing but still warns.
-    again = s.update("n1", _names(14))
+    again = s.update(_nid("n1"), _names(14))
     assert again.payload["warnings"] == ["participants_over_limit"]
     assert len(s.rosters()) == 2
     # Undoing the empty roster restores the previous closed set.
@@ -344,7 +350,7 @@ def test_over_limit_update_returns_to_open_set_and_undo_restores(tmp_path) -> No
 )
 def test_note_parses_to_homes(tmp_path, note, expected) -> None:
     s = _Session(tmp_path)
-    assert s.speaker(note, "n1").ok
+    assert s.speaker(note, _nid("n1")).ok
     got = _pairs(s.rosters()[-1]) if s.rosters() else []
     assert got == expected
 
@@ -378,10 +384,10 @@ def test_roster_ids_never_reuse_a_labeled_id(tmp_path) -> None:
     used = {str(_detect_new(s.dir, eids[i])["speaker_id"]) for i in range(2)}
     assert used == {"ls:1", "ls:2"}
     append_op(s.dir, {"op": "label", "speaker_id": "ls:2", "name": "B"})
-    s.speaker(NOTE, "n1")
+    s.speaker(NOTE, _nid("n1"))
     ids = [m["id"] for m in s.rosters()[0]["members"]]
     assert ids == ["ls:3", "ls:4", "ls:5"]  # B got a fresh id, not ls:2
-    s.update("n1", "mic:A sys:B")
+    s.update(_nid("n1"), "mic:A sys:B")
     later = [m["id"] for m in s.rosters()[1]["members"]]
     assert later == ["ls:6", "ls:7"] and not set(later) & (used | set(ids))
 
@@ -419,7 +425,7 @@ def test_roster_is_built_under_the_journal_lock(tmp_path, monkeypatch) -> None:
         return build(entries, ops)
 
     monkeypatch.setattr(live_speakers, "roster_op_from_names", building)
-    assert s.speaker(NOTE, "n1").ok
+    assert s.speaker(NOTE, _nid("n1")).ok
     thread.join(5)
     assert not thread.is_alive() and len(outcome) == 1
     ids = _introduced_ids(s.dir)
@@ -447,8 +453,9 @@ def test_concurrent_detector_appends_never_duplicate_an_id(tmp_path) -> None:
     thread.start()
     try:
         for index in range(10):
-            assert s.speaker(NOTE, f"n{index}").ok  # roster, raced by the detector
-            assert s.delete(f"n{index}").ok  # open-set again
+            # roster, raced by the detector
+            assert s.speaker(NOTE, _nid(f"n{index}")).ok
+            assert s.delete(_nid(f"n{index}")).ok  # open-set again
         deadline = time.monotonic() + 10
         while len(created) < 3 and not errors and time.monotonic() < deadline:
             stop.wait(0.01)
@@ -471,15 +478,15 @@ async def test_real_capture_owner_journals_and_clears_the_roster(tmp_path) -> No
             return reply.payload
 
         assert "warnings" not in send(
-            CommandName.SPEAKER, text=NOTE, annotation_id="n1"
+            CommandName.SPEAKER, text=NOTE, annotation_id=_nid("n1")
         )
         send(
             CommandName.ANNOTATION_UPDATE,
-            annotation_id="n1",
+            annotation_id=_nid("n1"),
             operation_id="u1",
             text="mic:A",
         )
-        send(CommandName.ANNOTATION_DELETE, annotation_id="n1", operation_id="d1")
+        send(CommandName.ANNOTATION_DELETE, annotation_id=_nid("n1"), operation_id="d1")
         members = [op["members"] for op in read_ops(session_dir)[0]]
         assert [[m["name"] for m in group] for group in members] == [
             ["A", "B", "C"],
@@ -489,10 +496,8 @@ async def test_real_capture_owner_journals_and_clears_the_roster(tmp_path) -> No
 
 
 def test_org_only_runtime_metadata_keeps_roster_and_bind_ids(tmp_path):
-    import uuid
-
     session = _Session(tmp_path)
-    assert session.speaker(NOTE, "participants").ok
+    assert session.speaker(NOTE, _nid("participants")).ok
     snap = session.snapshot()
     member = snap["roster"][0]
     metadata = {
@@ -523,5 +528,5 @@ def test_org_only_runtime_metadata_keeps_roster_and_bind_ids(tmp_path):
         handle_live_speaker_op(
             session.coordinator, {"op": "participant_metadata", "metadata": metadata}
         )
-    assert session.update("participants", "mic:Renamed sys:B,C").ok
+    assert session.update(_nid("participants"), "mic:Renamed sys:B,C").ok
     assert session.snapshot()["participant_metadata"]["participants"] == []

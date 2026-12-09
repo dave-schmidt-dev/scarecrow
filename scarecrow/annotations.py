@@ -7,6 +7,7 @@ removed from the semantic view, leaving readers a stable, active event stream.
 from __future__ import annotations
 
 import logging
+import uuid
 from collections.abc import Iterable, Mapping
 
 log = logging.getLogger(__name__)
@@ -22,6 +23,20 @@ def _identifier(value: object) -> str | None:
         return None
     value = value.strip()
     return value if value and len(value) <= 128 else None
+
+
+def _annotation_identifier(value: object) -> str | None:
+    """Return a canonical annotation ID, tolerating legacy non-UUID IDs.
+
+    UUID spellings (uppercase, dashed, 32-hex) share one canonical key; any
+    other bounded non-empty ID stays readable so old recordings keep their notes.
+    """
+    if not isinstance(value, str):
+        return None
+    try:
+        return str(uuid.UUID(value.strip()))
+    except ValueError:
+        return _identifier(value)
 
 
 def _diagnostic(reason: str) -> None:
@@ -54,7 +69,7 @@ def project_annotations(events: Iterable[Mapping[str, object]]) -> list[dict]:
             if annotation_id is None:
                 projected.append(event)
                 continue
-            stable_id = _identifier(annotation_id)
+            stable_id = _annotation_identifier(annotation_id)
             tag = event.get("tag")
             text = event.get("text")
             is_valid_create = (
@@ -80,7 +95,7 @@ def project_annotations(events: Iterable[Mapping[str, object]]) -> list[dict]:
             projected.append(event)
             continue
 
-        annotation_id = _identifier(event.get("annotation_id"))
+        annotation_id = _annotation_identifier(event.get("annotation_id"))
         operation_id = _identifier(event.get("operation_id"))
         if annotation_id is None or operation_id is None:
             _diagnostic("malformed annotation mutation")
@@ -119,7 +134,10 @@ def project_annotations(events: Iterable[Mapping[str, object]]) -> list[dict]:
 
 
 def active_annotations(events: Iterable[Mapping[str, object]]) -> list[dict]:
-    """Return active notes, including immutable legacy notes without IDs."""
+    """Return active notes, including immutable legacy notes without IDs.
+
+    The effective Name is the last active NAME note.
+    """
     return [
         event for event in project_annotations(events) if event.get("type") == "note"
     ]

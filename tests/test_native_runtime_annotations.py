@@ -5,6 +5,7 @@ Durable annotation projection, snapshots, operator notices, and final-flush tran
 from __future__ import annotations
 
 import json
+import uuid
 
 from scarecrow.annotations import project_annotations
 from scarecrow.native_runtime import (
@@ -21,6 +22,10 @@ from tests._native_runtime_support import (
     _HeadlessTranscriber,
     command,
 )
+
+_ANNOTATION_ID_1 = "00000000-0000-0000-0000-000000000001"
+_ANNOTATION_ID_2 = "00000000-0000-0000-0000-000000000002"
+_ANNOTATION_ID_3 = "00000000-0000-0000-0000-000000000003"
 
 
 class _FinalTranscriptBatch(_HeadlessBatch):
@@ -75,7 +80,7 @@ def test_annotation_projector_preserves_creation_and_safe_noops() -> None:
             "type": "note",
             "tag": "TASK",
             "text": "original",
-            "annotation_id": "task-1",
+            "annotation_id": _ANNOTATION_ID_1.upper(),
             "timestamp": "created",
             "elapsed": 2,
             "source": "native",
@@ -83,7 +88,7 @@ def test_annotation_projector_preserves_creation_and_safe_noops() -> None:
         {"type": "note", "tag": "NOTE", "text": "legacy"},
         {
             "type": "annotation_update",
-            "annotation_id": "task-1",
+            "annotation_id": _ANNOTATION_ID_1.replace("-", ""),
             "operation_id": "update-1",
             "text": "edited",
             "timestamp": "edited-at",
@@ -93,21 +98,23 @@ def test_annotation_projector_preserves_creation_and_safe_noops() -> None:
         },
         {
             "type": "annotation_update",
-            "annotation_id": "task-1",
+            "annotation_id": _ANNOTATION_ID_1.replace("-", ""),
             "operation_id": "update-1",
             "text": "duplicate must not apply",
         },
         {
             "type": "annotation_update",
-            "annotation_id": "missing",
+            "annotation_id": _ANNOTATION_ID_2,
             "operation_id": "missing-1",
             "text": "missing target",
         },
-        {"type": "annotation_delete", "annotation_id": "task-1"},
+        {"type": "annotation_delete", "annotation_id": _ANNOTATION_ID_1.upper()},
     ]
 
     projected = project_annotations(history)
-    task = next(event for event in projected if event.get("annotation_id") == "task-1")
+    task = next(
+        event for event in projected if event.get("annotation_id") == _ANNOTATION_ID_1
+    )
     assert [event["type"] for event in projected] == ["transcript", "note", "note"]
     assert task["tag"] == "TASK"
     assert task["text"] == "edited"
@@ -127,11 +134,33 @@ def test_annotation_projector_preserves_creation_and_safe_noops() -> None:
 
 def test_annotation_projector_deletes_and_rejects_malformed_creates() -> None:
     history = [
-        {"type": "note", "tag": "NAME", "text": "first", "annotation_id": "one"},
-        {"type": "note", "tag": "NAME", "text": "second", "annotation_id": "two"},
-        {"type": "annotation_delete", "annotation_id": "two", "operation_id": "d2"},
-        {"type": "annotation_delete", "annotation_id": "two", "operation_id": "d3"},
-        {"type": "annotation_delete", "annotation_id": "one", "operation_id": "d1"},
+        {
+            "type": "note",
+            "tag": "NAME",
+            "text": "first",
+            "annotation_id": _ANNOTATION_ID_1,
+        },
+        {
+            "type": "note",
+            "tag": "NAME",
+            "text": "second",
+            "annotation_id": _ANNOTATION_ID_2,
+        },
+        {
+            "type": "annotation_delete",
+            "annotation_id": _ANNOTATION_ID_2,
+            "operation_id": "d2",
+        },
+        {
+            "type": "annotation_delete",
+            "annotation_id": _ANNOTATION_ID_2,
+            "operation_id": "d3",
+        },
+        {
+            "type": "annotation_delete",
+            "annotation_id": _ANNOTATION_ID_1,
+            "operation_id": "d1",
+        },
         {"type": "note", "tag": "TASK", "annotation_id": "bad"},
     ]
     assert project_annotations(history) == []
@@ -149,15 +178,27 @@ def test_runtime_annotation_mutations_refresh_pending_name(tmp_path) -> None:
     )
     runtime = RuntimeCoordinator(capture=owner)
     assert runtime.dispatch(command("start")).ok
-    assert runtime.dispatch(command("name", text="First", annotation_id="name-1")).ok
-    assert runtime.dispatch(command("name", text="Second", annotation_id="name-2")).ok
+    assert runtime.dispatch(
+        command("name", text="First", annotation_id=_ANNOTATION_ID_1)
+    ).ok
+    assert runtime.dispatch(
+        command("name", text="Second", annotation_id=_ANNOTATION_ID_2)
+    ).ok
     assert session.pending_name == "Second"
     assert runtime.dispatch(
-        command("annotation_delete", annotation_id="name-2", operation_id="delete-2")
+        command(
+            "annotation_delete",
+            annotation_id=_ANNOTATION_ID_2,
+            operation_id="delete-2",
+        )
     ).ok
     assert session.pending_name == "First"
     assert runtime.dispatch(
-        command("annotation_delete", annotation_id="name-1", operation_id="delete-1")
+        command(
+            "annotation_delete",
+            annotation_id=_ANNOTATION_ID_1,
+            operation_id="delete-1",
+        )
     ).ok
     assert session.pending_name is None
     assert [event["type"] for event in session.events[-2:]] == [
@@ -191,19 +232,29 @@ def test_annotation_snapshot_replays_the_durable_projection(tmp_path) -> None:
     assert empty.ok and empty.payload["annotations"] == []
     assert empty.payload["revision"] == 0
 
-    assert runtime.dispatch(command("note", text="one", annotation_id="a1")).ok
-    assert runtime.dispatch(command("note", text="two", annotation_id="a2")).ok
-    assert runtime.dispatch(command("note", text="three", annotation_id="a3")).ok
+    assert runtime.dispatch(
+        command("note", text="one", annotation_id=_ANNOTATION_ID_1)
+    ).ok
+    assert runtime.dispatch(
+        command("note", text="two", annotation_id=_ANNOTATION_ID_2)
+    ).ok
+    assert runtime.dispatch(
+        command("note", text="three", annotation_id=_ANNOTATION_ID_3)
+    ).ok
     assert runtime.dispatch(
         command(
             "annotation_update",
-            annotation_id="a2",
+            annotation_id=_ANNOTATION_ID_2,
             text="two edited",
             operation_id="op-1",
         )
     ).ok
     assert runtime.dispatch(
-        command("annotation_delete", annotation_id="a3", operation_id="op-2")
+        command(
+            "annotation_delete",
+            annotation_id=_ANNOTATION_ID_3,
+            operation_id="op-2",
+        )
     ).ok
 
     snapshot = runtime.dispatch(command("annotations"))
@@ -212,8 +263,8 @@ def test_annotation_snapshot_replays_the_durable_projection(tmp_path) -> None:
     # Matches durable create/update/delete history: the edit is applied, the
     # delete is honored, and nothing is duplicated.
     assert [(i["annotation_id"], i["text"]) for i in items] == [
-        ("a1", "one"),
-        ("a2", "two edited"),
+        (_ANNOTATION_ID_1, "one"),
+        (_ANNOTATION_ID_2, "two edited"),
     ]
     assert snapshot.payload["revision"] == 5
     assert snapshot.payload["session_id"] == str(session.session_dir)
@@ -239,13 +290,18 @@ def test_annotation_snapshot_revision_only_advances_on_applied_changes(
     )
     runtime = RuntimeCoordinator(capture=owner)
     assert runtime.dispatch(command("start")).ok
-    assert runtime.dispatch(command("note", text="one", annotation_id="a1")).ok
+    assert runtime.dispatch(
+        command("note", text="one", annotation_id=_ANNOTATION_ID_1)
+    ).ok
     first = runtime.dispatch(command("annotations")).payload["revision"]
 
     # Replayed operation id — the projector already treats it as a no-op.
     assert runtime.dispatch(
         command(
-            "annotation_update", annotation_id="a1", text="edited", operation_id="op-1"
+            "annotation_update",
+            annotation_id=_ANNOTATION_ID_1,
+            text="edited",
+            operation_id="op-1",
         )
     ).ok
     applied = runtime.dispatch(command("annotations")).payload["revision"]
@@ -254,7 +310,7 @@ def test_annotation_snapshot_revision_only_advances_on_applied_changes(
     replay = runtime.dispatch(
         command(
             "annotation_update",
-            annotation_id="a1",
+            annotation_id=_ANNOTATION_ID_1,
             text="edited again",
             operation_id="op-1",
         )
@@ -288,7 +344,7 @@ def test_annotation_snapshot_is_scoped_to_the_live_session(tmp_path) -> None:
     )
     owner.start({"surface": "native"})
     owner.append_annotation(
-        "note", "first session", source="native", annotation_id="a1"
+        "note", "first session", source="native", annotation_id=_ANNOTATION_ID_1
     )
     first = owner.annotation_snapshot()
     owner.stop()
@@ -452,6 +508,138 @@ def test_annotation_validation_and_invalid_state_are_typed() -> None:
         runtime.dispatch(command("note", "oversized", text=oversized)).error_code.value
         == "invalid_command"
     )
+
+
+def test_annotation_mutations_reject_inactive_targets_and_allow_replays(
+    tmp_path,
+) -> None:
+    session = _HeadlessSession(tmp_path)
+    owner = ScarecrowHeadlessCaptureOwner(
+        transcriber=_HeadlessTranscriber(),
+        session_factory=lambda **_kwargs: session,
+        recorder_factory=lambda **_kwargs: _HeadlessResource(),
+        aec_factory=lambda **_kwargs: _HeadlessResource(),
+        batch_factory=lambda **_kwargs: _HeadlessBatch(),
+        sys_audio=False,
+    )
+    runtime = RuntimeCoordinator(capture=owner)
+    assert runtime.dispatch(command("start")).ok
+    assert runtime.dispatch(
+        command("note", text="temporary", annotation_id=_ANNOTATION_ID_1)
+    ).ok
+    deleted = runtime.dispatch(
+        command(
+            "annotation_delete",
+            annotation_id=_ANNOTATION_ID_1,
+            operation_id="delete-once",
+        )
+    )
+    assert deleted.ok
+
+    replay = runtime.dispatch(
+        command(
+            "annotation_delete",
+            annotation_id=_ANNOTATION_ID_1,
+            operation_id="delete-once",
+        )
+    )
+    assert replay.ok
+    assert replay.payload["result"]["applied"] is False
+
+    for action, operation_id in (
+        ("annotation_update", "update-inactive"),
+        ("annotation_delete", "delete-inactive"),
+    ):
+        response = runtime.dispatch(
+            command(
+                action,
+                annotation_id=_ANNOTATION_ID_1,
+                text="must not apply",
+                operation_id=operation_id,
+            )
+        )
+        assert not response.ok
+        assert response.error_code is RuntimeErrorCode.STALE
+
+
+def test_annotation_ids_are_uuid_canonical_and_generated_ids_are_uuid(
+    tmp_path,
+) -> None:
+    session = _HeadlessSession(tmp_path)
+    owner = ScarecrowHeadlessCaptureOwner(
+        transcriber=_HeadlessTranscriber(),
+        session_factory=lambda **_kwargs: session,
+        recorder_factory=lambda **_kwargs: _HeadlessResource(),
+        aec_factory=lambda **_kwargs: _HeadlessResource(),
+        batch_factory=lambda **_kwargs: _HeadlessBatch(),
+        sys_audio=False,
+    )
+    runtime = RuntimeCoordinator(capture=owner)
+    assert runtime.dispatch(command("start")).ok
+
+    invalid = runtime.dispatch(
+        command("note", text="invalid ID", annotation_id="not-a-uuid")
+    )
+    assert not invalid.ok
+    assert invalid.error_code is RuntimeErrorCode.INVALID_COMMAND
+
+    created = runtime.dispatch(command("note", text="generated ID"))
+    assert created.ok
+    uuid.UUID(created.payload["annotation_id"])
+
+    assert runtime.dispatch(
+        command("note", text="lowercase ID", annotation_id=_ANNOTATION_ID_1)
+    ).ok
+    updated = runtime.dispatch(
+        command(
+            "annotation_update",
+            annotation_id=_ANNOTATION_ID_1.upper(),
+            text="uppercase update",
+            operation_id="uppercase-update",
+        )
+    )
+    assert updated.ok
+    assert updated.payload["result"]["applied"] is True
+    snapshot = runtime.dispatch(command("annotations"))
+    note = next(
+        item
+        for item in snapshot.payload["annotations"]
+        if item["annotation_id"] == _ANNOTATION_ID_1
+    )
+    assert note["text"] == "uppercase update"
+
+
+def test_legacy_non_uuid_note_projects_and_can_be_deleted(tmp_path) -> None:
+    legacy = {
+        "type": "note",
+        "tag": "NOTE",
+        "text": "legacy note",
+        "annotation_id": "legacy-1",
+    }
+    assert [n["text"] for n in project_annotations([legacy])] == ["legacy note"]
+
+    session = _HeadlessSession(tmp_path)
+    owner = ScarecrowHeadlessCaptureOwner(
+        transcriber=_HeadlessTranscriber(),
+        session_factory=lambda **_kwargs: session,
+        recorder_factory=lambda **_kwargs: _HeadlessResource(),
+        aec_factory=lambda **_kwargs: _HeadlessResource(),
+        batch_factory=lambda **_kwargs: _HeadlessBatch(),
+        sys_audio=False,
+    )
+    runtime = RuntimeCoordinator(capture=owner)
+    assert runtime.dispatch(command("start")).ok
+    owner._annotation_history.append(dict(legacy))
+
+    deleted = runtime.dispatch(
+        command(
+            "annotation_delete", annotation_id="legacy-1", operation_id="del-legacy"
+        )
+    )
+    assert deleted.ok
+    assert deleted.payload["result"]["applied"] is True
+    snapshot = runtime.dispatch(command("annotations"))
+    assert snapshot.payload["annotations"] == []
 
 
 def test_meeting_type_command_lifecycle_and_persistence(tmp_path) -> None:
