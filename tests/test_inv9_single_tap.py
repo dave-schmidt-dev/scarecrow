@@ -181,7 +181,7 @@ def test_startup_prebuilds_one_aggregate_and_recording_does_not_create_another()
     native_start = next(
         node
         for node in ast.walk(native_tree)
-        if isinstance(node, ast.FunctionDef) and node.name == "start"
+        if isinstance(node, ast.FunctionDef) and node.name == "_start_capture"
     )
     calls = [node for node in ast.walk(native_start) if isinstance(node, ast.Call)]
     prepared = [node for node in calls if _name(node.func) == "_prepare_tap"]

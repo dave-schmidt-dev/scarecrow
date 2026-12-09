@@ -24,10 +24,3 @@ def split_start_name(name: str | None) -> tuple[str | None, str | None]:
     if name is None or SESSION_DIR_NAME.fullmatch(name):
         return None, name
     return name.strip() or None, None
-
-
-def with_pending_title(session, title: str | None):
-    """Stage a pre-Start Name for the post-recording directory rename."""
-    if title is not None:
-        session.set_pending_name(title)
-    return session

@@ -34,7 +34,7 @@ class StatusMixin:
     ) -> str:
         """Validate a client ID, generating one only for legacy create callers."""
         if value is None:
-            return uuid.uuid4().hex
+            return str(uuid.uuid4())
         if not isinstance(value, str):
             raise ValueError(f"{field_name} must be a string")
         result = value.strip()
@@ -48,9 +48,7 @@ class StatusMixin:
         """Project history and keep pending filename aligned with active Names."""
         active = active_annotations(self._annotation_history)
         names = [note.get("text") for note in active if note.get("tag") == "NAME"]
-        pending_name = (
-            names[-1] if names else getattr(self, "_start_session_title", None)
-        )
+        pending_name = names[-1] if names else None
         setter = getattr(session, "set_pending_name", None)
         if callable(setter):
             setter(pending_name)
@@ -71,7 +69,8 @@ class StatusMixin:
                 "annotation_id": self._annotation_id(annotation_id),
                 **self._event_provenance(source),
             }
-            session.append_event(event)
+            if session.append_event(event) is not True:
+                raise RuntimeError("annotation could not be persisted")
             session.force_flush()
             self._annotation_history.append(event)
             self._annotation_revision += 1

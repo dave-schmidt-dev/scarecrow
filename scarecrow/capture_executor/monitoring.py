@@ -18,7 +18,7 @@ from scarecrow.mic_speaker_defaults import (
 )
 
 from .primitives import log
-from .session_naming import split_start_name, with_pending_title
+from .session_naming import split_start_name
 
 
 class MonitoringMixin:
@@ -511,8 +511,7 @@ class MonitoringMixin:
         name = payload.get("session_name", payload.get("name"))
         if name is not None and not isinstance(name, str):
             raise ValueError("session_name must be a string")
-        title, name = split_start_name(name)
-        self._start_session_title = title
+        _, name = split_start_name(name)
         base_dir = payload.get("recordings_dir")
         if base_dir is not None and not isinstance(base_dir, (str, Path)):
             raise ValueError("recordings_dir must be a path")
@@ -552,14 +551,14 @@ class MonitoringMixin:
                 "automatic_report_template requires automatic_report opt-in"
             )
         if series_settings is None:
-            return with_pending_title(self._session_factory(**session_kwargs), title)
+            return self._session_factory(**session_kwargs)
 
         recordings_root = (
             Path(base_dir) if base_dir is not None else Path(cfg.DEFAULT_RECORDINGS_DIR)
         )
         session_kwargs["prior_context_series"] = series_settings
         with series.start_transaction(recordings_root, series_settings) as transaction:
-            session = with_pending_title(self._session_factory(**session_kwargs), title)
+            session = self._session_factory(**session_kwargs)
             try:
                 series_materialization.materialize_verified(
                     Path(session.session_dir), transaction.members

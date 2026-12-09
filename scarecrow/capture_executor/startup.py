@@ -9,12 +9,36 @@ from collections.abc import Mapping
 from scarecrow.capture_resources import ResourceState
 
 from .controls import CaptureControlsMixin
+from .primitives import log
+from .session_naming import split_start_name
 
 
 class StartupMixin:
     """Open the owned capture graph before publishing Recording."""
 
     def start(self, payload: Mapping[str, object]) -> object:
+        """Start capture, then persist any supplied title outside owner locks."""
+        requested_name = payload.get("session_name", payload.get("name"))
+        if requested_name is not None and not isinstance(requested_name, str):
+            raise ValueError("session_name must be a string")
+        title, directory_name = split_start_name(requested_name)
+        session_payload = dict(payload)
+        session_payload["session_name"] = directory_name
+        result = self._start_capture(session_payload)
+        if title is not None:
+            try:
+                self.append_annotation("name", title, source="start")
+            except Exception as error:
+                log.warning("could not persist Start title annotation: %s", error)
+                try:
+                    self._runtime_status(
+                        f"Start title could not be saved: {error}", warning=True
+                    )
+                except Exception:
+                    log.exception("could not publish Start title warning status")
+        return result
+
+    def _start_capture(self, payload: Mapping[str, object]) -> object:
         """Open one raw archive plus optional aggregate/AEC sources."""
         with self._controls_lock, self._lock:
             self._assert_hardware_open_admitted()

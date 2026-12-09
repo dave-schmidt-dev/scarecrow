@@ -87,8 +87,8 @@ def test_stale_revision_fails_before_session_factory(tmp_path):
     assert calls == []
 
 
-def test_pre_start_title_becomes_pending_rename_not_directory(tmp_path):
-    """Regression: "CB Ricki Call" became the folder name and broke the recording ID."""
+def test_pre_start_title_is_not_staged_by_session_creation(tmp_path):
+    """The live Start path writes a NAME note after recording begins."""
     from scarecrow.recording_identity import is_capture_dir_name, is_recording_id
     from scarecrow.session import Session
     from scarecrow.summarizer.requests import safe_id
@@ -108,10 +108,8 @@ def test_pre_start_title_becomes_pending_rename_not_directory(tmp_path):
         assert is_recording_id(session.session_dir.name)
         assert safe_id(session.session_dir.name) == session.session_dir.name
         assert len(session.session_dir.name) == 19
-        assert owner._start_session_title == "CB Ricki Call"
-        assert session.pending_rename_target() == (
-            f"{session.session_dir.name}_cb-ricki-call"
-        )
+        assert not hasattr(owner, "_start_session_title")
+        assert session.pending_rename_target() is None
     finally:
         session.finalize()
 
