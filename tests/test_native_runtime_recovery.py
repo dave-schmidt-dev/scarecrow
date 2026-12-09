@@ -92,20 +92,12 @@ def test_durable_layout_accepts_complete_two_digit_segments(
     assert durable_wav_capture_layout(tmp_path) == (10, channel == "sys")
 
 
-@pytest.mark.parametrize("channel", ["mic", "sys"])
-def test_durable_layout_rejects_gap_before_two_digit_segment(
-    tmp_path: Path, channel: str
+def test_durable_layout_rejects_mic_gap_before_two_digit_segment(
+    tmp_path: Path,
 ) -> None:
-    mic_segments = range(1, 10) if channel == "mic" else range(1, 12)
-    for segment in mic_segments:
+    for segment in (*range(1, 10), 11):
         name = "audio.wav" if segment == 1 else f"audio_seg{segment}.wav"
         _write_closed_wav(tmp_path / name)
-    if channel == "mic":
-        _write_closed_wav(tmp_path / "audio_seg11.wav")
-    if channel == "sys":
-        for segment in (*range(1, 10), 11):
-            name = "audio_sys.wav" if segment == 1 else f"audio_sys_seg{segment}.wav"
-            _write_closed_wav(tmp_path / name)
 
     assert durable_wav_capture_layout(tmp_path) is None
 

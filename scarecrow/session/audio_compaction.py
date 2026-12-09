@@ -26,6 +26,7 @@ from scarecrow.session.archive_spans import (
     ArchiveSpanError,
     load_archive_spans,
 )
+from scarecrow.session.audio_layout import is_never_produced_stub
 from scarecrow.session.wav_extent import header_covers_file
 from scarecrow.session_layout import (
     ARCHIVE_SPANS,
@@ -167,7 +168,14 @@ def _eligibility_refusal(session):
         names = [entry.name for entry in recording_entries(session)]
     except OSError:
         return "session unreadable"
-    if any(name.endswith(UNFINISHED_SUFFIXES) for name in names):
+    if any(
+        name.endswith(UNFINISHED_SUFFIXES)
+        and not (
+            name.endswith(".wav.incomplete")
+            and is_never_produced_stub(session / name[: -len(".incomplete")])
+        )
+        for name in names
+    ):
         return "unfinished audio marker"
     return None
 
@@ -375,6 +383,8 @@ def _process_asset(session, work, asset, registry, record, check, status, no_reg
     entry = record["assets"].get(asset)
     if _regular_file(wav) is None:
         return "skipped", "no wav to compact"
+    if is_never_produced_stub(wav):
+        return "skipped", "never-produced stub"
     if _regular_file(flac) == "regular":
         if not _valid_entry(entry):
             return _block_asset(

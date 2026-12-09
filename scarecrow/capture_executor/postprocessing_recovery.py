@@ -8,6 +8,7 @@ from pathlib import Path
 from scarecrow.capture_resources import ResourceState
 from scarecrow.decision_runtime import DurableDecisionAdapter, journal_has_records
 from scarecrow.session import Session, durable_wav_capture_layout, read_active_marker
+from scarecrow.session.audio_layout import sparse_capture_layout_warning
 from scarecrow.session.wav_salvage import salvage_interrupted_wavs
 from scarecrow.session_layout import NATIVE_PIPELINE, NATIVE_PROCESSING_CONTROL
 
@@ -203,6 +204,7 @@ class PostprocessingRecoveryMixin:
             candidate_markers[session_dir]
         )
         marker_adopted = False
+        layout_warning: str | None = None
         interrupted_recording = candidate_markers[session_dir].get("phase") is None
         if (
             not checkpoint_path.exists()
@@ -214,6 +216,14 @@ class PostprocessingRecoveryMixin:
                 self._recovery_warning = (
                     "Interrupted recording has incomplete or unreadable WAV files; "
                     f"manual recovery required: {session_dir.name}"
+                )
+                return "protected"
+            try:
+                layout_warning = sparse_capture_layout_warning(session_dir)
+            except OSError:
+                self._recovery_warning = (
+                    "Interrupted recording layout became unreadable; manual "
+                    f"recovery required: {session_dir.name}"
                 )
                 return "protected"
             recovered_session = Session.open_existing(session_dir)
@@ -292,4 +302,8 @@ class PostprocessingRecoveryMixin:
             # but never suppresses recovery.
             self._skip_summary = False
             self._sync_resource_projection(state=ResourceState.CLOSED)
+        if layout_warning is not None:
+            self._recovery_warning = layout_warning
+            if self._runtime is not None:
+                self._runtime.emit_status(layout_warning, warning=True)
         return "resumable"

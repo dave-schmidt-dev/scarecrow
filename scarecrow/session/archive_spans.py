@@ -29,7 +29,11 @@ from scarecrow.session.archive_asset_files import (
 from scarecrow.session.archive_asset_files import (
     validate_support_provenance as _validate_support_provenance,
 )
-from scarecrow.session_layout import ARCHIVE_SPANS, audio_asset_dir
+from scarecrow.session_layout import (
+    ARCHIVE_SPANS,
+    LayoutInTransitionError,
+    audio_asset_dir,
+)
 from scarecrow.source_sample_clock import (
     ClockContext,
     canonical_digest,
@@ -78,11 +82,24 @@ def _context(value):
         raise ArchiveSpanError("invalid archive context") from exc
 
 
-def load_archive_spans(session_dir, recording_id):
+def _is_failed_start(asset):
+    """True for an asset whose writer never opened: no frames, no close evidence."""
+    return (
+        asset["terminal_status"] == "incomplete"
+        and asset["unknown_reason"] == "asset start failed"
+        and asset["written_frames"] == 0
+        and asset.get("audio_sha256") is None
+        and asset.get("audio_identity") is None
+    )
+
+
+def load_archive_spans(session_dir, recording_id, *, allow_failed_start=False):
     """Return detached, bounded, validated v1 registry, or a typed error.
 
     Legacy files without this producer registry never gain positions. Physical
     formats/extents and exact context membership are checked on every load.
+    ``allow_failed_start`` accepts registered never-produced assets (recovery
+    only); by default any incomplete asset raises ``ArchiveUnavailableError``.
     """
     directory = Path(session_dir)
     if directory.is_symlink():
@@ -207,7 +224,7 @@ def load_archive_spans(session_dir, recording_id):
                     or asset["provenance_sha256"] is not None
                 ):
                     raise ArchiveSpanError("invalid incomplete support asset")
-            else:
+            elif not (allow_failed_start and _is_failed_start(asset)):
                 raise ArchiveUnavailableError("asset terminal incomplete")
             if not isinstance(asset["contexts"], list) or not asset["contexts"]:
                 raise ArchiveSpanError("missing asset contexts")
@@ -244,6 +261,35 @@ def load_archive_spans(session_dir, recording_id):
             raise
         raise ArchiveSpanError("invalid registry value") from exc
     return value
+
+
+def failed_start_assets(session_dir):
+    """Return stems of registered failed starts, or None without a registry.
+
+    Validates the registry with the one shared validator, so any other
+    unfinished or malformed asset raises ``ArchiveSpanError``.
+    """
+    directory = Path(session_dir)
+    try:
+        registry_path = ARCHIVE_SPANS.at(directory)
+    except LayoutInTransitionError as exc:
+        raise ArchiveSpanError("archive registry layout is transitioning") from exc
+    try:
+        registry_path.lstat()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise ArchiveSpanError("archive registry unavailable") from exc
+    raw = _read_json(registry_path, MAX_REGISTRY_BYTES)
+    recording_id = raw.get("recording_id") if isinstance(raw, dict) else None
+    if not isinstance(recording_id, str):
+        raise ArchiveSpanError("archive registry has no recording identity")
+    registry = load_archive_spans(directory, recording_id, allow_failed_start=True)
+    return {
+        asset["audio_asset_id"]
+        for asset in registry["assets"]
+        if _is_failed_start(asset) and ASSET_RE.fullmatch(asset["audio_asset_id"])
+    }
 
 
 def resolve_archive_asset(session_dir, registry, audio_asset_id):

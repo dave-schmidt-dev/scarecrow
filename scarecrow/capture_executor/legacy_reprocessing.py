@@ -17,6 +17,7 @@ from scarecrow.capture_resources import ResourceState
 from scarecrow.recording_document_io import _read_file_safe, load_source_entries
 from scarecrow.session import Session, find_interrupted_sessions, read_active_marker
 from scarecrow.session.audio_compaction import UNFINISHED_SUFFIXES
+from scarecrow.session.audio_layout import is_never_produced_stub
 from scarecrow.session_layout import (
     NATIVE_DECISIONS,
     NATIVE_PIPELINE,
@@ -63,10 +64,15 @@ def validate_recovery_selection(
 def legacy_audio_layout(directory: Path) -> tuple[int, bool]:
     """Validate complete contiguous WAV/FLAC inputs without constructing capture."""
     segments: dict[str, set[int]] = {"mic": set(), "sys": set()}
+    system_audio_segments: set[int] = set()
     pattern = re.compile(r"audio(_sys)?(?:_seg([1-9][0-9]*))?\.(wav|flac)\Z")
     deadline = time.monotonic() + 30.0
     for path in directory.iterdir():
         if path.name.startswith("audio") and path.name.endswith(UNFINISHED_SUFFIXES):
+            if path.name.endswith(".wav.incomplete") and is_never_produced_stub(
+                path.with_name(path.name[: -len(".incomplete")])
+            ):
+                continue
             raise ValueError("recording audio is incomplete")
         match = pattern.fullmatch(path.name)
         if match is None:
@@ -74,16 +80,18 @@ def legacy_audio_layout(directory: Path) -> tuple[int, bool]:
         channel, segment = ("sys" if match[1] else "mic"), int(match[2] or 1)
         if match[2] is not None and segment < 2:
             raise ValueError("invalid recording segment name")
+        if match[3] == "wav" and is_never_produced_stub(path):
+            segments[channel].add(segment)
+            continue
         _validate_audio(path, match[3], deadline)
         segments[channel].add(segment)
+        if channel == "sys":
+            system_audio_segments.add(segment)
     mic, system = segments["mic"], segments["sys"]
-    if (
-        not mic
-        or any(segment != index for index, segment in enumerate(sorted(mic), start=1))
-        or (system and system != mic)
-    ):
+    all_segments = mic | system
+    if not all_segments or len(all_segments) != max(all_segments):
         raise ValueError("recording audio segments are missing or mismatched")
-    return max(mic), bool(system)
+    return max(all_segments), bool(system_audio_segments)
 
 
 def _validate_audio(path: Path, container: str, deadline: float) -> None:

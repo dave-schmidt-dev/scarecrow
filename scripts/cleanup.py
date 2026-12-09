@@ -24,6 +24,7 @@ from pathlib import Path
 
 from scarecrow.recording_root_summary import legacy_root_summary
 from scarecrow.session.audio_compaction import UNFINISHED_SUFFIXES
+from scarecrow.session.audio_layout import is_never_produced_stub
 from scarecrow.session_layout import (
     RECORDING_DOCUMENT,
     SUMMARY_VERSIONS,
@@ -224,7 +225,14 @@ def _cleanup_protection(session_dir: Path, *, force: bool) -> str | None:
         entries = recording_entries(session_dir)
     except OSError:
         return "recording entries unreadable"
-    if any(entry.name.endswith(UNFINISHED_SUFFIXES) for entry in entries):
+    if any(
+        entry.name.endswith(UNFINISHED_SUFFIXES)
+        and not (
+            entry.name.endswith(".wav.incomplete")
+            and is_never_produced_stub(session_dir / entry.name[: -len(".incomplete")])
+        )
+        for entry in entries
+    ):
         return "staging files present"
     return None
 
