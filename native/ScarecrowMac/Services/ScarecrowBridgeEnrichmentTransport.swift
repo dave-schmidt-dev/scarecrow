@@ -36,6 +36,9 @@ final class ScarecrowBridgeEnrichmentTransport {
     private var state: ScarecrowBridgeConnectionState = .disconnected
     private var capabilities: Set<String> = []
     private var epoch = 0
+    private var resyncGate = ScarecrowFeatureResyncGate()
+    private let now: () -> Date
+    init(now: @escaping () -> Date = Date.init) { self.now = now }
     func connection(_ state: ScarecrowBridgeConnectionState, capabilities: Set<String>) {
         self.state = state
         self.capabilities = state == .connected ? capabilities : []
@@ -54,7 +57,13 @@ final class ScarecrowBridgeEnrichmentTransport {
               let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               object["type"] as? String == "event", object["event"] as? String == "enrichment" else { return false }
         guard state == .connected, capabilities.contains(Self.capability) else { return true }
-        publish(.update(try ScarecrowEnrichmentUpdate.decode(object), epoch))
+        guard let update = try? ScarecrowEnrichmentUpdate.decode(object) else {
+            // A malformed update is dropped, not fatal. Republishing the connection
+            // state makes each model reload its snapshot, at most once per interval.
+            if resyncGate.admit(.enrichment, at: now()) { publish(.connection(state, capabilities, epoch)) }
+            return true
+        }
+        publish(.update(update, epoch))
         return true
     }
     private func publish(_ event: ScarecrowEnrichmentTransportEvent) {

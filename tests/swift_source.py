@@ -92,6 +92,7 @@ MAC_TEST_FILES = (
 MAC_BRIDGE_TEST_FILES = (
     "ScarecrowBridgeClientTests.swift",
     "ScarecrowBridgeLifecycleTests.swift",
+    "ScarecrowBridgeFeatureDecodeTests.swift",
 )
 
 

@@ -106,6 +106,9 @@ final class ScarecrowMacTests: XCTestCase {
         XCTAssertEqual(bridge.commands.first?.name, "start")
         XCTAssertEqual(bridge.commands.first?.payload["session_name"], "weekly-review")
 
+        bridge.emit(.init(
+            name: "state", state: .recording, text: nil, source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil))
         bridge.emit(.init(name: "meter", state: .recording, text: nil, source: nil, micLevel: 0.4, systemLevel: 0.7, elapsed: 9, decision: nil))
         bridge.emit(.init(name: "transcript", state: .recording, text: "question", source: "mic", micLevel: nil, systemLevel: nil, elapsed: 8, decision: nil))
         bridge.emit(.init(name: "transcript", state: .recording, text: "roadmap", source: "system", micLevel: nil, systemLevel: nil, elapsed: 9, decision: nil))
@@ -190,6 +193,9 @@ final class ScarecrowMacTests: XCTestCase {
         let model = ScarecrowLocalRecorderViewModel(bridge: bridge)
         bridge.emitConnection(.connected)
 
+        bridge.emit(.init(
+            name: "state", state: .recording, text: nil, source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil))
         bridge.emit(.init(
             name: "meter", state: .recording, text: nil, source: nil,
             micLevel: 0.5, systemLevel: 0.2, elapsed: 260, decision: nil))
@@ -571,6 +577,10 @@ final class ScarecrowMacTests: XCTestCase {
             name: "input_devices", state: nil, text: nil, source: nil,
             micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil,
             inputDevices: [.init(id: 3, name: "Built-in")]))
+        // The recorder's STATE event precedes the first meter; a meter carries no state.
+        bridge.emit(.init(
+            name: "state", state: .recording, text: nil, source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil))
         bridge.emit(.init(
             name: "meter", state: .recording, text: nil, source: nil,
             micLevel: 0.4, systemLevel: 0.7, elapsed: 12, decision: nil, wordCount: 25))

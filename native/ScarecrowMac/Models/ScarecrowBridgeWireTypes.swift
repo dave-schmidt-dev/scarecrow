@@ -525,7 +525,8 @@ public enum ScarecrowBridgeFrameParser {
                 telemetry: telemetry(payload["telemetry"]),
                 recallTimedOut: payload["timed_out"] as? Bool,
                 captureSnapshot: captureSnapshot,
-                responseWarnings: knownWarnings(in: payload))
+                responseWarnings: knownWarnings(in: payload),
+                stateSequence: recordingWireInteger(object["state_sequence"]))
         }
         guard object["type"] as? String == "event", let name = object["event"] as? String else { return nil }
         let payload = object["payload"] as? [String: Any] ?? [:]
@@ -563,16 +564,13 @@ public enum ScarecrowBridgeFrameParser {
         let summarySkipped = payload["summary_skipped"] as? Bool
         let processingSkipped = payload["processing_skipped"] as? Bool
         let discarded = payload["discarded"] as? Bool
-        let liveUpdate = name == "recording_live" ? try ScarecrowLiveUpdate.decode(payload) : nil
-        let liveSpeakers = name == "live_speakers" ? try ScarecrowLiveSpeakers.decode(payload) : nil
-        let liveSummary = name == "live_summary" ? try ScarecrowLiveSummary.decode(payload) : nil
-        let transcriptFormat = name == "transcript_format" ? try ScarecrowTranscriptFormat.decode(payload) : nil
+        let features = ScarecrowBridgeFeaturePayloads(name: name, payload: payload)
         let recoveryKind = payload["recovery_kind"] as? String
         let recoveryCount = recoveryKind == "legacy"
             ? recordingWireInteger(payload["recovery_count"]).flatMap { $0 > 0 ? $0 : nil }
             : nil
         return .init(
-            name: name,
+            name: features.failed == nil ? name : "feature_decode_failed",
             state: state,
             text: payload["text"] as? String ?? payload["message"] as? String,
             source: payload["source"] as? String,
@@ -591,14 +589,16 @@ public enum ScarecrowBridgeFrameParser {
             annotationSessionID: payload["session_id"] as? String,
             timestamp: date(object["timestamp"]),
             sessionStartedAt: date(payload["started_at"]),
-            liveUpdate: liveUpdate,
-            liveSpeakers: liveSpeakers,
-            liveSummary: liveSummary,
-            transcriptFormat: transcriptFormat,
+            liveUpdate: features.liveUpdate,
+            liveSpeakers: features.liveSpeakers,
+            liveSummary: features.liveSummary,
+            transcriptFormat: features.transcriptFormat,
             recoveryKind: recoveryKind,
             recoveryCount: recoveryCount,
             processingStep: name == "processing_step" ? ScarecrowProcessingStep.decode(payload) : nil,
-            agenda: name == "agenda" ? ScarecrowAgendaState.decode(payload) : nil)
+            agenda: name == "agenda" ? ScarecrowAgendaState.decode(payload) : nil,
+            sequence: recordingWireInteger(object["sequence"]),
+            failedFeature: features.failed)
     }
 
     /// The typed warning codes in a reply payload that this client has copy for, sorted.

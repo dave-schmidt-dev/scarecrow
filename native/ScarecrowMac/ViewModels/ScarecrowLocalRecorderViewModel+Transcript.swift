@@ -146,6 +146,11 @@ extension ScarecrowLocalRecorderViewModel {
     /// Clears the per-session text the owner typed. Device preferences
     /// (selected input, gains, mutes) are not session state and are left alone.
     func resetSessionDrafts() {
+        // A terminal state ends a session only if this client saw it record or pause.
+        // Without that, a processing-to-idle pair (a user-started legacy reprocess)
+        // would wipe the name and notes typed for the next recording.
+        guard captureControls.stateFence.sawCapturing else { return }
+        captureControls.stateFence.sawCapturing = false
         sessionName = ""
         contextText = ""
         stagedContext = nil
@@ -168,6 +173,10 @@ extension ScarecrowLocalRecorderViewModel {
     func apply(event: ScarecrowBridgeEvent) {
         if event.name == "recording_audio_repaired" {
             audioRepairs.send(event)
+            return
+        }
+        if event.name == "feature_decode_failed" {
+            handleFeatureDecodeFailure(event.failedFeature)
             return
         }
         let mirrorBefore = captureLiveMirrorResolution
@@ -202,6 +211,7 @@ extension ScarecrowLocalRecorderViewModel {
         if consumeCaptureReply(event) { return }
         recordRefusedCommandReply(event)
         if event.name == "capabilities" {
+            captureControls.stateFence.reset()
             priorContextCapabilitiesChanged(event.capabilities)
             if capabilities != event.capabilities {
                 resetCaptureControls()
@@ -225,10 +235,16 @@ extension ScarecrowLocalRecorderViewModel {
         }
         let previousState = runtimeState
         let previousCaptureEpoch = captureEpoch
-        if let state = event.state { applyRuntimeState(state) }
+        let admittedState = captureControls.stateFence.admit(event)
+        if let state = admittedState {
+            applyRuntimeState(state)
+            // An interrupted session keeps its drafts (see `applyRuntimeState`), so it
+            // must not leave the next reprocess believing a session ended.
+            if state == .idle, recorderSessionInterrupted { captureControls.stateFence.sawCapturing = false }
+        }
         // A run that reaches a terminal state retires any Skip/Discard still
         // owed by it, so its late completion cannot disturb the next run.
-        if let state = event.state, state != previousState,
+        if let state = admittedState, state != previousState,
            state == .idle || state == .stopped || state == .discarded || state == .error {
             retireProcessingControlRequest()
         }

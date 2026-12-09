@@ -457,4 +457,53 @@ final class ScarecrowBridgeGoldenFrameTests: XCTestCase {
         XCTAssertTrue(reply.ok)
         XCTAssertEqual(recordingWireInteger(reply.payloadDictionary["revision"]), 0)
     }
+
+    /// The state frames task 1.4 wrote (`tests/fixtures/bridge_state/state_frames.json`): an
+    /// event, a meter and a response that share one counter.
+    private func stateFrames() throws -> [Data] {
+        let url = GoldenFrames.directory.deletingLastPathComponent()
+            .appendingPathComponent("bridge_state/state_frames.json")
+        let fixture = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        return try XCTUnwrap(fixture["frames"] as? [[String: Any]]).map { try JSONSerialization.data(withJSONObject: $0) }
+    }
+
+    func testStateFramesDecodeSequenceAndFenceOneCounter() throws {
+        let events = try stateFrames().map { try XCTUnwrap(ScarecrowBridgeFrameParser.parse($0)) }
+        XCTAssertEqual(events.map(\.sequence), [1, 2, nil])
+        XCTAssertEqual(events.map(\.stateSequence), [nil, nil, 2])
+        let event = events[0], meter = events[1], reply = events[2]
+
+        var fence = ScarecrowRuntimeStateFence()
+        XCTAssertEqual(fence.admit(event), .processing)
+        XCTAssertNil(fence.admit(event), "an event applies only above the last applied")
+        XCTAssertNil(fence.admit(meter), "a meter never carries state")
+        XCTAssertEqual(fence.lastApplied, 1)
+        XCTAssertEqual(fence.admit(reply), .processing, "a response applies at or above the last applied")
+        XCTAssertEqual(fence.lastApplied, 2)
+        XCTAssertEqual(fence.admit(reply), .processing, "equal is accepted for a response")
+        XCTAssertNil(fence.admit(event), "an event at or below the response's counter is stale")
+    }
+
+    func testUppercaseRequestIDUpdateAppliesThroughTheModel() throws {
+        let bridge = FakeBridge()
+        let model = ScarecrowLocalRecorderViewModel(
+            bridge: bridge, microphonePermission: FakeMicrophonePermission(granted: true))
+        bridge.emitConnection(.connected)
+        let frames = try stateFrames()
+        bridge.emit(try XCTUnwrap(ScarecrowBridgeFrameParser.parse(frames[0])))
+        XCTAssertEqual(model.runtimeState, .processing)
+
+        // Swift's `UUID().uuidString` is uppercase; the reply must still parse and apply.
+        let requestID = UUID().uuidString
+        XCTAssertEqual(requestID, requestID.uppercased())
+        var reply = try XCTUnwrap(JSONSerialization.jsonObject(with: frames[2]) as? [String: Any])
+        reply["request_id"] = requestID
+        reply["protocol"] = ScarecrowBridgeFrameParser.protocolName
+        reply["state"] = "paused"
+        reply["state_sequence"] = 3
+        let data = try JSONSerialization.data(withJSONObject: reply)
+        XCTAssertEqual(try ScarecrowBridgeFrameParser.response(from: data)?.requestID, requestID)
+        bridge.emit(try XCTUnwrap(ScarecrowBridgeFrameParser.parse(data)))
+        XCTAssertEqual(model.runtimeState, .paused)
+    }
 }

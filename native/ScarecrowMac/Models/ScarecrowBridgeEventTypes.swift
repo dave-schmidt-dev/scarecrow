@@ -222,6 +222,12 @@ public struct ScarecrowBridgeEvent: Equatable, Sendable {
     public let processingStep: ScarecrowProcessingStep?
     /// Known typed warning codes a command reply carried (`warnings` in its payload).
     public let responseWarnings: [String]
+    /// The recorder's event counter value on an event frame (`sequence`).
+    public let sequence: Int?
+    /// The latest event sequence read atomically with a response's state (`state_sequence`).
+    public let stateSequence: Int?
+    /// The feature whose payload failed to decode on a `feature_decode_failed` event.
+    public let failedFeature: ScarecrowBridgeFeature?
 
     /// Warning codes a command reply can carry that the Participants field has copy for.
     public static let knownResponseWarnings: Set<String> = [
@@ -268,8 +274,14 @@ public struct ScarecrowBridgeEvent: Equatable, Sendable {
         recoveryCount: Int? = nil,
         processingStep: ScarecrowProcessingStep? = nil,
         responseWarnings: [String] = [],
-        agenda: ScarecrowAgendaState? = nil
+        agenda: ScarecrowAgendaState? = nil,
+        sequence: Int? = nil,
+        stateSequence: Int? = nil,
+        failedFeature: ScarecrowBridgeFeature? = nil
     ) {
+        self.sequence = sequence
+        self.stateSequence = stateSequence
+        self.failedFeature = failedFeature
         self.liveUpdate = liveUpdate
         self.liveSpeakers = liveSpeakers
         self.liveSummary = liveSummary

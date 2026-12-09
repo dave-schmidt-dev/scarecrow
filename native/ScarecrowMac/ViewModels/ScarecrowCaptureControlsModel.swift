@@ -47,6 +47,11 @@ final class ScarecrowCaptureControlsModel: ObservableObject {
     private(set) var captureGenerationFloor: Int?
     private var capturePreferenceRevisionFloor: Int?
     private var captureInventoryRevisionFloor: Int?
+    /// Runtime-state fence and feature-resync bounds. They live here, with the other
+    /// reply bookkeeping, because the recorder model's stored properties are fixed;
+    /// neither is reset by `resetCaptureControls()`, which a capability change calls.
+    var stateFence = ScarecrowRuntimeStateFence()
+    var featureResyncGate = ScarecrowFeatureResyncGate()
 
     private var connectionState: ScarecrowBridgeConnectionState { host?.connectionState ?? .disconnected }
     private var capabilities: Set<String> { host?.capabilities ?? [] }
@@ -454,7 +459,7 @@ final class ScarecrowCaptureControlsModel: ObservableObject {
             captureIntent = .init()
             captureRequest = nil
         }
-        if let state = event.state { host?.applyRuntimeState(state) }
+        if let state = stateFence.admit(event) { host?.applyRuntimeState(state) }
         captureSnapshot = snapshot
         if let generation = snapshot.captureGeneration { captureGenerationFloor = generation }
         if let revision = snapshot.preferences?.revision { capturePreferenceRevisionFloor = revision }
