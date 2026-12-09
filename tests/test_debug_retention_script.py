@@ -8,7 +8,11 @@ from pathlib import Path
 
 import pytest
 
-from scarecrow.session_layout import LIVE_TRANSCRIPT_FORMAT, create_state_dir
+from scarecrow.session_layout import (
+    LIVE_TRANSCRIPT_FORMAT,
+    RECORDING_DOCUMENT_LOCK,
+    create_state_dir,
+)
 from scripts import _debug_retention as retention
 from scripts import _debug_retention_checks as checks
 from scripts import debug_retention as cli
@@ -123,6 +127,83 @@ def test_apply_removes_exactly_planned_entries(tmp_path, capsys):
         assert rel not in after
     assert (tmp_path / "logs" / "debug_retention.log").is_file()
     assert "Keep the Scarecrow app closed" in out
+
+
+def test_runtime_started_mid_run_refuses_later_recordings(tmp_path, capsys):
+    root = tmp_path / "recordings"
+    root.mkdir()
+    first = _make_settled(root, f"{OLD_STAMP}_first")
+    second = _make_settled(root, f"{OLD_STAMP}_second")
+    _add_allowlisted_child(first)
+    _add_allowlisted_child(second)
+    calls = 0
+
+    def runtime_running():
+        nonlocal calls
+        calls += 1
+        return calls >= 3
+
+    code = cli.main(
+        ["--root", str(root), "--apply"],
+        runtime_running=runtime_running,
+        log_dir=tmp_path / "logs",
+        now=NOW,
+    )
+    out = capsys.readouterr().out
+
+    assert code == cli.EXIT_REFUSED_RUN, out
+    assert "runtime is running" in out
+    assert not (first / "legacy_derivatives").exists()
+    assert (second / "legacy_derivatives" / "legacy-a" / "audio.flac").exists()
+
+
+def test_recording_fence_contention_skips_apply(tmp_path, capsys):
+    from scarecrow.session.rename_handoff import RecordingFence
+
+    root = tmp_path / "recordings"
+    root.mkdir()
+    recording = _make_settled(root)
+    _add_allowlisted_child(recording)
+    permit = RecordingFence(root).acquire(recording.name)
+    try:
+        code, out = run(tmp_path, capsys, recording, "--apply")
+    finally:
+        permit.release()
+
+    assert code == 0, out
+    assert "recording is in use" in out
+    assert (recording / "legacy_derivatives" / "legacy-a" / "audio.flac").exists()
+
+
+def test_document_lock_is_held_during_unlink(tmp_path, capsys, monkeypatch):
+    import fcntl
+
+    root = tmp_path / "recordings"
+    root.mkdir()
+    recording = _make_settled(root)
+    _add_allowlisted_child(recording)
+    real_apply = cli.apply_retention
+    observed_lock = False
+
+    def check_lock(recording_path: Path, plan):
+        nonlocal observed_lock
+        lock_path = RECORDING_DOCUMENT_LOCK.at(recording_path)
+        fd = os.open(lock_path, os.O_RDWR)
+        try:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            observed_lock = True
+        finally:
+            os.close(fd)
+        return real_apply(recording_path, plan)
+
+    monkeypatch.setattr(cli, "apply_retention", check_lock)
+
+    code, out = run(tmp_path, capsys, recording, "--apply")
+
+    assert code == 0, out
+    assert observed_lock
+    assert not (recording / "legacy_derivatives").exists()
 
 
 def test_refused_recording_reported_others_still_processed(tmp_path, capsys):

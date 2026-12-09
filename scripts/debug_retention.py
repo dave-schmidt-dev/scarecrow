@@ -9,8 +9,9 @@ Usage:
 Default is a dry run that writes nothing, its log included. Removes only
 allowlisted files under ``legacy_derivatives/legacy-*`` and the live
 transcript display cache. Never prints file contents. ``--apply`` refuses
-while a Scarecrow runtime is listening; keep the app closed and do not run
-``scarecrow reprocess`` or ``speakers`` during an apply.
+while a Scarecrow runtime is listening, rechecks before every recording, and
+holds each recording's fence and document lock through removal; keep the app
+closed and do not run ``scarecrow reprocess`` or ``speakers`` during an apply.
 """
 
 from __future__ import annotations
@@ -28,6 +29,10 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT))
 
 from scarecrow.config import config  # noqa: E402
+from scarecrow.recording_document import (  # noqa: E402
+    DocumentCapacityError,
+    RecordingDocumentError,
+)
 from scripts._debug_retention import (  # noqa: E402
     CATEGORY_DISPLAY_CACHE,
     CATEGORY_LEGACY_AUDIO,
@@ -36,6 +41,7 @@ from scripts._debug_retention import (  # noqa: E402
     RetentionResult,
     apply_retention,
     plan_retention,
+    recording_mutation,
 )
 from scripts._debug_retention_checks import (  # noqa: E402
     reader_snapshot,
@@ -257,17 +263,51 @@ def main(
     mode = "apply" if args.apply else "dry run"
     _say(f"{mode}: {len(targets)} recording(s), days={args.days}")
     overall = {category: [0, 0] for category in _CATEGORIES}
-    refused = planned = 0
+    refused = planned = skipped = 0
     for recording in targets:
-        plan = plan_retention(recording, now=clock, days=args.days)
-        _print_plan(recording, plan)
-        refused += plan.refuse_reason is not None
-        planned += bool(plan.removals)
-        if plan.refuse_reason is None:
-            for category, (count, nbytes) in _category_totals(plan).items():
-                overall[category][0] += count
-                overall[category][1] += nbytes
-        error = _apply_one(recording, plan, apply=args.apply)
+        if args.apply:
+            try:
+                with recording_mutation(recording.parent, recording.name):
+                    if runtime_running():
+                        _say(
+                            "refused: the Scarecrow runtime is running (a runtime "
+                            "socket accepted a connection). " + _KEEP_CLOSED
+                        )
+                        return EXIT_REFUSED_RUN
+                    plan = plan_retention(recording, now=clock, days=args.days)
+                    _print_plan(recording, plan)
+                    refused += plan.refuse_reason is not None
+                    planned += bool(plan.removals)
+                    if plan.refuse_reason is None:
+                        for category, (count, nbytes) in _category_totals(plan).items():
+                            overall[category][0] += count
+                            overall[category][1] += nbytes
+                    error = _apply_one(recording, plan, apply=True)
+            except (BlockingIOError, DocumentCapacityError):
+                _say(f"{recording.name}: skipped: recording is in use")
+                skipped += 1
+                continue
+            except RecordingDocumentError as exc:
+                _say(
+                    f"{recording.name}: skipped: recording is in use or "
+                    f"quarantined ({exc})"
+                )
+                skipped += 1
+                continue
+            except OSError as exc:
+                logger.error("%s: apply failed: %s", recording.name, exc)
+                _say(f"{recording.name}: apply failed ({exc}); stopping")
+                return EXIT_FAILED
+        else:
+            plan = plan_retention(recording, now=clock, days=args.days)
+            _print_plan(recording, plan)
+            refused += plan.refuse_reason is not None
+            planned += bool(plan.removals)
+            if plan.refuse_reason is None:
+                for category, (count, nbytes) in _category_totals(plan).items():
+                    overall[category][0] += count
+                    overall[category][1] += nbytes
+            error = None
         if error is not None:
             _say(error + "; stopping")
             return EXIT_FAILED
@@ -276,7 +316,8 @@ def main(
         _say(f"overall totals {category}: {count} file(s), {nbytes} bytes")
     _say(
         f"recordings: {planned} with removals, {refused} refused, "
-        f"{len(targets) - planned - refused} with nothing to remove"
+        f"{skipped} skipped, "
+        f"{len(targets) - planned - refused - skipped} with nothing to remove"
     )
     _say("done")
     return 0

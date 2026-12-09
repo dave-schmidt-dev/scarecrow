@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import fcntl
 import filecmp
 import os
 import re
@@ -25,6 +26,7 @@ from scarecrow.session_layout import (
     LIVE_TRANSCRIPT_FORMAT,
     MOVING_DIR_NAME,
     NATIVE_PIPELINE,
+    RECORDING_DOCUMENT_LOCK,
     STATE_DIR_NAME,
 )
 from scarecrow.summary_review import load_summary_review, summary_review_path
@@ -86,6 +88,36 @@ class RetentionResult:
 
     removed: tuple[str, ...] = ()
     kept_directories: tuple[KeptCandidate, ...] = ()
+
+
+@contextlib.contextmanager
+def _document_lock(recording: Path) -> Iterator[None]:
+    """Hold the store's per-recording flock without waiting; raise if it is busy."""
+    fd = os.open(
+        RECORDING_DOCUMENT_LOCK.at(recording),
+        os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW,
+        0o600,
+    )
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("document lock is not a regular file")
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+    finally:
+        os.close(fd)
+
+
+@contextlib.contextmanager
+def recording_mutation(recordings_root: Path, address: str) -> Iterator[None]:
+    """Fence one recording and lock its document before maintenance mutation."""
+    from scarecrow.session.rename_handoff import RecordingFence
+
+    recording = Path(recordings_root) / address
+    fence = RecordingFence(recordings_root)
+    with fence.lease(address, exclusive=True, timeout=1.0):
+        fence.check(address)
+        with _document_lock(recording):
+            yield
 
 
 def _lstat(path: Path) -> os.stat_result | None:

@@ -15,8 +15,6 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import contextlib
-import fcntl
 import json
 import os
 import stat
@@ -28,7 +26,6 @@ from scarecrow.recording_root_summary import legacy_root_summary
 from scarecrow.session.audio_compaction import UNFINISHED_SUFFIXES
 from scarecrow.session_layout import (
     RECORDING_DOCUMENT,
-    RECORDING_DOCUMENT_LOCK,
     SUMMARY_VERSIONS,
     LayoutInTransitionError,
     recording_entries,
@@ -37,6 +34,7 @@ from scarecrow.session_layout import (
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT / "scripts"))
 
+from _debug_retention import recording_mutation  # noqa: E402
 from report import (  # noqa: E402
     _NOTABLE_WORD_THRESHOLD,
     _week_range,
@@ -231,23 +229,6 @@ def _cleanup_protection(session_dir: Path, *, force: bool) -> str | None:
     return None
 
 
-@contextlib.contextmanager
-def _document_lock(session_dir: Path):
-    """Hold the store's per-recording flock without waiting; raise if it is busy."""
-    fd = os.open(
-        RECORDING_DOCUMENT_LOCK.at(session_dir),
-        os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW,
-        0o600,
-    )
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise OSError("document lock is not a regular file")
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        yield
-    finally:
-        os.close(fd)
-
-
 def discard_session(recordings_dir: Path, src: Path, *, force: bool) -> str | None:
     """Move one session to ``.discarded/`` under the app's fence and lock.
 
@@ -258,13 +239,10 @@ def discard_session(recordings_dir: Path, src: Path, *, force: bool) -> str | No
     """
     from scarecrow.atomic_io import fsync_directory
     from scarecrow.recording_document import RecordingDocumentError
-    from scarecrow.session.rename_handoff import RecordingFence
 
     dest = recordings_dir / ".discarded" / src.name
-    fence = RecordingFence(recordings_dir)
     try:
-        with fence.lease(src.name, exclusive=True, timeout=1.0):
-            fence.check(src.name)
+        with recording_mutation(recordings_dir, src.name):
             token = src / ".scarecrow-trash-action.json"
             if token.exists() or token.is_symlink():
                 return "Trash recovery pending"
@@ -272,13 +250,12 @@ def discard_session(recordings_dir: Path, src: Path, *, force: bool) -> str | No
                 return "a decision is pending"
             if session_is_live(src):
                 return "recording is still active"
-            with _document_lock(src):
-                protection = cleanup_protection(src, force=force)
-                if protection:
-                    return f"{protection} (protected)"
-                if dest.exists() or dest.is_symlink():
-                    return "already present in .discarded/"
-                os.rename(src, dest)
+            protection = cleanup_protection(src, force=force)
+            if protection:
+                return f"{protection} (protected)"
+            if dest.exists() or dest.is_symlink():
+                return "already present in .discarded/"
+            os.rename(src, dest)
         fsync_directory(recordings_dir)
         fsync_directory(dest.parent)
     except BlockingIOError:
