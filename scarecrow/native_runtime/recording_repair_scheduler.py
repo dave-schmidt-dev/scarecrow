@@ -370,7 +370,7 @@ class RecordingRepairScheduler:
             )
             runtime._state = RuntimeState.PROCESSING
             try:
-                recovered = runtime.recover_postprocessing(session_name)
+                recovered = runtime.recover_postprocessing(session_name, announce=False)
             except Exception:
                 self._record_recovered_session(session_name)
                 self._restore_admission_state(session_name)

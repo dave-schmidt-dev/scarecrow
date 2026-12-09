@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import contextlib
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 
 from scarecrow.capture_executor import (
@@ -85,10 +85,24 @@ class EventsStateMixin:
         return dict(value)
 
     def _transition(self, state: RuntimeState, **payload: object) -> None:
-        self._state = state
         payload.setdefault("session_id", self._capture_session_id())
         payload.setdefault("started_at", self._capture_session_started_at())
-        self._emit(EventName.STATE, state=state.value, **payload)
+        with self._lock:
+            event, sink = self._transition_locked(state, payload)
+        self._deliver_event(event, sink)
+
+    def _transition_locked(
+        self, state: RuntimeState, payload: dict[str, object]
+    ) -> tuple[RuntimeEvent, Callable[[RuntimeEvent], object] | None]:
+        """Collect a state event and assign its sequence under the runtime lock."""
+        payload["state"] = state.value
+        self._state = state
+        return self._collect_event_locked(EventName.STATE, payload), self._event_sink
+
+    def _state_with_sequence(self) -> tuple[RuntimeState, int]:
+        """Read the visible state and latest event sequence atomically."""
+        with self._lock:
+            return self._state, self._sequence
 
     def _reset_terminal_latches_for_new_session(self) -> None:
         """Scope terminal-operation replay to the newly admitted session."""

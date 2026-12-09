@@ -154,9 +154,17 @@ class PostprocessingDecisionsMixin:
             prior_state = self._state
         try:
             prepare(session_name, expected_digest)
+            payload = {
+                "state": RuntimeState.PROCESSING.value,
+                "session_id": self._capture_session_id(),
+                "started_at": self._capture_session_started_at(),
+            }
             with self._lock:
-                self._state = RuntimeState.PROCESSING
                 self._postprocessing_ready = True
+                state_event, sink = self._transition_locked(
+                    RuntimeState.PROCESSING, payload
+                )
+            self._deliver_event(state_event, sink)
             if not self.start_pending_postprocessing():
                 raise RuntimeError("legacy processing worker did not start")
         except Exception:
@@ -164,8 +172,8 @@ class PostprocessingDecisionsMixin:
             restored = callable(rollback) and rollback()
             with self._lock:
                 self._postprocessing_ready = False
-                if restored:
-                    self._state = prior_state
+            if restored:
+                self._transition(prior_state)
             self.emit_status(
                 "Legacy reprocessing could not start; recording remains protected",
                 warning=True,
@@ -174,7 +182,9 @@ class PostprocessingDecisionsMixin:
             )
             raise
 
-    def recover_postprocessing(self, session_name: str | None = None) -> bool:
+    def recover_postprocessing(
+        self, session_name: str | None = None, *, announce: bool = True
+    ) -> bool:
         """Restore one production-owned protected pipeline after relaunch."""
         capture = self.capture
         recover = getattr(capture, "recover_postprocessing", None)
@@ -196,9 +206,21 @@ class PostprocessingDecisionsMixin:
             bind = getattr(self.decision_adapter, "bind_session", None)
             if callable(bind):
                 bind(session_dir)
-            with self._lock:
-                self._state = RuntimeState.PROCESSING
-                self._postprocessing_ready = outcome == "resumable"
+            if announce:
+                payload = {
+                    "state": RuntimeState.PROCESSING.value,
+                    "session_id": self._capture_session_id(),
+                    "started_at": self._capture_session_started_at(),
+                }
+                with self._lock:
+                    self._postprocessing_ready = outcome == "resumable"
+                    state_event, sink = self._transition_locked(
+                        RuntimeState.PROCESSING, payload
+                    )
+                self._deliver_event(state_event, sink)
+            else:
+                with self._lock:
+                    self._postprocessing_ready = outcome == "resumable"
         published_warning = getattr(capture, "_legacy_recovery_published_message", None)
         if warning and warning != published_warning:
             self.emit_status(str(warning), warning=True, recovery=True)

@@ -64,6 +64,7 @@ class _SocketWriter:
         self._outbound_lock = threading.Lock()
         self._outbound_order = 0
         self._pending_processing_steps: dict[ProcessingStepName, _QueuedFrame] = {}
+        self._pending_state_event: _QueuedFrame | None = None
         self._meter_lock = threading.Lock()
         self._pending_meter: bytes | None = None
         self._meter_received = 0
@@ -151,6 +152,12 @@ class _SocketWriter:
                 # lane remains bounded independently of the ordinary FIFO.
                 self._pending_processing_steps[processing_step] = queued
                 return True
+            if event_name == EventName.STATE.value:
+                if self._pending_state_event is not None:
+                    with self._meter_lock:
+                        self.dropped += 1
+                self._pending_state_event = queued
+                return True
             try:
                 self.queue.put_nowait(queued)
                 return True
@@ -177,10 +184,16 @@ class _SocketWriter:
                     self._meter_shutdown_dropped += 1
                     self.dropped += 1
             with self._outbound_lock:
-                if self._pending_processing_steps:
+                if (
+                    self._pending_processing_steps
+                    or self._pending_state_event is not None
+                ):
                     with self._meter_lock:
-                        self.dropped += len(self._pending_processing_steps)
+                        self.dropped += len(self._pending_processing_steps) + int(
+                            self._pending_state_event is not None
+                        )
                     self._pending_processing_steps.clear()
+                    self._pending_state_event = None
             join_writer = self._thread.is_alive()
             if join_writer:
                 with contextlib.suppress(Full):
@@ -282,17 +295,31 @@ class _SocketWriter:
     def _take_processing_step_before(
         self, queued_frame: _QueuedFrame | None
     ) -> _QueuedFrame | None:
-        """Take the oldest latest-step snapshot before the FIFO head, if any."""
+        """Take the oldest latest-state snapshot before the FIFO head, if any."""
         with self._outbound_lock:
-            if not self._pending_processing_steps:
+            if not self._pending_processing_steps and self._pending_state_event is None:
                 return None
-            step, pending = min(
+            processing = min(
                 self._pending_processing_steps.items(),
                 key=lambda item: item[1].order,
+                default=None,
             )
+            state_event = self._pending_state_event
+            candidates = []
+            if processing is not None:
+                candidates.append(("processing", processing[0], processing[1]))
+            if state_event is not None:
+                candidates.append(("state", None, state_event))
+            if not candidates:
+                return None
+            lane, step, pending = min(candidates, key=lambda item: item[2].order)
             if queued_frame is not None and pending.order >= queued_frame.order:
                 return None
-            del self._pending_processing_steps[step]
+            if lane == "processing":
+                assert step is not None
+                del self._pending_processing_steps[step]
+            else:
+                self._pending_state_event = None
             return pending
 
     @staticmethod

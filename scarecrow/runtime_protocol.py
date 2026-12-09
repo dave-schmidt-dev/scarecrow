@@ -407,6 +407,7 @@ class RuntimeResponse:
     error: str | None = None
     version: int = RUNTIME_VERSION
     command: str = ""
+    state_sequence: int | None = None
 
     def to_message(self) -> dict[str, object]:
         body: dict[str, object] = {
@@ -417,6 +418,8 @@ class RuntimeResponse:
             "state": self.state.value,
             "payload": dict(self.payload),
         }
+        if self.state_sequence is not None:
+            body["state_sequence"] = self.state_sequence
         if self.command:
             body["command"] = self.command
         if self.error_code is not None:

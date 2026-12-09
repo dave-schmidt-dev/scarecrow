@@ -163,7 +163,7 @@ class _Runtime:
     def emit_status(self, message: str, **fields) -> None:
         self.statuses.append((message, fields))
 
-    def recover_postprocessing(self, name: str) -> bool:
+    def recover_postprocessing(self, name: str, *, announce: bool = True) -> bool:
         self.recovered.append(name)
         self._postprocessing_ready = True
         self._state = RuntimeState.PROCESSING

@@ -97,10 +97,12 @@ class RuntimeCaptureControlsMixin:
                 else RuntimeCommand.from_message(command)
             )
         except (ValueError, TypeError) as exc:
+            state, state_sequence = self._state_with_sequence()
             return RuntimeResponse(
                 request_id=_request_id(None),
                 ok=False,
-                state=self.state,
+                state=state,
+                state_sequence=state_sequence,
                 error_code=RuntimeErrorCode.INVALID_COMMAND,
                 error=str(exc),
                 command=_attempted_command(command),
@@ -119,10 +121,12 @@ class RuntimeCaptureControlsMixin:
         try:
             outcome = handle.wait(timeout=32.0)
         except Exception as exc:
+            state, state_sequence = self._state_with_sequence()
             return RuntimeResponse(
                 parsed.request_id,
                 False,
-                self.state,
+                state,
+                state_sequence=state_sequence,
                 error_code=RuntimeErrorCode.CAPTURE_FAILURE,
                 error=str(exc),
                 command=parsed.name.value,
@@ -139,18 +143,22 @@ class RuntimeCaptureControlsMixin:
                 if "stale" in message
                 else RuntimeErrorCode.CAPTURE_FAILURE
             )
+            state, state_sequence = self._state_with_sequence()
             return RuntimeResponse(
                 parsed.request_id,
                 False,
-                self.state,
+                state,
+                state_sequence=state_sequence,
                 error_code=code,
                 error=message,
                 command=parsed.name.value,
             )
+        state, state_sequence = self._state_with_sequence()
         return RuntimeResponse(
             parsed.request_id,
             True,
-            self.state,
+            state,
+            state_sequence=state_sequence,
             payload=result if isinstance(result, Mapping) else {"result": result},
             command=parsed.name.value,
         )

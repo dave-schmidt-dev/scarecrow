@@ -223,21 +223,36 @@ class RuntimeCoordinator(
 
     def _emit(self, name: EventName, **payload: object) -> RuntimeEvent:
         with self._lock:
-            self._sequence += 1
-            event = RuntimeEvent(
-                sequence=self._sequence,
-                name=name,
-                state=self._state,
-                timestamp=time.time(),
-                payload=dict(payload),
-            )
-            self.events.publish(event)
-        if self._event_sink is not None:
+            event = self._collect_event_locked(name, payload)
+            sink = self._event_sink
+        self._deliver_event(event, sink)
+        return event
+
+    def _collect_event_locked(
+        self, name: EventName, payload: Mapping[str, object]
+    ) -> RuntimeEvent:
+        """Assign and publish one event while the runtime lock is held."""
+        self._sequence += 1
+        event = RuntimeEvent(
+            sequence=self._sequence,
+            name=name,
+            state=self._state,
+            timestamp=time.time(),
+            payload=dict(payload),
+        )
+        self.events.publish(event)
+        return event
+
+    @staticmethod
+    def _deliver_event(
+        event: RuntimeEvent, sink: Callable[[RuntimeEvent], object] | None
+    ) -> None:
+        """Call an event sink only after releasing the runtime lock."""
+        if sink is not None:
             try:
-                self._event_sink(event)
+                sink(event)
             except Exception:
                 log.exception("runtime event sink failed")
-        return event
 
     def drain_events(self, limit: int | None = None) -> list[RuntimeEvent]:
         return self.events.drain(limit)
@@ -303,10 +318,12 @@ class RuntimeCoordinator(
                 admitted_at=now,
                 deadline=now,
             )
+            state, state_sequence = self._state_with_sequence()
             response = RuntimeResponse(
                 request_id=request_id,
                 ok=False,
-                state=self.state,
+                state=state,
+                state_sequence=state_sequence,
                 error_code=RuntimeErrorCode.INVALID_COMMAND,
                 error=str(exc),
                 command=_attempted_command(command),
@@ -370,18 +387,22 @@ class RuntimeCoordinator(
                 try:
                     with recovery_admission(self, parsed):
                         payload = self._dispatch_validated(parsed)
+                    state, state_sequence = self._state_with_sequence()
                     return RuntimeResponse(
                         parsed.request_id,
                         True,
-                        self.state,
+                        state,
+                        state_sequence=state_sequence,
                         payload=payload,
                         command=parsed.name.value,
                     )
                 except RuntimeCommandError as exc:
+                    state, state_sequence = self._state_with_sequence()
                     return RuntimeResponse(
                         parsed.request_id,
                         False,
-                        self.state,
+                        state,
+                        state_sequence=state_sequence,
                         error_code=exc.code,
                         error=str(exc),
                         command=parsed.name.value,
@@ -389,17 +410,18 @@ class RuntimeCoordinator(
                 except Exception as exc:
                     log.exception("runtime command %s failed", parsed.name.value)
                     if parsed.name not in _READ_ONLY_COMMANDS:
-                        with self._lock:
-                            self._state = RuntimeState.ERROR
+                        self._transition(RuntimeState.ERROR)
                     self._emit(
                         EventName.ERROR,
                         code=RuntimeErrorCode.CAPTURE_FAILURE.value,
                         message=str(exc),
                     )
+                    state, state_sequence = self._state_with_sequence()
                     return RuntimeResponse(
                         parsed.request_id,
                         False,
-                        self.state,
+                        state,
+                        state_sequence=state_sequence,
                         error_code=RuntimeErrorCode.CAPTURE_FAILURE,
                         error=str(exc),
                         command=parsed.name.value,
@@ -505,8 +527,7 @@ class RuntimeCoordinator(
                 log.exception("capture teardown failed during runtime shutdown")
             finally:
                 self.writer_lease.release(self.owner_id)
-        with self._lock:
-            self._state = RuntimeState.STOPPED
+        self._transition(RuntimeState.STOPPED)
         close_controls = getattr(self.capture, "close_capture_controls", None)
         if callable(close_controls):
             close_controls()

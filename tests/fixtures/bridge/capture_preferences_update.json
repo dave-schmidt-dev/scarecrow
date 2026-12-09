@@ -80,6 +80,7 @@
         "protocol": "scarecrow.native.bridge",
         "request_id": "00000000-0000-4000-8000-00000000C002",
         "state": "idle",
+        "state_sequence": 1,
         "type": "response",
         "version": 1
       },
