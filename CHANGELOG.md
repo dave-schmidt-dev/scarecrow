@@ -5,8 +5,23 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-09
+
 ### Fixed
 
+- Stop no longer fails or quarantines a recording when renaming its folder fails. The typed Name is kept, Stop finishes with a warning, and the rename is retried at the next launch.
+- Start no longer fails when its Name note cannot be saved. A Name typed before Start is now saved as an ordinary Name note.
+- A recording whose system audio failed to start, or stopped early, can now be recovered. A missing microphone segment still blocks recovery, and a missing system segment without a start record shows a warning that names it.
+- One malformed live summary, speaker or transcript update no longer disconnects the Mac app. The app shows a notice for that feature and reloads it.
+- The Mac app ignores runtime state older than what it already shows, so a late reply can no longer switch Paused back to Recording.
+- A failed read-only request, such as status or a list, no longer puts the recorder into the error state. Capture errors now carry a specific error code.
+- Undoing a speaker assignment refreshes the summary it made stale, also after several undos in a row.
+- Editing an agenda recomputes its coverage, and a citation is dropped when the item's text changed.
+- Debug retention cleanup holds the recording's lock, so it cannot race a correction or rename.
+- An oversized enrichment entry is skipped instead of failing the export. A failed reconcile is retried with backoff, also after a restart.
+- New notes require a UUID. Repeating a note operation reports it as already applied, and editing a deleted note returns a stale error.
+- Report status uses one regeneration check, and speaker publication counts as complete only when its gate was saved.
+- Recording names are checked by one module, with a strict rule for new folders and a permissive rule for existing ones.
 - A Name typed before Start containing spaces or punctuation (for example "CB Ricki Call") no longer interrupts the recording on Start. The folder starts under its timestamp and takes the Name at Stop, as an in-recording Name does. One-word Names now follow the same path, so their recordings appear in the Library.
 
 ### Changed

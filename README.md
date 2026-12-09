@@ -568,10 +568,11 @@ The maintenance CLI reports retirement without capture or eager model loading.
 Native startup observes dependency readiness passively; installed metadata is not
 loaded-runtime proof. A dead-owner native session marked `recorded` is eligible
 for Recover in Recordings only with a structurally complete pinned summary job,
-a regular transcript, no unsafe-audio markers, and closed microphone WAV segments
-contiguous from segment 1 with structurally readable RIFF extents and chunks.
-Optional system WAV segments must exactly
-match that layout. The pipeline checkpoint must be absent or an exact recognized
+a regular transcript, no unsafe-audio markers, and closed WAV segments with
+structurally readable RIFF extents and chunks whose microphone and system-audio
+union is contiguous from segment 1. A channel file may be missing only when the
+archive registry records its failed start, or when no registry exists, in which
+case Recover shows a warning naming the missing segments. The pipeline checkpoint must be absent or an exact recognized
 version-2 pre-step-admission checkpoint in a regular file no larger than 8 MiB.
 Checkpoint or version-1 processing-control metadata must match the WAV-derived
 segment count and system-audio flag; control metadata must have version 1 and an
