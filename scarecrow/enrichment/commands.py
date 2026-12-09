@@ -16,6 +16,7 @@ from scarecrow.enrichment.validation import (
     EnrichmentCapacityError,
     EnrichmentConflictError,
     EnrichmentError,
+    is_exportable,
     validate_digest,
     validate_identifier,
 )
@@ -304,11 +305,18 @@ def _target(runtime, p, action):
         elif action == "reconcile":
             return _queue_reconcile(runtime, storage, binding, p)
         referenced = {item.source_id for item in document.items} if document else set()
-        sources = {
-            entry.entry_id: from_row(entry.to_dict())
-            for entry in doc.entries
-            if entry.entry_id in referenced
-        }
+        sources = {}
+        oversized_sources = set()
+        skipped_entries = 0
+        for entry in doc.entries:
+            if entry.entry_type != "transcript":
+                continue
+            row = entry.to_dict()
+            if not is_exportable(row):
+                skipped_entries += 1
+                oversized_sources.add(entry.entry_id)
+            elif entry.entry_id in referenced:
+                sources[entry.entry_id] = from_row(row)
         stale = bool(
             document
             and (
@@ -323,7 +331,15 @@ def _target(runtime, p, action):
             else loaded.status
         )
         start, limit = p.get("cursor", 0), p.get("limit", MAX_PAGE_ITEMS)
-        items = document.items if document else ()
+        items = (
+            tuple(
+                item
+                for item in document.items
+                if item.source_id not in oversized_sources
+            )
+            if document
+            else ()
+        )
         if start > len(items):
             raise EnrichmentError("enrichment cursor exceeds result count")
         rows = []
@@ -393,6 +409,7 @@ def _target(runtime, p, action):
             "complete": bool(document and document.complete and not stale),
             "items": rows,
             "total": len(items),
+            "skipped_entries": skipped_entries,
             "next_cursor": next_index if next_index < len(items) else None,
             "capabilities": dict(CAPABILITIES),
             "work_status": job.status

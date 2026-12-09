@@ -8,10 +8,12 @@ from concurrent.futures import Future
 from scarecrow.batch_jobs.live_sink import LiveSessionBinder
 from scarecrow.enrichment.models import CatalogEntry, CatalogSnapshot
 from scarecrow.enrichment.persistence import RuntimeEnrichmentStore
+from scarecrow.enrichment.runtime import EnrichmentRuntime
 from scarecrow.enrichment.scheduler import MAX_PENDING_LINES
 from scarecrow.enrichment.settings import EnrichmentSettings
 from scarecrow.native_runtime import RuntimeCoordinator
 from scarecrow.recording_document import compute_entry_digest
+from scarecrow.recording_document_store import RecordingDocumentStore
 from scarecrow.session import Session
 from tests._native_runtime_support import command
 
@@ -357,3 +359,133 @@ def test_start_snapshot_is_retained_before_any_transcript_arrives(tmp_path):
     executor.run()
     assert store_for(runtime).frozen_catalog() == catalog()
     runtime.shutdown()
+
+
+def test_failed_reconcile_retries_without_another_trigger(tmp_path, monkeypatch):
+    import time
+
+    import scarecrow.enrichment.reconciliation as reconciliation
+
+    runtime, capture, executor = make_live(tmp_path)
+    capture.line()
+    release(runtime, capture)
+    match = reconciliation.match_entries
+    attempts = 0
+
+    def fail_once(*args, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise OSError("synthetic reconciliation failure")
+        return match(*args, **kwargs)
+
+    monkeypatch.setattr(reconciliation, "match_entries", fail_once)
+    executor.run()
+    deadline = time.monotonic() + 1
+    while not executor.pending and time.monotonic() < deadline:
+        time.sleep(0.005)
+    assert attempts == 1
+    assert executor.pending
+    executor.run()
+    assert attempts == 2
+    assert loaded(runtime).document.complete
+    runtime.shutdown()
+
+
+def restart(runtime):
+    """Construct a fresh runtime on the same root, as bridge startup does."""
+    from scarecrow.session.rename_handoff import AddressBook
+
+    root = runtime.document_store.recordings_root
+    executor = ManualExecutor()
+    restarted = EnrichmentRuntime(
+        RecordingDocumentStore(root),
+        lambda: AddressBook(root),
+        lambda **_: None,
+        catalog=catalog(),
+        executor=executor,
+    )
+    # Construction only queues the recovery scan; it schedules no job itself.
+    assert len(executor.pending) == 1
+    assert restarted.job is None
+    return restarted, executor
+
+
+def test_failed_reconcile_retry_survives_runtime_restart(tmp_path, monkeypatch):
+    import scarecrow.enrichment.reconciliation as reconciliation
+
+    runtime, capture, executor = make_live(tmp_path)
+    capture.line()
+    release(runtime, capture)
+    match = reconciliation.match_entries
+
+    def always_fail(*_args, **_kwargs):
+        raise OSError("synthetic reconciliation failure")
+
+    monkeypatch.setattr(reconciliation, "match_entries", always_fail)
+    executor.run()
+    assert not loaded(runtime).document.complete
+    runtime.shutdown()
+
+    restarted, restarted_executor = restart(runtime)
+    monkeypatch.setattr(reconciliation, "match_entries", match)
+    restarted_executor.run()
+    assert len(restarted._recovery_jobs) == 1
+    assert restarted.job is None
+    assert loaded(runtime).document.complete
+    restarted.close()
+
+
+def test_reconcile_failing_before_rebind_is_retried_after_restart(
+    tmp_path, monkeypatch
+):
+    runtime, capture, executor = make_live(tmp_path)
+    capture.line()
+    executor.run()
+    live_digest = loaded(runtime).document.transcript_digest
+    capture.line("Acme again")
+    release(runtime, capture)
+    rebind = RuntimeEnrichmentStore.rebind
+
+    def fail_rebind(*_args, **_kwargs):
+        raise OSError("synthetic rebind failure")
+
+    monkeypatch.setattr(RuntimeEnrichmentStore, "rebind", fail_rebind)
+    executor.run()
+    result = loaded(runtime)
+    assert result.status == "stale"
+    assert result.document.transcript_digest == live_digest
+    assert not result.document.complete
+    runtime.shutdown()
+
+    restarted, restarted_executor = restart(runtime)
+    monkeypatch.setattr(RuntimeEnrichmentStore, "rebind", rebind)
+    restarted_executor.run()
+    assert loaded(runtime).status == "valid"
+    assert loaded(runtime).document.complete
+    restarted.close()
+
+
+def test_complete_sidecar_is_not_resumed_after_restart(tmp_path):
+    runtime, capture, executor = make_live(tmp_path)
+    capture.line()
+    release(runtime, capture)
+    executor.run()
+    assert loaded(runtime).document.complete
+    runtime.shutdown()
+
+    restarted, restarted_executor = restart(runtime)
+    restarted_executor.run()
+    assert restarted._recovery_jobs == []
+    restarted.close()
+
+
+def test_recovery_scan_skips_after_close(tmp_path):
+    runtime, capture, _executor = make_live(tmp_path)
+    capture.line()
+    runtime.shutdown()
+
+    restarted, restarted_executor = restart(runtime)
+    restarted.close()
+    restarted_executor.run()
+    assert restarted._recovery_jobs == []

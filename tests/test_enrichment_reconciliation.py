@@ -268,3 +268,35 @@ def test_missing_or_symlink_frozen_catalog_never_adopts_global_replacement(tmp_p
     assert not executor.pending
     assert runtime.enrichment.job.status == "incomplete"
     runtime.shutdown()
+
+
+def test_oversized_source_is_skipped_without_stopping_reconciliation(tmp_path):
+    root = tmp_path / "recordings"
+    directory = root / "many"
+    directory.mkdir(parents=True)
+    (directory / "transcript.jsonl").write_text(
+        json.dumps({"type": "transcript", "text": "Acme" + "x" * (64 * 1024)})
+        + "\n"
+        + json.dumps({"type": "transcript", "text": "Meet Acme"})
+        + "\n"
+    )
+    AddressBook(root).register("many", "many")
+    executor = ManualExecutor()
+    service = EnrichmentRuntime(
+        RecordingDocumentStore(root),
+        lambda: AddressBook(root),
+        lambda **_: None,
+        executor=executor,
+    )
+    service.job = EnrichmentJob(
+        "many", "many", "reconcile", 1, catalog(), confirmed=True, released=True
+    )
+    service._schedule(service.job)
+    executor.run()
+    doc = service.document_store.load_document("many", _resolve_summary=False)
+    result = RuntimeEnrichmentStore(root, "many", "many").load(doc.source_sha256)
+    assert result.document is not None
+    assert result.document.complete
+    assert [item.source_id for item in result.document.items] == ["line_1"]
+    assert service.job.skipped_entries == 1
+    service.close()

@@ -6,9 +6,12 @@ import json
 import os
 import re
 import stat
+from collections.abc import Mapping
 from urllib.parse import urlsplit
 
-from .models import EnrichmentDocument, catalog_digest
+from scarecrow.recording_document import MAX_ENTRY_TEXT_BYTES
+
+from .models import EnrichmentDocument, SourceEntry, catalog_digest
 
 MAX_CATALOG_RECORDS = 500
 MAX_ALIASES_PER_RECORD = 8
@@ -20,7 +23,6 @@ MAX_SIDECAR_BYTES = 2 * 1024 * 1024
 MAX_ITEMS = 1000
 MAX_DECISION_HISTORY = 1000
 MAX_LINES_PER_TICK = 100
-MAX_ENTRY_TEXT_BYTES = 64 * 1024
 MAX_PROPOSALS_PER_TICK = 1000
 MAX_DECISION_COMMAND_ID = 128
 MAX_STABLE_ID_CODEPOINTS = 128
@@ -79,6 +81,23 @@ class EnrichmentConflictError(EnrichmentError):
 
 class EnrichmentCapacityError(EnrichmentError):
     """A documented file, item or work limit would be exceeded."""
+
+
+def is_exportable(source: SourceEntry | Mapping) -> bool:
+    """Whether a source fits the recording document's bounded text budget."""
+    if isinstance(source, Mapping):
+        texts = (source.get("original_text"), source.get("text"))
+    else:
+        texts = (source.original_text, source.effective_text)
+    for text in texts:
+        if not isinstance(text, str):
+            continue
+        try:
+            if len(text.encode("utf-8")) > MAX_ENTRY_TEXT_BYTES:
+                return False
+        except UnicodeEncodeError:
+            return False
+    return True
 
 
 def validate_identifier(value: object, label: str) -> str:

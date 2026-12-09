@@ -483,3 +483,59 @@ def test_reference_visibility_matches_the_public_transcript_filter(tmp_path, fla
     with store._lock_session(session):
         frozen = freeze_export_references(store, session, snapshot)
     assert frozen.rows == []
+
+
+def test_oversized_source_is_omitted_and_counted_in_export_snapshot(tmp_path):
+    from types import SimpleNamespace
+
+    from scarecrow.enrichment.commands import _target
+    from scarecrow.recording_document_snapshot import RecordingJobSnapshot
+    from scarecrow.runtime_protocol import RuntimeState
+
+    store, session, snapshot_catalog, item = seed(tmp_path)
+    document = store.load_document("recording")
+    value = store.snapshot_for_job("recording", 0).to_dict()
+    text = "Acme" + "x" * (64 * 1024)
+    oversized_document = replace(
+        document,
+        entries=tuple(
+            replace(entry, original_text=text, text=text)
+            if entry.entry_id == item.source_id
+            else entry
+            for entry in document.entries
+        ),
+    )
+    store.load_document = lambda *_args, **_kwargs: oversized_document
+
+    service = SimpleNamespace(
+        catalog=snapshot_catalog,
+        resolve=lambda *_args: "recording",
+        job=None,
+        settings=SimpleNamespace(mode="local_catalog"),
+    )
+    runtime = SimpleNamespace(
+        enrichment=service,
+        document_store=store,
+        state=RuntimeState.IDLE,
+        capture=SimpleNamespace(session=None),
+    )
+    command_result = _target(
+        runtime,
+        {"recording_id": "recording", "cursor": 0, "limit": 20},
+        "read",
+    )
+
+    for row in value["entries"]:
+        if row["entry_id"] == item.source_id:
+            row["original_text"] = text
+            row["text"] = text
+    for row in value["effective_transcript"]:
+        if row["entry_id"] == item.source_id:
+            row["text"] = text
+    snapshot = RecordingJobSnapshot(json.dumps(value).encode())
+    with store._lock_session(session):
+        frozen = freeze_export_references(store, session, snapshot)
+    assert all(row["source_id"] != item.source_id for row in command_result["items"])
+    assert command_result["skipped_entries"] == 1
+    assert frozen.rows == []
+    assert frozen.identity["skipped_entries"] == 1

@@ -30,6 +30,7 @@ from .validation import (
     EnrichmentConflictError,
     EnrichmentError,
     decode_json,
+    is_exportable,
     read_regular_file,
     validate_catalog_snapshot,
 )
@@ -106,6 +107,7 @@ def _freeze(store, session, value):
         "current_catalog_sha256": None,
         "catalog": None,
         "current_catalog": None,
+        "skipped_entries": 0,
         "projection_digest": value["projection_digest"],
         "transcript_revision": value["revision"],
         "enrichment_revision": None,
@@ -180,7 +182,7 @@ def _freeze(store, session, value):
             identity["state"] = "unavailable"
         else:
             identity["state"] = "present" if document.complete else "incomplete"
-            rows = _rows(document, catalog, current, value)
+            rows, identity["skipped_entries"] = _rows(document, catalog, current, value)
     finally:
         os.close(fd)
     return ExportReferences(_canonical(rows), _canonical(identity))
@@ -188,6 +190,15 @@ def _freeze(store, session, value):
 
 def _rows(document, catalog, current, value):
     originals = {row["entry_id"]: row for row in value["entries"]}
+    effective = {row["entry_id"]: row for row in value["effective_transcript"]}
+    oversized_sources = {
+        entry_id
+        for entry_id, row in originals.items()
+        if row.get("entry_type") == "transcript"
+        and not is_exportable(
+            {**row, "text": effective.get(entry_id, {}).get("text", row["text"])}
+        )
+    }
     visible = {
         row["entry_id"]: row
         for row in value["effective_transcript"]
@@ -199,7 +210,11 @@ def _rows(document, catalog, current, value):
     rows = []
     for item in document.items:
         row = originals.get(item.source_id)
-        if row is None or item.source_id not in visible:
+        if (
+            row is None
+            or item.source_id in oversized_sources
+            or item.source_id not in visible
+        ):
             continue
         source = from_row({**row, "text": visible[item.source_id]["text"]})
         entry = entries.get(item.catalog_entry_id)
@@ -243,4 +258,4 @@ def _rows(document, catalog, current, value):
                 "effective_end": projected.effective_end,
             }
         )
-    return rows
+    return rows, len(oversized_sources)

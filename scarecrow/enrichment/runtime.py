@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import itertools
 import logging
 import threading
 import time
+
+from scarecrow.recording_document import RecordingDocumentError
 
 from .matching import match_entries
 from .persistence import RuntimeEnrichmentStore
@@ -19,10 +22,16 @@ from .sources import effective_sources, from_row
 from .validation import (
     MAX_LINES_PER_TICK,
     EnrichmentConflictError,
+    is_exportable,
     validate_catalog_snapshot,
 )
 
 log = logging.getLogger(__name__)
+RECONCILE_RETRY_BASE_SECONDS = 0.1
+RECONCILE_RETRY_MAX_SECONDS = 30.0
+# Startup recovery is one bounded background pass, never part of construction.
+MAX_RECOVERY_SCAN_DIRECTORIES = 1000
+MAX_RECOVERY_JOBS = 32
 
 
 class EnrichmentRuntime:
@@ -56,10 +65,15 @@ class EnrichmentRuntime:
         self._executor_lock = threading.Lock()
         self.gate = PublicationGate(clock=lambda: self.clock())
         self.job = None
+        self._recovery_jobs = []
         self.pending = None
         self.closed = False
         self.epoch = 0
         self.start_pending = False
+        self._retry_lock = threading.Lock()
+        self._retry_attempts = {}
+        self._retry_timers = {}
+        self._submit(self._resume_incomplete)
 
     def cache_configuration(self, settings, catalog):
         """Publish a verified immutable pair; no file I/O under the Start cache lock."""
@@ -71,6 +85,9 @@ class EnrichmentRuntime:
         with self.gate._lock:
             if self.job is not None:
                 self.job.cancelled.set()
+            for job in self._recovery_jobs:
+                job.cancelled.set()
+            self._recovery_jobs.clear()
             self.epoch += 1
             epoch = self.epoch
             self.job = None
@@ -122,6 +139,9 @@ class EnrichmentRuntime:
         with self.gate._lock:
             if self.job is not None:
                 self.job.cancelled.set()
+            for job in self._recovery_jobs:
+                job.cancelled.set()
+            self._recovery_jobs.clear()
             self.pending = None
             self.start_pending = False
 
@@ -161,21 +181,25 @@ class EnrichmentRuntime:
                 job.released = True
             self._schedule(job)
 
+    def _submit(self, callback):
+        """Queue one callable on the single enrichment worker, creating it lazily."""
+        with self._executor_lock:
+            if self._executor is None:
+                from scarecrow.native_runtime.archive_executor import (
+                    ArchiveExecutor,
+                )
+
+                self._executor = ArchiveExecutor(max_workers=1)
+            executor = self._executor
+        return executor.submit(callback)
+
     def _schedule(self, job):
         with job.lock:
             if job.scheduled or not job.confirmed or job.cancelled.is_set():
                 return
             job.scheduled = True
         try:
-            with self._executor_lock:
-                if self._executor is None:
-                    from scarecrow.native_runtime.archive_executor import (
-                        ArchiveExecutor,
-                    )
-
-                    self._executor = ArchiveExecutor(max_workers=1)
-                executor = self._executor
-            executor.submit(lambda: self._run(job))
+            self._submit(lambda: self._run(job))
         except Exception:
             with job.lock:
                 job.scheduled = False
@@ -183,8 +207,111 @@ class EnrichmentRuntime:
                 job.error = "worker_capacity"
             log.warning("Enrichment work could not be queued", exc_info=True)
 
+    def _retry_reconcile(self, job):
+        """Retry failed released work after a capped exponential delay."""
+        with self._retry_lock:
+            if self.closed or job.cancelled.is_set() or id(job) in self._retry_timers:
+                return
+            attempt = self._retry_attempts.get(id(job), 0)
+            self._retry_attempts[id(job)] = attempt + 1
+            delay = min(
+                RECONCILE_RETRY_BASE_SECONDS * 2 ** min(attempt, 8),
+                RECONCILE_RETRY_MAX_SECONDS,
+            )
+            timer = threading.Timer(delay, self._schedule_after_retry, (job,))
+            timer.daemon = True
+            self._retry_timers[id(job)] = timer
+            timer.start()
+
+    def _schedule_after_retry(self, job):
+        with self._retry_lock:
+            self._retry_timers.pop(id(job), None)
+            if self.closed or job.cancelled.is_set():
+                return
+        self._schedule(job)
+
+    def _resume_incomplete(self):
+        """Resume reconciliations a previous process left incomplete on disk.
+
+        Runs once on the enrichment worker after construction. Only sidecars
+        still marked incomplete are resumed: live enrichment and reconciliation
+        both write ``complete=False`` before work that can fail, and only a
+        successful reconciliation sets it back. A complete sidecar whose
+        transcript was edited later is left visibly stale, not retried.
+        """
+        if self.closed:
+            return
+        root = self.document_store.recordings_root
+        try:
+            directories = sorted(root.iterdir())
+        except OSError:
+            log.warning("Could not scan enrichment retry state", exc_info=True)
+            return
+        book = self.address_book()
+        resumed = 0
+        for directory in itertools.islice(directories, MAX_RECOVERY_SCAN_DIRECTORIES):
+            if self.closed or resumed >= MAX_RECOVERY_JOBS:
+                return
+            if (
+                directory.name.startswith(".")
+                or directory.is_symlink()
+                or not directory.is_dir()
+                or (directory / ".active").exists()
+                or (directory / ".active").is_symlink()
+            ):
+                continue
+            try:
+                job = self._recovery_job(book, root, directory)
+            except (OSError, ValueError, RecordingDocumentError):
+                log.warning(
+                    "Could not restore enrichment retry for %s",
+                    directory.name,
+                    exc_info=True,
+                )
+                continue
+            if job is None:
+                continue
+            with self.gate._lock:
+                if self.closed:
+                    return
+                self._recovery_jobs.append(job)
+            resumed += 1
+            self._schedule(job)
+
+    def _recovery_job(self, book, root, directory):
+        """Return a released job for one incomplete sidecar, or None."""
+        resolution = book.resolve(directory.name)
+        if resolution.status != "current" or resolution.recording_id is None:
+            return None
+        document = self.document_store.load_document(
+            resolution.address, _resolve_summary=False
+        )
+        if document.has_conflict or document.is_read_only:
+            return None
+        storage = RuntimeEnrichmentStore(
+            root, resolution.address, resolution.recording_id
+        )
+        loaded = storage.load(document.source_sha256)
+        # A reconcile that failed before rebind leaves the incomplete sidecar on
+        # the previous transcript digest; that is still its retry obligation.
+        pending = loaded.status == "valid" or (
+            loaded.status == "stale" and loaded.error == "transcript digest changed"
+        )
+        if loaded.document is None or loaded.document.complete or not pending:
+            return None
+        return EnrichmentJob(
+            resolution.recording_id,
+            resolution.address,
+            f"retry-{loaded.document.revision}",
+            0,
+            storage.frozen_catalog(),
+            confirmed=True,
+            released=True,
+        )
+
     def _run(self, job):
         failed = False
+        reconciling = False
         try:
             job.check(self.clock)
             self.progress(job, "running")
@@ -208,6 +335,7 @@ class EnrichmentRuntime:
                 elif released:
                     from .reconciliation import reconcile
 
+                    reconciling = True
                     reconcile(self, job)
                     break
                 else:
@@ -217,6 +345,9 @@ class EnrichmentRuntime:
             failed = True
             job.incomplete = True
             job.error = type(exc).__name__
+            if reconciling and not job.cancelled.is_set():
+                with job.lock:
+                    job.released = True
             self.progress(job, "cancelled" if job.cancelled.is_set() else "incomplete")
             if not job.cancelled.is_set():
                 log.warning(
@@ -230,8 +361,13 @@ class EnrichmentRuntime:
                     and (bool(job.queue) or job.released)
                     and not job.cancelled.is_set()
                 )
+            if not failed:
+                with self._retry_lock:
+                    self._retry_attempts.pop(id(job), None)
             if again:
                 self._schedule(job)
+            elif failed and reconciling and not job.cancelled.is_set():
+                self._retry_reconcile(job)
 
     def resolve(self, recording_id, address=None):
         """Resolve the immutable recording key through the existing address book."""
@@ -276,12 +412,20 @@ class EnrichmentRuntime:
             job.check(self.clock)
             keys = tuple(dict.fromkeys((*job.sources, *selected)))
             digest, rows = job.provider(keys)
-            originals = {
-                key: from_row(row)
-                for key, row in rows.items()
-                if row["entry_type"] == "transcript"
-            }
-            revision, sources = effective_sources(directory, originals)
+            originals = {}
+            skipped = 0
+            for key, row in rows.items():
+                if row["entry_type"] != "transcript":
+                    continue
+                if is_exportable(row):
+                    originals[key] = from_row(row)
+                else:
+                    skipped += 1
+            revision, sources, corrected_skipped = effective_sources(
+                directory, originals
+            )
+            job.skipped_entries = getattr(job, "skipped_entries", 0) + skipped
+            job.skipped_entries += corrected_skipped
             storage.freeze_catalog(job.catalog)
             loaded = storage.load(digest)
             document = loaded.document
@@ -330,6 +474,7 @@ class EnrichmentRuntime:
             status=status,
             incomplete=job.incomplete,
             reason=job.error,
+            skipped_entries=getattr(job, "skipped_entries", 0),
             **fields,
         )
 
@@ -337,5 +482,10 @@ class EnrichmentRuntime:
         """Fence shutdown without a capture-path worker join."""
         self.closed = True
         self.cancel()
+        with self._retry_lock:
+            timers = tuple(self._retry_timers.values())
+            self._retry_timers.clear()
+        for timer in timers:
+            timer.cancel()
         if self._executor is not None:
             self._executor.shutdown(0.0)

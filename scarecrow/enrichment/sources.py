@@ -7,7 +7,7 @@ from scarecrow.recording_document_io import read_sidecar_or_recovery
 from scarecrow.recording_human_drafts import read_draft
 
 from .models import SourceEntry
-from .validation import EnrichmentConflictError, validate_source_text
+from .validation import EnrichmentConflictError, is_exportable, validate_source_text
 
 
 def from_row(row):
@@ -61,6 +61,11 @@ def effective_sources(directory, originals):
                     effective_text=edit["text"],
                     deleted=edit.get("is_deleted", False),
                 )
-    for source in result.values():
-        validate_source_text(source)
-    return revision, result
+    skipped = 0
+    for key, source in tuple(result.items()):
+        if not is_exportable(source):
+            del result[key]
+            skipped += 1
+        else:
+            validate_source_text(source)
+    return revision, result, skipped

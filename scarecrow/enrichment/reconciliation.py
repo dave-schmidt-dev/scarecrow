@@ -7,7 +7,7 @@ from scarecrow.recording_effective_snapshot import overlay_document
 from .matching import match_entries
 from .scheduler import MAX_RECONCILE_LINES, MAX_RECONCILE_SECONDS
 from .sources import from_row
-from .validation import MAX_LINES_PER_TICK, EnrichmentConflictError
+from .validation import MAX_LINES_PER_TICK, EnrichmentConflictError, is_exportable
 
 
 def reconcile(runtime, job):
@@ -31,12 +31,23 @@ def reconcile(runtime, job):
         if loaded.status == "invalid":
             raise EnrichmentConflictError("enrichment sidecar is invalid")
         document = loaded.document or storage.create(doc.source_sha256, job.catalog)
+        # Durable retry obligation: clear completion before any rebind or match
+        # work that can fail; only a successful final batch sets it again.
+        if document.complete:
+            document = storage.merge_proposals(
+                (),
+                transcript_digest=document.transcript_digest,
+                expected_revision=document.revision,
+                complete=False,
+                source_entries={},
+                catalog_snapshot=job.catalog,
+            )
         referenced = {item.source_id for item in document.items}
         # Existing reference identity is checked even if the scan limit is reached.
         sources = {
             entry.entry_id: from_row(entry.to_dict())
             for entry in doc.entries
-            if entry.entry_id in referenced
+            if entry.entry_id in referenced and is_exportable(entry.to_dict())
         }
         document = storage.rebind(
             previous_digest=document.transcript_digest,
@@ -46,6 +57,8 @@ def reconcile(runtime, job):
             source_entries=sources,
         )
         entries = [entry for entry in doc.entries if entry.entry_type == "transcript"]
+        skipped = sum(not is_exportable(entry.to_dict()) for entry in entries)
+        job.skipped_entries = skipped
         bounded = entries[:MAX_RECONCILE_LINES]
         incomplete = len(entries) > MAX_RECONCILE_LINES
         for start in range(0, max(1, len(bounded)), MAX_LINES_PER_TICK):
@@ -55,6 +68,7 @@ def reconcile(runtime, job):
             batch = tuple(
                 from_row(e.to_dict())
                 for e in bounded[start : start + MAX_LINES_PER_TICK]
+                if is_exportable(e.to_dict())
             )
             matches = match_entries(job.recording_id, job.catalog, batch)
             incomplete |= matches.incomplete
