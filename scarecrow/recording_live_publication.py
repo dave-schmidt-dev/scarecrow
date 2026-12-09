@@ -117,6 +117,14 @@ class SelectedSummaryReleaseProof:
             return None
 
 
+@dataclass(frozen=True, slots=True)
+class SpeakerPublicationResult:
+    """Report document publication separately from persistence of its gate."""
+
+    published: bool
+    gate_persisted: bool
+
+
 def _handoff_inputs(session: Path) -> tuple[bool, str | None, str | None]:
     """Read the strict journal and session-start default identity together."""
     from .live_speaker_journal_reads import read_journal_strict
@@ -200,7 +208,9 @@ def prepare_selected_summary_release_proof(store, session, *, released: bool):
     return None
 
 
-def retry_live_speaker_publication(session: Path, store, proof) -> bool:
+def retry_live_speaker_publication(
+    session: Path, store, proof
+) -> SpeakerPublicationResult:
     """Publish local journal decisions; a receipt gates only summary currency."""
     if not isinstance(proof, SelectedSummaryReleaseProof):
         proof = None
@@ -213,16 +223,23 @@ def retry_live_speaker_publication(session: Path, store, proof) -> bool:
         require_release_proof=True,
     )
     if not completed:
-        _persist_automatic_report_speaker_status(Path(session), store, False)
-        return False
+        gate_persisted = _persist_automatic_report_speaker_status(
+            Path(session), store, False
+        )
+        if not gate_persisted:
+            log.warning("could not persist incomplete speaker publication gate")
+        return SpeakerPublicationResult(False, gate_persisted)
+    gate_persisted = _persist_automatic_report_speaker_status(
+        Path(session), store, True
+    )
+    if not gate_persisted:
+        log.warning("could not persist completed speaker publication gate")
+        return SpeakerPublicationResult(True, False)
     try:
-        if not _persist_automatic_report_speaker_status(Path(session), store, True):
-            return False
         persist_selected_summary_release_proof(Path(session), None)
     except (OSError, TypeError, ValueError):
-        log.warning("could not persist completed speaker publication status")
-        return False
-    return True
+        log.warning("could not clear speaker publication release proof", exc_info=True)
+    return SpeakerPublicationResult(True, True)
 
 
 def _persist_automatic_report_speaker_status(

@@ -605,6 +605,17 @@ def test_report_status_needs_regeneration_on_template_or_model_change(tmp_path):
         runtime._component_selection = None
         st_invalid = report_status(runtime, "regen-test")
         assert st_invalid["needs_regeneration"] is True
+
+        with runtime._archive_jobs_lock:
+            runtime._archive_jobs.clear()
+        discovered = command(
+            runtime, "recording_report_status", {"recording_id": session.name}
+        )
+        assert discovered.ok, discovered
+        assert discovered.payload["needs_regeneration"] is True
+        assert (
+            discovered.payload["needs_regeneration"] == st_invalid["needs_regeneration"]
+        )
     finally:
         runtime.shutdown()
 

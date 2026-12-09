@@ -270,6 +270,74 @@ def test_startup_retries_released_speaker_journal_before_auto_report(tmp_path):
         runtime.shutdown()
 
 
+def test_gate_persistence_failure_keeps_proof_for_publication_retry(
+    tmp_path, monkeypatch
+):
+    from scarecrow import recording_live_publication as release
+    from scarecrow.capture_executor import postprocessing
+    from scarecrow.native_runtime import RuntimeCoordinator
+    from scarecrow.recording_live_publication import SelectedSummaryReleaseProof
+    from tests.test_speaker_handoff_recovery import _selected_live_split_recording
+    from tests.test_summary_release_currency import _ReleaseOwner
+
+    store, session, marker, _worker, _admission, _source, _journal, _parent = (
+        _selected_live_split_recording(tmp_path)
+    )
+    original_persist = release._persist_automatic_report_speaker_status
+    original_retry = release.retry_live_speaker_publication
+    persistence_attempts = []
+    publication_results = []
+
+    def fail_first_persistence(*args, **kwargs):
+        persistence_attempts.append(None)
+        if len(persistence_attempts) == 1:
+            return False
+        return original_persist(*args, **kwargs)
+
+    def observe_publication(*args, **kwargs):
+        result = original_retry(*args, **kwargs)
+        publication_results.append(result)
+        return result
+
+    monkeypatch.setattr(
+        release, "_persist_automatic_report_speaker_status", fail_first_persistence
+    )
+    monkeypatch.setattr(release, "retry_live_speaker_publication", observe_publication)
+    monkeypatch.setattr(
+        postprocessing, "retry_live_speaker_publication", observe_publication
+    )
+    owner = _ReleaseOwner(marker, store)
+    assert owner.complete_postprocessing() is False
+    assert owner._last_speaker_publication_completed is False
+    assert publication_results[0].published is True
+    assert publication_results[0].gate_persisted is False
+    assert (
+        store.load_document(session.name).history[-1].action == "publish_live_speakers"
+    )
+    checkpoint_path = session / ".native-pipeline.json"
+    checkpoint = json.loads(checkpoint_path.read_text())
+    assert (
+        SelectedSummaryReleaseProof.from_payload(
+            checkpoint.get("selected_summary_release_proof")
+        )
+        is not None
+    )
+
+    runtime = RuntimeCoordinator(recordings_root=tmp_path)
+    resumed = []
+    runtime.resume_deferred_archive_jobs = lambda: resumed.append(None)
+    try:
+        runtime.speaker_summary_refresh.recover_pending_release(session.name)
+        assert len(persistence_attempts) == 2
+        assert publication_results[1].published is True
+        assert publication_results[1].gate_persisted is True
+        assert resumed == [None]
+        checkpoint = json.loads(checkpoint_path.read_text())
+        assert "selected_summary_release_proof" not in checkpoint
+    finally:
+        runtime.shutdown()
+
+
 def test_startup_recovery_pages_index_beyond_512_without_scanning_library(
     tmp_path, monkeypatch
 ):

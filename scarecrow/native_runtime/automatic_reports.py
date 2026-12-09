@@ -17,7 +17,7 @@ from scarecrow.report_templates.jobs import (
     read_session_automatic_report,
     verify_and_reconcile_report,
 )
-from scarecrow.report_templates.schema import load_templates, template_digest
+from scarecrow.report_templates.schema import load_templates
 from scarecrow.session_layout import ARCHIVE_JOBS
 from scarecrow.summarizer.requests import digest, safe_id
 
@@ -283,7 +283,7 @@ def _verify_report_bundle_for_recording(runtime, recording_id, session, report_i
             or result.get("report") != receipt
         ):
             raise ValueError("report_artifact_changed")
-        return receipt
+        return receipt, frozen
     except (OSError, TypeError, ValueError, json.JSONDecodeError) as exc:
         if str(exc) == "report_artifact_changed":
             raise
@@ -420,26 +420,11 @@ def report_status_for_recording(runtime, recording_id: str):
                 and not entry.name.startswith(".")
             ):
                 try:
-                    receipt = _verify_report_bundle_for_recording(
+                    receipt, frozen = _verify_report_bundle_for_recording(
                         runtime, safe_recording_id, session, entry.name
                     )
-                    needs_regeneration = False
-                    try:
-                        runtime._archive_job_binding(safe_recording_id, "report")
-                        root = runtime.document_store.recordings_root
-                        templates = load_templates(root)
-                        current_template = next(
-                            (
-                                t
-                                for t in templates
-                                if template_digest(t) == receipt.get("template_digest")
-                            ),
-                            None,
-                        )
-                        if current_template is None:
-                            needs_regeneration = True
-                    except Exception:
-                        needs_regeneration = True
+                    from .report_jobs import evaluate_needs_regeneration
+
                     return {
                         "schema_version": 1,
                         "recording_id": safe_recording_id,
@@ -449,7 +434,9 @@ def report_status_for_recording(runtime, recording_id: str):
                         "state": "completed",
                         "error": None,
                         "artifact": receipt,
-                        "needs_regeneration": needs_regeneration,
+                        "needs_regeneration": evaluate_needs_regeneration(
+                            runtime, frozen
+                        ),
                     }
                 except ValueError:
                     return {

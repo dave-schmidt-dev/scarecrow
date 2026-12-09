@@ -51,10 +51,10 @@ class SpeakerSummaryRefresh:
                     return
                 self.release_recovery_inflight.add(address)
                 claimed = True
-            published = retry_live_speaker_publication(
+            publication = retry_live_speaker_publication(
                 Path(session), self.runtime.document_store, proof
             )
-            if published:
+            if publication.published and publication.gate_persisted:
                 self.runtime.resume_deferred_archive_jobs()
         except Exception:
             logging.getLogger(__name__).warning(

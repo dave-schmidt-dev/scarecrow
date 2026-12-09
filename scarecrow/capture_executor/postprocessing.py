@@ -83,8 +83,11 @@ class PostprocessingMixin(PostprocessingRecoveryMixin):
                 if enrichment is not None:
                     enrichment.after_release(session.session_dir.name, session=session)
             # Publication also runs on a post-release retry.
-            speaker_publication_completed = retry_live_speaker_publication(
+            publication = retry_live_speaker_publication(
                 session.session_dir, document_store, selection_proof
+            )
+            speaker_publication_completed = (
+                publication.published and publication.gate_persisted
             )
         self._last_speaker_publication_completed = speaker_publication_completed
         if released and session is not None and not marker_present:

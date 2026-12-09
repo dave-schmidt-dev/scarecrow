@@ -55,6 +55,24 @@ def _digest(value):
         raise ValueError("invalid_report_digest")
 
 
+def evaluate_needs_regeneration(runtime, frozen):
+    """Compare a frozen report's model and template bindings with current ones."""
+    try:
+        current_job = runtime._archive_job_binding(frozen["recording_id"], "report")
+        if canonical(current_job.to_payload()) != canonical(frozen["job"]):
+            return True
+        templates = load_templates(runtime.document_store.recordings_root)
+        definition = frozen["template"]["definition"]
+        current_template = next(
+            (t for t in templates if t["id"] == definition["id"]), None
+        )
+        return current_template is None or template_digest(
+            current_template
+        ) != template_digest(definition)
+    except Exception:
+        return True
+
+
 def report_status(runtime, intent_id):
     """Read only a correlated execution receipt and its immutable report manifest."""
     try:
@@ -145,23 +163,7 @@ def report_status(runtime, intent_id):
                     if fd is not None:
                         os.close(fd)
             result["artifact"] = receipt
-        needs_regeneration = False
-        try:
-            current_job = runtime._archive_job_binding(frozen["recording_id"], "report")
-            if canonical(current_job.to_payload()) != canonical(frozen["job"]):
-                needs_regeneration = True
-            templates = load_templates(runtime.document_store.recordings_root)
-            definition = frozen["template"]["definition"]
-            current_template = next(
-                (t for t in templates if t["id"] == definition["id"]), None
-            )
-            if current_template is None or template_digest(
-                current_template
-            ) != template_digest(definition):
-                needs_regeneration = True
-        except Exception:
-            needs_regeneration = True
-        result["needs_regeneration"] = needs_regeneration
+        result["needs_regeneration"] = evaluate_needs_regeneration(runtime, frozen)
         if frozen.get("automatic") is True:
             _update_automatic_status(
                 runtime,
