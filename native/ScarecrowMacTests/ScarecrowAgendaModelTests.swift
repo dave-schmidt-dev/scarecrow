@@ -132,6 +132,32 @@ final class ScarecrowAgendaModelTests: XCTestCase {
         XCTAssertEqual(state.wrapUp.horizonLagSeconds, 15.0)
     }
 
+    /// Every case in `tests/fixtures/agenda_uncovered_priority_cases.json` also runs through
+    /// `agenda.uncovered_priority` in `tests/test_agenda_priority_fixture.py`.
+    func testUncoveredPriorityMatchesTheSharedFixture() throws {
+        let fixtureURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("tests/fixtures/agenda_uncovered_priority_cases.json")
+        let cases = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(contentsOf: fixtureURL)) as? [[String: Any]])
+        XCTAssertFalse(cases.isEmpty)
+        for fixture in cases {
+            let label = fixture["name"] as? String ?? "unnamed"
+            let rawItems = try XCTUnwrap((fixture["document"] as? [String: Any])?["items"] as? [[String: Any]], label)
+            let items = try rawItems.map { try XCTUnwrap(ScarecrowAgendaItem.decode($0), label) }
+            var coverage: [String: ScarecrowAgendaItemCoverage] = [:]
+            for (id, raw) in try XCTUnwrap(fixture["states"] as? [String: Any], label) {
+                let name = (raw as? String) ?? (raw as? [String: Any])?["state"] as? String
+                let state: ScarecrowAgendaItemState = name == "discussed" ? .discussed
+                    : name == "mentioned" ? .mentioned : .notStarted
+                coverage[id] = ScarecrowAgendaItemCoverage(state: state)
+            }
+            XCTAssertEqual(
+                ScarecrowAgendaDocument(items: items).uncoveredPriorityIDs(itemCoverage: coverage),
+                fixture["expected"] as? [String], label)
+        }
+    }
+
     func testDecodeRejectsCapViolationsAndInvalidTypes() {
         let base = sampleEventPayload()
         XCTAssertNotNil(ScarecrowAgendaState.decode(base))

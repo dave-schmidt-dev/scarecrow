@@ -465,3 +465,132 @@ extension ScarecrowMacTests {
         }
     }
 }
+
+/// Name resolution, refused edits and legacy snapshot IDs. A class of its own so the headless
+/// lane can select it; the older tests above extend `ScarecrowMacTests`.
+@MainActor
+final class ScarecrowMacAnnotationAndDecisionTests: XCTestCase {
+    private static let staleMessage = "annotation target is stale or inactive"
+    private static let firstID = "3F2504E0-4F89-11D3-9A0C-0305E82C3301"
+    private static let secondID = "3F2504E0-4F89-11D3-9A0C-0305E82C3302"
+
+    private func liveModel(_ bridge: FakeBridge) async -> ScarecrowLocalRecorderViewModel {
+        let model = ScarecrowLocalRecorderViewModel(
+            bridge: bridge, microphonePermission: FakeMicrophonePermission(granted: true))
+        bridge.emitConnection(.connected)
+        bridge.emit(.init(
+            name: "state", state: .recording, text: nil, source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil))
+        // Attaching to a live session schedules its own snapshot request; let it land so the
+        // tests below only see requests their own action caused.
+        await settle { bridge.commands.contains { $0.name == "annotations" } }
+        return model
+    }
+
+    private func settle(until condition: () -> Bool) async {
+        for _ in 0..<200 where !condition() { await Task.yield() }
+    }
+
+    private func snapshot(_ items: [ScarecrowBridgeAnnotation], revision: Int = 1) -> ScarecrowBridgeEvent {
+        .init(
+            name: "annotation_snapshot", state: nil, text: nil, source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil,
+            annotations: items, annotationRevision: revision)
+    }
+
+    private func name(_ id: String, _ text: String) -> ScarecrowBridgeAnnotation {
+        .init(id: id, command: "name", text: text, elapsed: 3, source: "mac")
+    }
+
+    private func applySnapshot(
+        _ items: [ScarecrowBridgeAnnotation], to model: ScarecrowLocalRecorderViewModel,
+        on bridge: FakeBridge, revision: Int = 1
+    ) async {
+        let requests = { bridge.commands.filter { $0.name == "annotations" }.count }
+        let before = requests()
+        model.refreshAnnotations()
+        await settle { requests() > before }
+        model.applyAnnotationSnapshot(snapshot(items, revision: revision))
+    }
+
+    func testARefusedUpdateShowsTheRecorderErrorAndRefreshes() async throws {
+        let bridge = FakeBridge()
+        let model = await liveModel(bridge)
+        await applySnapshot([name(Self.firstID, "Draft")], to: model, on: bridge)
+        let existing = try XCTUnwrap(model.savedAnnotations.first)
+        bridge.commandErrors["annotation_update"] = ScarecrowBridgeClientError.commandFailed(
+            Self.staleMessage, code: "stale")
+        bridge.commands.removeAll()
+
+        model.updateAnnotation(existing, text: "Edited")
+        await settle { bridge.commands.contains { $0.name == "annotations" } }
+
+        XCTAssertTrue(model.annotationNoticeIsError)
+        XCTAssertEqual(model.annotationNotice, Self.staleMessage)
+        XCTAssertTrue(bridge.commands.contains { $0.name == "annotations" },
+                      "A stale refusal must request an annotation snapshot")
+        XCTAssertEqual(model.savedAnnotations, [existing], "A refused edit changes nothing locally")
+    }
+
+    func testARefusedDeleteShowsTheRecorderErrorAndRefreshes() async throws {
+        let bridge = FakeBridge()
+        let model = await liveModel(bridge)
+        await applySnapshot([name(Self.firstID, "Draft")], to: model, on: bridge)
+        let existing = try XCTUnwrap(model.savedAnnotations.first)
+        bridge.commandErrors["annotation_delete"] = ScarecrowBridgeClientError.commandFailed(
+            Self.staleMessage, code: "stale")
+        bridge.commands.removeAll()
+
+        model.deleteAnnotation(existing)
+        await settle { bridge.commands.contains { $0.name == "annotations" } }
+
+        XCTAssertEqual(model.annotationNotice, Self.staleMessage)
+        XCTAssertTrue(bridge.commands.contains { $0.name == "annotations" })
+    }
+
+    func testAnOrdinaryUpdateFailureKeepsTheGenericNoticeAndDoesNotRefresh() async throws {
+        let bridge = FakeBridge()
+        let model = await liveModel(bridge)
+        await applySnapshot([name(Self.firstID, "Draft")], to: model, on: bridge)
+        let existing = try XCTUnwrap(model.savedAnnotations.first)
+        bridge.commandErrors["annotation_update"] = ScarecrowBridgeClientError.commandFailed("socket closed")
+        bridge.commands.removeAll()
+
+        model.updateAnnotation(existing, text: "Edited")
+        await settle { !model.isAnnotationMutationInFlight && model.annotationNotice != nil }
+
+        XCTAssertEqual(model.annotationNotice, "Couldn’t update name. Check the recorder and try Save again.")
+        XCTAssertFalse(bridge.commands.contains { $0.name == "annotations" })
+    }
+
+    func testDuplicateNamesResolveToTheLast() async throws {
+        let bridge = FakeBridge()
+        let model = await liveModel(bridge)
+        await applySnapshot([name(Self.firstID, "First"), name(Self.secondID, "Second")], to: model, on: bridge)
+
+        XCTAssertEqual(model.sessionName, "Second")
+        XCTAssertEqual(model.effectiveSessionName, "Second")
+
+        bridge.commands.removeAll()
+        model.createAnnotation(.name, text: "Renamed")
+        await settle { bridge.commands.contains { $0.name == "annotation_update" } }
+        let update = try XCTUnwrap(bridge.commands.first { $0.name == "annotation_update" })
+        XCTAssertEqual(update.payload["annotation_id"], Self.secondID,
+                       "Saving the Name edits the last Name, the one the recording is filed under")
+    }
+
+    func testALegacyHexAnnotationIDIsParsedAsAUUIDNotDropped() async throws {
+        let bridge = FakeBridge()
+        let model = await liveModel(bridge)
+        let hex = Self.firstID.replacingOccurrences(of: "-", with: "").lowercased()
+        await applySnapshot([
+            name(hex, "Legacy"),
+            .init(id: "not-a-uuid", command: "note", text: "dropped", elapsed: 4, source: "mac"),
+        ], to: model, on: bridge)
+
+        XCTAssertEqual(model.savedAnnotations.map(\.id), [UUID(uuidString: Self.firstID)])
+        XCTAssertEqual(model.savedAnnotations.first?.text, "Legacy")
+        XCTAssertNil(ScarecrowLocalRecorderViewModel.annotationID(from: String(hex.dropLast())))
+        XCTAssertNil(ScarecrowLocalRecorderViewModel.annotationID(from: String(repeating: "g", count: 32)))
+    }
+}

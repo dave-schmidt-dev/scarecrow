@@ -57,4 +57,39 @@ final class ScarecrowMacTypedRecordingNameTests: XCTestCase {
         XCTAssertEqual(ScarecrowMacTypedRecordingName.read(session: session), "CS540")
         XCTAssertNil(ScarecrowMacTypedRecordingName.read(session: root.appendingPathComponent("missing")))
     }
+
+    func testDuplicateOperationIDsAreSkippedAndTheLastNameWins() {
+        XCTAssertEqual(project([
+            #"{"type": "note", "tag": "NAME", "text": "One", "annotation_id": "a"}"#,
+            #"{"type": "note", "tag": "NAME", "text": "Two", "annotation_id": "b"}"#,
+            #"{"type": "annotation_update", "annotation_id": "a", "operation_id": "op", "text": "One edited"}"#,
+            #"{"type": "annotation_update", "annotation_id": "b", "operation_id": "op", "text": "Two edited"}"#,
+        ]), "Two")
+        XCTAssertEqual(project([
+            #"{"type": "note", "tag": "NAME", "text": "Draft", "annotation_id": "a"}"#,
+            #"{"type": "annotation_update", "annotation_id": "a", "operation_id": "op", "text": "Edited"}"#,
+            #"{"type": "annotation_update", "annotation_id": "a", "operation_id": "op", "text": "Replayed"}"#,
+        ]), "Edited")
+    }
+
+    /// Every case in `tests/fixtures/name_projection_cases.json` also runs through
+    /// `annotations.project_annotations` in `tests/test_name_projection_fixture.py`.
+    func testTheSharedNameProjectionFixtureMatchesPython() throws {
+        let url = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("tests/fixtures/name_projection_cases.json")
+        let cases = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [[String: Any]])
+        XCTAssertFalse(cases.isEmpty)
+        for fixture in cases {
+            let label = fixture["name"] as? String ?? "unnamed"
+            let events = try XCTUnwrap(fixture["events"] as? [[String: Any]], label)
+            var lines = Data()
+            for event in events {
+                lines.append(try JSONSerialization.data(withJSONObject: event))
+                lines.append(UInt8(ascii: "\n"))
+            }
+            XCTAssertEqual(
+                ScarecrowMacTypedRecordingName.project(lines), fixture["expected_name"] as? String, label)
+        }
+    }
 }

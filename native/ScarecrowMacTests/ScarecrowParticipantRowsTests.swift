@@ -132,6 +132,22 @@ final class ScarecrowParticipantRowsTests: XCTestCase {
         }
     }
 
+    /// Every case in `tests/fixtures/speakers_note_cases.json` also runs through
+    /// `parse_speakers_note` in `tests/test_diarizer_notes_and_paths.py`.
+    func testTheSharedSpeakersNoteFixtureMatchesPython() throws {
+        let url = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("tests/fixtures/speakers_note_cases.json")
+        let cases = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [[String: Any]])
+        XCTAssertFalse(cases.isEmpty)
+        for fixture in cases {
+            let label = fixture["name"] as? String ?? "unnamed"
+            let rows = Rows.parse(try XCTUnwrap(fixture["note"] as? String, label))
+            XCTAssertEqual(rows.filter { $0.side == .mic }.map(\.name), fixture["mic"] as? [String], label)
+            XCTAssertEqual(rows.filter { $0.side == .system }.map(\.name), fixture["sys"] as? [String], label)
+        }
+    }
+
     func testUnbalancedQuotesFallBackToWhitespaceSplitting() {
         // Python reads `"Ada` (the quote is kept); a row cannot hold a quote, so it is stripped.
         XCTAssertEqual(pairs(Rows.parse(#"sys:"Ada Quill"#)), ["Ada/system", "Quill/mic"])

@@ -22,6 +22,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 - New notes require a UUID. Repeating a note operation reports it as already applied, and editing a deleted note returns a stale error.
 - Report status uses one regeneration check, and speaker publication counts as complete only when its gate was saved.
 - Reconnecting the Mac app while an earlier connection is still starting no longer stops the new recorder or fails its pending requests.
+- The Mac app shows the latest Name note as the recording's Name, keeps notes saved with older ID formats, and refreshes notes when an edit is refused as stale. Recordings whose folder name does not start with a timestamp appear in the Library again.
 - Recording names are checked by one module, with a strict rule for new folders and a permissive rule for existing ones.
 - A Name typed before Start containing spaces or punctuation (for example "CB Ricki Call") no longer interrupts the recording on Start. The folder starts under its timestamp and takes the Name at Stop, as an in-recording Name does. One-word Names now follow the same path, so their recordings appear in the Library.
 

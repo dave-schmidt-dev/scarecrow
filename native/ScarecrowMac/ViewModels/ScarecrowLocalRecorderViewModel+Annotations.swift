@@ -46,7 +46,7 @@ extension ScarecrowLocalRecorderViewModel {
         guard runtimeState == .recording || runtimeState == .paused else { return false }
         let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !value.isEmpty || category.flagsMomentWhenEmpty else { return false }
-        if category == .name, let existing = savedAnnotations.first(where: { $0.command == "name" }) {
+        if category == .name, let existing = savedAnnotations.last(where: { $0.command == "name" }) {
             updateAnnotation(existing, text: text, onSuccess: onSuccess)
             return true
         }
@@ -169,7 +169,14 @@ extension ScarecrowLocalRecorderViewModel {
                 speakersMutationAwaitingReply = false
                 if requestEpoch == annotationEpoch {
                     annotationNoticeIsError = true
-                    annotationNotice = "Couldn’t update \(annotation.categoryTitle.lowercased()). Check the recorder and try Save again."
+                    if Self.isStaleRefusal(error) {
+                        // The recorder's durable list moved on, so its own error says why and
+                        // a snapshot is the only correct repair.
+                        annotationNotice = error.localizedDescription
+                        refreshAnnotations()
+                    } else {
+                        annotationNotice = "Couldn’t update \(annotation.categoryTitle.lowercased()). Check the recorder and try Save again."
+                    }
                     onFailure?()
                 }
                 record(error)
@@ -203,7 +210,12 @@ extension ScarecrowLocalRecorderViewModel {
             } catch {
                 speakersMutationAwaitingReply = false
                 annotationNoticeIsError = true
-                annotationNotice = "Couldn’t delete \(annotation.categoryTitle.lowercased()). Check the recorder and try Delete again."
+                if Self.isStaleRefusal(error) {
+                    annotationNotice = error.localizedDescription
+                    refreshAnnotations()
+                } else {
+                    annotationNotice = "Couldn’t delete \(annotation.categoryTitle.lowercased()). Check the recorder and try Delete again."
+                }
                 record(error)
             }
         }
@@ -462,14 +474,14 @@ extension ScarecrowLocalRecorderViewModel {
         appliedAnnotationRevision = revision
         let hadSavedName = savedAnnotations.contains { $0.command == "name" }
         savedAnnotations = annotations.compactMap { item in
-            // An id the client cannot parse cannot be targeted by a later
+            // An id the client cannot parse as a UUID cannot be targeted by a later
             // edit or delete, so it is dropped rather than shown as editable.
-            guard let id = UUID(uuidString: item.id) else { return nil }
+            guard let id = Self.annotationID(from: item.id) else { return nil }
             return ScarecrowMacSavedAnnotation(
                 id: id, command: item.command, text: item.text,
                 elapsed: item.elapsed, source: item.source)
         }
-        if let nameAnnotation = savedAnnotations.first(where: { $0.command == "name" }) {
+        if let nameAnnotation = savedAnnotations.last(where: { $0.command == "name" }) {
             sessionName = nameAnnotation.text
         } else if hadSavedName {
             // Another client deleted the Name; the header must not keep it.
@@ -478,8 +490,22 @@ extension ScarecrowLocalRecorderViewModel {
         purgeDuplicateAnnotationEvents()
     }
 
+    /// True when the recorder refused an edit because the note is stale or inactive.
+    static func isStaleRefusal(_ error: Error) -> Bool {
+        if case .commandFailed(_, code: "stale") = error as? ScarecrowBridgeClientError { return true }
+        return false
+    }
+
+    /// Parses a snapshot annotation id, keeping the `UUID` ID type.
+    ///
+    /// Recordings written before IDs were canonicalized can carry the UUID as bare 32 hex
+    /// digits. That spelling names the same note, so it is parsed rather than dropped.
+    static func annotationID(from value: String) -> UUID? {
+        ScarecrowMacTypedRecordingName.uuid(from: value)
+    }
+
     public var effectiveSessionName: String {
-        if let annotation = savedAnnotations.first(where: { $0.command == "name" }) {
+        if let annotation = savedAnnotations.last(where: { $0.command == "name" }) {
             let trimmed = annotation.text.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty { return trimmed }
         }

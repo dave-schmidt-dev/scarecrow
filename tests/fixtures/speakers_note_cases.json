@@ -1,0 +1,104 @@
+[
+  {
+    "name": "mic and sys",
+    "note": "mic:Dave sys:Mira,Jordan",
+    "mic": ["Dave"],
+    "sys": ["Mira", "Jordan"]
+  },
+  {
+    "name": "comma between prefixes",
+    "note": "mic:Dave,sys:Mira",
+    "mic": ["Dave"],
+    "sys": ["Mira"]
+  },
+  {
+    "name": "reversed order",
+    "note": "sys:Mira,mic:Dave",
+    "mic": ["Dave"],
+    "sys": ["Mira"]
+  },
+  {
+    "name": "quoted system name",
+    "note": "sys:\"Dr. Smith\",Jane",
+    "mic": [],
+    "sys": ["Dr. Smith", "Jane"]
+  },
+  {
+    "name": "quoted names on both sides",
+    "note": "mic:Dave sys:\"Dr. Smith\",\"Prof Lee\"",
+    "mic": ["Dave"],
+    "sys": ["Dr. Smith", "Prof Lee"]
+  },
+  {
+    "name": "comma glue with quotes",
+    "note": "mic:Dave,sys:\"Dr. Smith\"",
+    "mic": ["Dave"],
+    "sys": ["Dr. Smith"]
+  },
+  {
+    "name": "bare names comma separated",
+    "note": "Dave,Sarah,Mira",
+    "mic": ["Dave", "Sarah", "Mira"],
+    "sys": []
+  },
+  {
+    "name": "bare names space separated",
+    "note": "Dave Sarah Mira",
+    "mic": ["Dave", "Sarah", "Mira"],
+    "sys": []
+  },
+  {
+    "name": "bare names with and",
+    "note": "Jordan and Dan",
+    "mic": ["Jordan", "Dan"],
+    "sys": []
+  },
+  {
+    "name": "bare names with ampersand",
+    "note": "Jordan & Dan",
+    "mic": ["Jordan", "Dan"],
+    "sys": []
+  },
+  {
+    "name": "bare quoted multiword name",
+    "note": "\"Dr. Smith\",Sarah",
+    "mic": ["Dr. Smith", "Sarah"],
+    "sys": []
+  },
+  {
+    "name": "case insensitive prefixes",
+    "note": "MIC:Ada SYS:Bo",
+    "mic": ["Ada"],
+    "sys": ["Bo"]
+  },
+  {
+    "name": "trailing comma is dropped",
+    "note": "sys:Mira,Jordan,",
+    "mic": [],
+    "sys": ["Mira", "Jordan"]
+  },
+  {
+    "name": "hash is literal",
+    "note": "sys:C#Dev",
+    "mic": [],
+    "sys": ["C#Dev"]
+  },
+  {
+    "name": "repeated group last wins",
+    "note": "mic:Ada mic:Bo",
+    "mic": ["Bo"],
+    "sys": []
+  },
+  {
+    "name": "empty note",
+    "note": "",
+    "mic": [],
+    "sys": []
+  },
+  {
+    "name": "whitespace only",
+    "note": "   ",
+    "mic": [],
+    "sys": []
+  }
+]

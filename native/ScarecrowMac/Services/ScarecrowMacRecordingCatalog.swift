@@ -376,7 +376,10 @@ public struct ScarecrowMacRecordingCatalog: Sendable {
         metadata: ScarecrowMacRecordingMetadata?
     ) -> ScarecrowMacRecordingRow? {
         let name = directory.lastPathComponent
-        guard !name.hasSuffix("_phone"), let recordedAt = timestamp(from: name) else { return nil }
+        guard !name.hasSuffix("_phone") else { return nil }
+        // Readers stay permissive: a folder without a timestamp prefix is still a
+        // recording, dated by when the directory was created.
+        let recordedAt = timestamp(from: name) ?? directoryDate(directory)
         let activeURL = directory.appendingPathComponent(".active")
         let active = pathExists(activeURL)
         guard active || isRegularFile(directory.appendingPathComponent("transcript.jsonl")) else { return nil }
@@ -593,6 +596,13 @@ public struct ScarecrowMacRecordingCatalog: Sendable {
               let generation = payload["generation"] as? [String: Any],
               generation["output_budget"] is NSNumber else { return false }
         return true
+    }
+
+    /// Creation date of a directory whose name carries no timestamp, falling back to its
+    /// modification date and finally the distant past so it still sorts deterministically.
+    private func directoryDate(_ directory: URL) -> Date {
+        let values = try? directory.resourceValues(forKeys: [.creationDateKey, .contentModificationDateKey])
+        return values?.creationDate ?? values?.contentModificationDate ?? .distantPast
     }
 
     private func timestamp(from name: String) -> Date? {

@@ -516,3 +516,52 @@ def test_multiline_annotation_editor_draws_a_field_boundary() -> None:
 
     assert ".fill(Color.scarecrowSurface)" in editor
     assert ".strokeBorder(Color.scarecrowControlBorder)" in editor
+
+
+def test_annotation_names_resolve_to_the_last_and_stale_refusals_refresh() -> None:
+    """Duplicate Names and recorder refusals follow the durable projection."""
+    model = (
+        Path(__file__).resolve().parents[1]
+        / "native/ScarecrowMac/ViewModels"
+        / "ScarecrowLocalRecorderViewModel+Annotations.swift"
+    ).read_text()
+
+    # The Name is single-valued on the last saved Name wherever it is read:
+    # the create route, the snapshot projection and the Capture header.
+    pinned = 'savedAnnotations.last(where: { $0.command == "name" })'
+    assert model.count(pinned) == 3
+
+    # A stale refusal is the recorder saying its durable list moved on, so the
+    # recorder's own error is shown and the only repair is a snapshot request.
+    update = model[
+        model.index("    public func updateAnnotation(") : model.index(
+            "    /// Appends a delete event"
+        )
+    ]
+    refusal = update[update.index("} catch {") :]
+    assert "Self.isStaleRefusal(error)" in refusal
+    assert "annotationNotice = error.localizedDescription" in refusal
+    assert "refreshAnnotations()" in refusal
+    delete = model[
+        model.index("    public func deleteAnnotation(") : model.index(
+            "    /// Changes the meeting type"
+        )
+    ]
+    refusal = delete[delete.index("} catch {") :]
+    assert "Self.isStaleRefusal(error)" in refusal
+    assert "annotationNotice = error.localizedDescription" in refusal
+    assert "refreshAnnotations()" in refusal
+
+    # The ID stays a UUID, but the legacy 32-hex spelling names the same note
+    # instead of dropping it from the snapshot projection.
+    snapshot = model[
+        model.index("    func applyAnnotationSnapshot(") : model.index(
+            "    public var effectiveSessionName"
+        )
+    ]
+    guard_id = "guard let id = Self.annotationID(from: item.id) else { return nil }"
+    assert guard_id in snapshot
+    assert "static func annotationID(from value: String) -> UUID?" in model
+    assert model.index("annotationID(from value: String)") < model.index(
+        "public var effectiveSessionName"
+    )

@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
+
+import pytest
 
 from scarecrow.diarizer import (
     SpeakersInfo,
@@ -16,6 +19,25 @@ from scarecrow.diarizer import (
     format_speakers_confirmation,
     parse_speakers_note,
 )
+
+# ---------------------------------------------------------------------------
+# Shared SPEAKERS-note fixture (also parsed by ScarecrowParticipantRowsTests)
+# ---------------------------------------------------------------------------
+
+SPEAKERS_NOTE_FIXTURE = json.loads(
+    (Path(__file__).parent / "fixtures" / "speakers_note_cases.json").read_text(
+        encoding="utf-8"
+    )
+)
+
+
+@pytest.mark.parametrize("case", SPEAKERS_NOTE_FIXTURE, ids=lambda case: case["name"])
+def test_speakers_note_fixture_parses_like_the_mac_editor(case) -> None:
+    """Every shared note case yields the same names on both sides of the bridge."""
+    info = parse_speakers_note(case["note"])
+    assert info.mic_speakers == case["mic"]
+    assert info.sys_speakers == case["sys"]
+
 
 # ---------------------------------------------------------------------------
 # parse_speakers_note
