@@ -35,7 +35,7 @@ final class ScarecrowParticipantsStagingTests: XCTestCase {
     }
 
     private func report(_ state: ScarecrowBridgeRuntimeState, on bridge: FakeBridge) {
-        bridge.emit(.init(name: "meter", state: state, text: nil, source: nil,
+        bridge.emit(.init(name: "state", state: state, text: nil, source: nil,
                           micLevel: 0.1, systemLevel: 0.1, elapsed: 1, decision: nil))
     }
 
@@ -247,9 +247,9 @@ final class ScarecrowParticipantsStagingTests: XCTestCase {
         XCTAssertNil(model.recordingMeetingType, "Recovered processing never inherits a future preference")
         XCTAssertFalse(model.canStageMeetingType)
 
-        model.runtimeState = .recording
+        report(.recording, on: bridge)
         model.stagedMeetingType = .classSession
-        model.applyRuntimeState(.stopped)
+        report(.stopped, on: bridge)
         XCTAssertNil(model.stagedMeetingType, "A completed recording clears its per-recording choice")
         XCTAssertEqual(model.defaultMeetingType, .work, "The saved default survives session cleanup")
     }
@@ -332,9 +332,9 @@ final class ScarecrowParticipantsStagingTests: XCTestCase {
         model.applyRuntimeState(.idle)
         XCTAssertEqual(model.stagedParticipants, roster, "Staging between sessions is not a session boundary")
 
+        report(.recording, on: bridge)
         model.stagedParticipants = roster
-        model.runtimeState = .recording
-        model.applyRuntimeState(.stopped)
+        report(.stopped, on: bridge)
         XCTAssertNil(model.stagedParticipants, "A leftover list never leaks into the next session")
     }
 

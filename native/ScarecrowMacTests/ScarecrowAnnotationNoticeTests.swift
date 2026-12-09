@@ -12,7 +12,7 @@ final class ScarecrowAnnotationNoticeTests: XCTestCase {
         model.annotationNoticeClearDelay = clearDelay
         bridge.emitConnection(.connected)
         bridge.emit(.init(
-            name: "meter", state: .recording, text: nil, source: nil,
+            name: "state", state: .recording, text: nil, source: nil,
             micLevel: 0.4, systemLevel: 0.7, elapsed: 12, decision: nil, wordCount: 1))
         return model
     }

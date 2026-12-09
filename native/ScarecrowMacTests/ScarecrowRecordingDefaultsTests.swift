@@ -238,7 +238,7 @@ final class ScarecrowRecordingDefaultsRetryTests: XCTestCase {
             startAttempts += 1
             if startAttempts > 1 {
                 bridge.emit(.init(
-                    name: "meter", state: .recording, text: nil, source: nil,
+                    name: "state", state: .recording, text: nil, source: nil,
                     micLevel: 0.1, systemLevel: 0.1, elapsed: 1, decision: nil))
             }
         }
@@ -263,7 +263,7 @@ final class ScarecrowRecordingDefaultsRetryTests: XCTestCase {
             "Saved Mic names travel in Start and never become the Participants note")
 
         bridge.emit(.init(
-            name: "meter", state: .stopped, text: nil, source: nil,
+            name: "state", state: .stopped, text: nil, source: nil,
             micLevel: 0.1, systemLevel: 0.1, elapsed: 1, decision: nil))
         model.stageParticipants(#"mic:"Manual Choice" sys:"Room Guest""#)
         model.start()
@@ -292,7 +292,7 @@ final class ScarecrowRecordingDefaultsRetryTests: XCTestCase {
         bridge.emitConnection(.connected)
         bridge.beforeCommandReturns = { command in
             if command == "start" {
-                bridge.emit(.init(name: "meter", state: .recording, text: nil, source: nil,
+                bridge.emit(.init(name: "state", state: .recording, text: nil, source: nil,
                                   micLevel: 0.1, systemLevel: 0.1, elapsed: 1, decision: nil))
             }
         }
@@ -320,7 +320,7 @@ final class ScarecrowRecordingDefaultsRetryTests: XCTestCase {
         bridge.emitConnection(.connected)
         bridge.beforeCommandReturns = { command in
             if command == "start" {
-                bridge.emit(.init(name: "meter", state: .recording, text: nil, source: nil,
+                bridge.emit(.init(name: "state", state: .recording, text: nil, source: nil,
                                   micLevel: 0.1, systemLevel: 0.1, elapsed: 1, decision: nil))
             }
         }
@@ -354,7 +354,7 @@ final class ScarecrowRecordingDefaultsRetryTests: XCTestCase {
         bridge.beforeCommandReturns = { command in
             if command == "start" {
                 bridge.emit(.init(
-                    name: "meter", state: .recording, text: nil, source: nil,
+                    name: "state", state: .recording, text: nil, source: nil,
                     micLevel: 0.1, systemLevel: 0.1, elapsed: 1, decision: nil))
             }
         }
@@ -382,7 +382,7 @@ final class ScarecrowRecordingDefaultsRetryTests: XCTestCase {
         bridge.beforeCommandReturns = { command in
             if command == "start" {
                 bridge.emit(.init(
-                    name: "meter", state: .recording, text: nil, source: nil,
+                    name: "state", state: .recording, text: nil, source: nil,
                     micLevel: 0.1, systemLevel: 0.1, elapsed: 1, decision: nil))
             }
         }

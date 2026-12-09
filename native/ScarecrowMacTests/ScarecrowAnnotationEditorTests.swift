@@ -47,7 +47,7 @@ final class ScarecrowAnnotationEditorTests: XCTestCase {
         model.stagePrecallAnnotation(.context, text: "Discuss the agenda.")
         model.stageParticipants("mic: Host\nsys: Guest")
         bridge.beforeCommandReturns = { name in
-            if name == "start" { model.applyRuntimeState(.recording) }
+            if name == "start" { self.emitState(.recording, on: bridge) }
         }
         model.start()
         await waitForPrecall { model.savedAnnotations.count == 2 }
@@ -55,11 +55,11 @@ final class ScarecrowAnnotationEditorTests: XCTestCase {
         XCTAssertEqual(bridge.commands.filter { $0.name == "context" }.map { $0.payload["text"] }, ["Discuss the agenda."])
         XCTAssertEqual(bridge.commands.filter { $0.name == "speaker" }.count, 1)
         XCTAssertNil(model.stagedContext)
-        model.applyRuntimeState(.paused)
-        model.applyRuntimeState(.recording)
+        self.emitState(.paused, on: bridge)
+        self.emitState(.recording, on: bridge)
         await waitForPrecall { !model.isAnnotationMutationInFlight }
         XCTAssertEqual(bridge.commands.filter { $0.name == "context" }.count, 1)
-        model.applyRuntimeState(.stopped)
+        self.emitState(.stopped, on: bridge)
         XCTAssertEqual(model.sessionName, "")
         XCTAssertNil(model.stagedContext)
         XCTAssertNil(model.stagedParticipants)
@@ -69,7 +69,7 @@ final class ScarecrowAnnotationEditorTests: XCTestCase {
         XCTAssertNil(bridge.commands.first { $0.name == "start" }?.payload["session_name"])
         XCTAssertFalse(bridge.commands.contains { $0.name == "context" || $0.name == "speaker" })
 
-        model.applyRuntimeState(.stopped)
+        self.emitState(.stopped, on: bridge)
         model.stagePrecallAnnotation(.name, text: "Unstarted call")
         model.stagePrecallAnnotation(.context, text: "Unstarted context")
         let relaunched = precallModel(FakeBridge())
@@ -117,6 +117,12 @@ final class ScarecrowAnnotationEditorTests: XCTestCase {
         model.createAnnotation(.context, text: "Revised agenda.")
         await waitForPrecall { model.stagedContext == nil }
         XCTAssertTrue(model.savedAnnotations.contains { $0.command == "context" && $0.text == "Revised agenda." })
+    }
+
+    /// A runtime state arrives as the recorder's `state` event, the only frame that carries one.
+    private func emitState(_ state: ScarecrowBridgeRuntimeState, on bridge: FakeBridge) {
+        bridge.emit(.init(name: "state", state: state, text: nil, source: nil, micLevel: nil,
+                          systemLevel: nil, elapsed: nil, decision: nil))
     }
 
     private func precallModel(_ bridge: FakeBridge) -> ScarecrowLocalRecorderViewModel {
