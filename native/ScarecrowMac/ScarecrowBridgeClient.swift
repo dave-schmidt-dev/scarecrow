@@ -228,7 +228,13 @@ public final class ScarecrowBridgeClient: ScarecrowBridgeServing, ScarecrowCompo
     private var transport: (any ScarecrowBridgeTransport)?
     private var supervisionTask: Task<Void, Never>?
     private var pendingReap: Task<Void, Never>?
+    /// Cancelled supervisors that have not yet returned. The next `connect()`
+    /// waits for them, bounded by `retirementTimeout`, before launching.
+    private var retiringSupervisions: [UUID: Task<Void, Never>] = [:]
+    private let retirementTimeout: TimeInterval
     private var generation = 0
+    /// Longest `connect()` waits for a retiring supervisor and pending reap.
+    public static let defaultRetirementTimeout: TimeInterval = 3
 
     public init(
         socketPath: String,
@@ -240,6 +246,7 @@ public final class ScarecrowBridgeClient: ScarecrowBridgeServing, ScarecrowCompo
         socketConnectTimeout: TimeInterval = ScarecrowBridgeClient.defaultSocketConnectTimeout,
         acknowledgementTimeout: TimeInterval = 2,
         responseTimeout: TimeInterval = 2,
+        retirementTimeout: TimeInterval = ScarecrowBridgeClient.defaultRetirementTimeout,
         ownerToken: String = UUID().uuidString,
         dependencies: ScarecrowBridgeLifecycleDependencies? = nil
     ) {
@@ -253,6 +260,7 @@ public final class ScarecrowBridgeClient: ScarecrowBridgeServing, ScarecrowCompo
         self.socketConnectTimeout = max(0.01, socketConnectTimeout)
         self.acknowledgementTimeout = max(0.01, acknowledgementTimeout)
         self.responseTimeout = max(0.01, responseTimeout)
+        self.retirementTimeout = max(0.01, retirementTimeout)
         self.dependencies = dependencies ?? .live
     }
 
@@ -266,8 +274,8 @@ public final class ScarecrowBridgeClient: ScarecrowBridgeServing, ScarecrowCompo
         let connectionGeneration = generation
         supervisionTask = Task { [weak self] in
             guard let self else { return }
-            await self.pendingReap?.value
-            self.pendingReap = nil
+            await self.awaitRetirement()
+            guard self.generation == connectionGeneration, !Task.isCancelled else { return }
             await self.supervise(generation: connectionGeneration)
             if self.generation == connectionGeneration { self.supervisionTask = nil }
         }
@@ -279,7 +287,15 @@ public final class ScarecrowBridgeClient: ScarecrowBridgeServing, ScarecrowCompo
         documentNegotiation = nil
         negotiatedCapabilities = []
         generation += 1
-        supervisionTask?.cancel()
+        if let retiring = supervisionTask {
+            retiring.cancel()
+            let id = UUID()
+            retiringSupervisions[id] = retiring
+            Task { [weak self] in
+                await retiring.value
+                self?.retiringSupervisions[id] = nil
+            }
+        }
         supervisionTask = nil
         transport?.close()
         transport = nil
@@ -288,10 +304,34 @@ public final class ScarecrowBridgeClient: ScarecrowBridgeServing, ScarecrowCompo
         if let child = process {
             process = nil
             let sleep = dependencies.sleep
-            pendingReap = Task { await Self.reap(child, sleep: sleep) }
+            let earlier = pendingReap
+            pendingReap = Task {
+                await earlier?.value
+                await Self.reap(child, sleep: sleep)
+            }
         }
         publishConnectionState(.disconnected)
         componentTransport.publish(.disconnected)
+    }
+
+    /// Waits for retiring supervisors and the pending reap, at most
+    /// `retirementTimeout`; a late predecessor is harmless (generation-gated).
+    private func awaitRetirement() async {
+        var tasks = Array(retiringSupervisions.values)
+        if let reap = pendingReap { tasks.append(reap) }
+        guard !tasks.isEmpty else { return }
+        let limit = retirementTimeout
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let gate = ScarecrowBridgeRetirementGate(continuation)
+            Task { @MainActor in
+                for task in tasks { await task.value }
+                gate.open()
+            }
+            Task { @MainActor in
+                try? await Task.sleep(for: .seconds(limit))
+                gate.open()
+            }
+        }
     }
 
     public func reconfigure(recordingsDirectory: URL) async {
@@ -449,15 +489,23 @@ public final class ScarecrowBridgeClient: ScarecrowBridgeServing, ScarecrowCompo
             let startedAt = dependencies.now()
             publishConnectionState(attempt == 0 ? .connecting : .restarting(attempt: attempt, maximum: maximumRestarts))
             componentTransport.publish(attempt == 0 ? .connecting : .restarting(attempt: attempt, maximum: maximumRestarts))
+            // Local handle: a stale generation reaps its own child and never
+            // touches the shared `process`, which may now belong to a successor.
+            var launched: (any ScarecrowBridgeOwnedChild)?
             do {
                 let child = try launchChild(startedAt: startedAt)
+                launched = child
                 process = child
                 let (connectedTransport, acknowledgement) = try await openOwnedSocket(child: child, startedAt: startedAt)
+                guard generation == expectedGeneration, !Task.isCancelled else {
+                    connectedTransport.close()
+                    await Self.reap(child, sleep: dependencies.sleep)
+                    return
+                }
                 transport = connectedTransport
                 guard child.isRunning else {
                     throw lifecycle(.acknowledgement, .childExitedBeforeAcknowledgement, child: child, startedAt: startedAt)
                 }
-                guard generation == expectedGeneration, !Task.isCancelled else { return }
                 documentNegotiation = ScarecrowBridgeFrameParser.documentNegotiation(from: acknowledgement)
                 let capabilities = ScarecrowBridgeFrameParser.capabilities(fromHelloAcknowledgement: acknowledgement)
                 documentCapability = capabilities.contains("recording_documents")
@@ -474,6 +522,10 @@ public final class ScarecrowBridgeClient: ScarecrowBridgeServing, ScarecrowCompo
                     capabilities: ScarecrowBridgeFrameParser.capabilities(fromHelloAcknowledgement: acknowledgement)))
                 try await monitorConnection(connectedTransport, child: child, startedAt: startedAt)
             } catch {
+                guard generation == expectedGeneration, !Task.isCancelled else {
+                    if let child = launched { await Self.reap(child, sleep: dependencies.sleep) }
+                    return
+                }
                 componentTransport.reset()
                 responseAwaiter.failAll(ScarecrowBridgeClientError.unavailable(
                     "Local recorder disconnected before confirming the action."))
@@ -730,5 +782,19 @@ public final class ScarecrowBridgeClient: ScarecrowBridgeServing, ScarecrowCompo
         for _ in 0..<20 where child.isRunning { await sleep(0.025) }
         if child.isRunning { child.forceKill() }
         for _ in 0..<20 where child.isRunning { await sleep(0.025) }
+    }
+}
+
+/// One-shot gate that resumes a continuation exactly once, from whichever of
+/// the retirement waiters or the timeout reaches it first.
+@MainActor
+private final class ScarecrowBridgeRetirementGate {
+    private var continuation: CheckedContinuation<Void, Never>?
+
+    init(_ continuation: CheckedContinuation<Void, Never>) { self.continuation = continuation }
+
+    func open() {
+        continuation?.resume()
+        continuation = nil
     }
 }

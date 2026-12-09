@@ -334,4 +334,149 @@ extension ScarecrowBridgeClientTests {
         XCTAssertTrue(rig.children.allSatisfy { !$0.isRunning })
         XCTAssertTrue(rig.transports.allSatisfy(\.isClosed))
     }
+
+    @MainActor
+    func testReconfigureDuringSuspendedStartLeavesNewChildAliveAndRequestUnfailed() async throws {
+        let rig = HeldBridgeRig()
+        let client = rig.makeClient(retirementTimeout: 0.05)
+        await client.connect()
+        await rig.waitUntil { rig.hung.isReading }
+
+        await client.reconfigure(recordingsDirectory: URL(fileURLWithPath: "/private/test/recordings"))
+        await rig.waitUntil { client.connectionState == .connected }
+        XCTAssertEqual(client.connectionState, .connected)
+        let pending = Task { @MainActor in try await client.send(command: "stop") }
+        await rig.waitUntil { rig.live.commandRequestID != nil }
+
+        rig.hung.release()
+        await rig.waitUntil { rig.hung.isClosed }
+        try? await Task.sleep(for: .milliseconds(50))
+
+        let requestID = try XCTUnwrap(rig.live.commandRequestID)
+        rig.live.push(Data(#"{"protocol":"scarecrow.native.bridge","version":1,"type":"response","request_id":"\#(requestID)","ok":true,"state":"stopped","payload":{}}"#.utf8))
+        try await pending.value
+
+        XCTAssertEqual(rig.launchCount, 2)
+        XCTAssertGreaterThanOrEqual(rig.children[0].terminateCount, 1, "retired child is reaped")
+        XCTAssertFalse(rig.children[0].isRunning)
+        XCTAssertEqual(rig.children[1].terminateCount, 0, "the stale supervisor must not reap its replacement")
+        XCTAssertTrue(rig.children[1].isRunning)
+        XCTAssertFalse(rig.live.isClosed)
+        XCTAssertEqual(client.connectionState, .connected)
+        client.disconnect()
+    }
+
+    @MainActor
+    func testHungRetiringSupervisorDoesNotBlockConnectBeyondBound() async {
+        XCTAssertEqual(ScarecrowBridgeClient.defaultRetirementTimeout, 3)
+        let rig = HeldBridgeRig()
+        let client = rig.makeClient(retirementTimeout: 0.2)
+        await client.connect()
+        await rig.waitUntil { rig.hung.isReading }
+
+        let began = Date()
+        await client.reconfigure(recordingsDirectory: URL(fileURLWithPath: "/private/test/recordings"))
+        await rig.waitUntil { client.connectionState == .connected }
+
+        XCTAssertEqual(client.connectionState, .connected, "a hung predecessor must not block the restart")
+        XCTAssertLessThan(Date().timeIntervalSince(began), 2)
+        XCTAssertEqual(rig.launchCount, 2)
+        rig.hung.release()
+        client.disconnect()
+    }
+}
+
+/// Transport whose reads suspend until a frame is pushed, released or closed,
+/// so a test can hold a supervisor at an exact suspension point.
+@MainActor
+final class BridgeHeldTransport: ScarecrowBridgeTransport {
+    private var frames: [Data]
+    private var waiter: CheckedContinuation<Data?, Never>?
+    private(set) var isClosed = false
+    private(set) var commandRequestID: String?
+
+    init(frames: [Data] = []) { self.frames = frames }
+
+    var isReading: Bool { waiter != nil }
+
+    func write(_ data: Data) throws {
+        guard !isClosed else { throw ScarecrowBridgeClientError.invalidFrame }
+        if let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           object["type"] as? String == "command" {
+            commandRequestID = object["request_id"] as? String
+        }
+    }
+
+    func push(_ data: Data) {
+        if let waiter {
+            self.waiter = nil
+            waiter.resume(returning: data)
+        } else {
+            frames.append(data)
+        }
+    }
+
+    /// Ends a suspended read as an expired deadline.
+    func release() {
+        waiter?.resume(returning: nil)
+        waiter = nil
+    }
+
+    func readFrame(timeout: TimeInterval) async throws -> Data? {
+        guard !isClosed else { throw ScarecrowBridgeClientError.invalidFrame }
+        if !frames.isEmpty { return frames.removeFirst() }
+        return await withCheckedContinuation { waiter = $0 }
+    }
+
+    func close() {
+        isClosed = true
+        release()
+    }
+}
+
+@MainActor
+final class HeldBridgeRig {
+    let clock = BridgeTestClock()
+    let children = [BridgeTestChild(), BridgeTestChild()]
+    let hung = BridgeHeldTransport()
+    let live = BridgeHeldTransport(frames: [BridgeLifecycleRig.ack])
+    private(set) var launchCount = 0
+    private var nextTransport = 0
+
+    func makeClient(retirementTimeout: TimeInterval) -> ScarecrowBridgeClient {
+        let transports = [hung, live]
+        return ScarecrowBridgeClient(
+            socketPath: "/private/test/bridge.sock",
+            bridgeCommand: ["/repository/native_bridge_launch.sh"],
+            environment: [:],
+            maximumRestarts: 0,
+            heartbeatInterval: 100,
+            heartbeatTimeout: 1_000,
+            socketConnectTimeout: 5,
+            acknowledgementTimeout: 5,
+            responseTimeout: 5,
+            retirementTimeout: retirementTimeout,
+            ownerToken: BridgeLifecycleRig.ownerToken,
+            dependencies: .init(
+                isExecutable: { _ in true },
+                endpointExists: { _ in true },
+                launch: { _, _, _, _ in
+                    self.launchCount += 1
+                    return self.children[self.launchCount - 1]
+                },
+                connect: { _ in
+                    guard self.nextTransport < transports.count else { return nil }
+                    defer { self.nextTransport += 1 }
+                    return transports[self.nextTransport]
+                },
+                sleep: { interval in self.clock.advance(interval) },
+                now: { self.clock.value }))
+    }
+
+    func waitUntil(timeout: TimeInterval = 3, _ condition: () -> Bool) async {
+        let deadline = Date().addingTimeInterval(timeout)
+        while !condition(), Date() < deadline {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+    }
 }
