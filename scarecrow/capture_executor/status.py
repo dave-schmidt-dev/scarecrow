@@ -48,7 +48,9 @@ class StatusMixin:
         """Project history and keep pending filename aligned with active Names."""
         active = active_annotations(self._annotation_history)
         names = [note.get("text") for note in active if note.get("tag") == "NAME"]
-        pending_name = names[-1] if names else None
+        pending_name = (
+            names[-1] if names else getattr(self, "_start_session_title", None)
+        )
         setter = getattr(session, "set_pending_name", None)
         if callable(setter):
             setter(pending_name)

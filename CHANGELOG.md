@@ -5,6 +5,10 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 
 ## [Unreleased]
 
+### Fixed
+
+- A Name typed before Start containing spaces or punctuation (for example "CB Ricki Call") no longer interrupts the recording on Start. The folder starts under its timestamp and takes the Name at Stop, as an in-recording Name does.
+
 ### Changed
 
 - Default post-call summaries now use local Qwen4-35B-A3B Q8_0, with all three shards validated and hashed as one selected asset. Qwen4 runs in an authenticated loopback llama-server 1.1.1+ owned by Scarecrow. Explicit legacy GGUF selections keep their prior runtime and sampling settings; live summaries retain the benchmark-selected Gemma 4 12B.
