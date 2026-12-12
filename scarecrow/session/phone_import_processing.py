@@ -11,10 +11,12 @@ import hashlib
 import json
 import re
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 from scarecrow.atomic_io import atomic_write_bytes, fsync_directory
+from scarecrow.phone_import_verification import PhoneImportIndexSnapshot
 from scarecrow.recording_document import RecordingDocumentError
 from scarecrow.recording_document_io import _read_file_safe, verify_import_provenance
 from scarecrow.recording_document_store import RecordingDocumentStore
@@ -98,12 +100,18 @@ def validate_phone_admission(
     intent_id: str | None = None,
     intent_digest: str | None = None,
     verification_cache=None,
+    phone_index_snapshot: PhoneImportIndexSnapshot | None = None,
 ) -> dict[str, Any]:
     """Verify the durable import, pair binding and receipt before processing."""
     store = RecordingDocumentStore(root)
     try:
         directory = store.validate_address(directory_name)
-        verify_import_provenance(root, directory, verification_cache)
+        verify_import_provenance(
+            root,
+            directory,
+            verification_cache,
+            phone_index_snapshot=phone_index_snapshot,
+        )
         receipt_bytes = _read_file_safe(directory / "phone_import.json", 1024**2)
         receipt = json.loads(receipt_bytes)
         if not isinstance(receipt, dict) or receipt.get("status") != "imported":
@@ -158,18 +166,48 @@ def persist_admission_state(
     *,
     state: str,
     defer_reason: str | None = None,
+    before_write: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
+    """Persist a state transition, skipping an already-current value."""
     if defer_reason is not None and defer_reason not in _DEFER_REASONS:
         raise ValueError("phone_import_defer_reason_invalid")
+    current = load_admission(directory)
+    if current is not None:
+        if current.get("pair_id") != admission.get("pair_id"):
+            raise ValueError("phone_import_pair_rebind_forbidden")
+        for field in (
+            "v",
+            "pair_id",
+            "session_id",
+            "manifest_digest",
+            "receipt_sha256",
+            "directory",
+            "intent_id",
+            "intent_digest",
+        ):
+            if current.get(field) != admission.get(field):
+                raise ValueError("phone_import_admission_identity_changed")
+        if (
+            current.get("state") == state
+            and current.get("defer_reason") == defer_reason
+        ):
+            return current
+        base = current
+    else:
+        base = admission
     updated = {
-        **admission,
+        **base,
         "state": state,
         "defer_reason": defer_reason,
         "updated_at": time.time(),
     }
-    current = load_admission(directory)
-    if current is not None and current.get("pair_id") != admission.get("pair_id"):
-        raise ValueError("phone_import_pair_rebind_forbidden")
+    if before_write is not None:
+        before_write()
+    latest = load_admission(directory)
+    if latest != current:
+        if latest is not None and latest.get("pair_id") != admission.get("pair_id"):
+            raise ValueError("phone_import_pair_rebind_forbidden")
+        raise ValueError("phone_import_admission_changed")
     _write_json(directory / ADMISSION_FILENAME, updated)
     fsync_directory(directory)
     return updated
@@ -228,22 +266,27 @@ def phone_import_status(
     intent_id: str,
     intent_digest: str,
 ) -> dict[str, Any]:
+    snapshot = PhoneImportIndexSnapshot.read(runtime.document_store.recordings_root)
     evidence = validate_phone_admission(
         runtime.document_store.recordings_root,
         directory_name=directory,
         intent_id=intent_id,
         intent_digest=intent_digest,
+        verification_cache=runtime.document_store._import_cache,
+        phone_index_snapshot=snapshot,
     )
     admission = evidence["admission"]
     marker = read_active_marker(evidence["directory"])
     if marker is not None and marker.get("origin") not in {ORIGIN, "audio-file-import"}:
         marker = None
-    return _status_payload(
+    payload = _status_payload(
         directory_name=directory,
         admission=admission,
         marker=marker,
         completed=admission_complete(evidence["directory"], admission),
     )
+    snapshot.assert_current(runtime.document_store._import_cache)
+    return payload
 
 
 def admit_phone_import(
@@ -253,26 +296,52 @@ def admit_phone_import(
     pair_id: str,
     intent_id: str,
     intent_digest: str,
-    resume: bool = True,
+    resume: bool = False,
+    verification_cache=None,
+    phone_index_snapshot: PhoneImportIndexSnapshot | None = None,
 ) -> dict[str, Any]:
     """Admit or resume one bound phone import on the shared processor."""
+    owns_snapshot = phone_index_snapshot is None
+    if verification_cache is None:
+        verification_cache = runtime.document_store._import_cache
+    if phone_index_snapshot is None:
+        phone_index_snapshot = PhoneImportIndexSnapshot.read(
+            runtime.document_store.recordings_root
+        )
     evidence = validate_phone_admission(
         runtime.document_store.recordings_root,
         directory_name=directory,
         pair_id=pair_id,
         intent_id=intent_id,
         intent_digest=intent_digest,
+        verification_cache=verification_cache,
+        phone_index_snapshot=phone_index_snapshot,
     )
     admission = evidence["admission"]
     session_dir = evidence["directory"]
+
+    def verify_index_before_effect() -> None:
+        phone_index_snapshot.assert_current(verification_cache)
+
+    def verify_direct_return() -> None:
+        if owns_snapshot:
+            phone_index_snapshot.assert_current(verification_cache)
+
     if admission_complete(session_dir, admission):
-        admission = persist_admission_state(session_dir, admission, state="completed")
-        return _status_payload(
+        admission = persist_admission_state(
+            session_dir,
+            admission,
+            state="completed",
+            before_write=verify_index_before_effect,
+        )
+        payload = _status_payload(
             directory_name=directory,
             admission=admission,
             marker=None,
             completed=True,
         )
+        verify_direct_return()
+        return payload
 
     completion_proof_pending_release = (
         _phone_completion_matches(session_dir, admission)
@@ -285,13 +354,16 @@ def admit_phone_import(
             admission,
             state="deferred",
             defer_reason="model_unavailable",
+            before_write=verify_index_before_effect,
         )
-        return _status_payload(
+        payload = _status_payload(
             directory_name=directory,
             admission=admission,
             marker=read_active_marker(session_dir),
             completed=False,
         )
+        verify_direct_return()
+        return payload
 
     from scarecrow.capture_executor.imported_postprocessing import (
         mark_import_for_processing,
@@ -300,6 +372,7 @@ def admit_phone_import(
 
     marker = read_active_marker(session_dir)
     if marker is None:
+        verify_index_before_effect()
         mark_import_for_processing(
             session_dir,
             intent_id=intent_id,
@@ -313,29 +386,42 @@ def admit_phone_import(
             intent_id=intent_id,
             intent_digest=intent_digest,
             resume=resume,
+            phone_index_snapshot=phone_index_snapshot,
         )
     except ValueError as exc:
         detail = str(exc)
         if "busy" in detail:
             admission = persist_admission_state(
-                session_dir, admission, state="deferred", defer_reason="busy"
+                session_dir,
+                admission,
+                state="deferred",
+                defer_reason="busy",
+                before_write=verify_index_before_effect,
             )
-            return _status_payload(
+            payload = _status_payload(
                 directory_name=directory,
                 admission=admission,
                 marker=read_active_marker(session_dir),
                 completed=False,
             )
+            verify_direct_return()
+            return payload
         if "pausing" in detail or "held" in detail:
             admission = persist_admission_state(
-                session_dir, admission, state="held", defer_reason=None
+                session_dir,
+                admission,
+                state="held",
+                defer_reason=None,
+                before_write=verify_index_before_effect,
             )
-            return _status_payload(
+            payload = _status_payload(
                 directory_name=directory,
                 admission=admission,
                 marker=read_active_marker(session_dir),
                 completed=False,
             )
+            verify_direct_return()
+            return payload
         raise
 
     admission = persist_admission_state(
@@ -343,33 +429,47 @@ def admit_phone_import(
         admission,
         state="processing" if started else admission.get("state") or "bound",
         defer_reason=None,
+        before_write=verify_index_before_effect,
     )
-    return _status_payload(
+    payload = _status_payload(
         directory_name=directory,
         admission=admission,
         marker=read_active_marker(session_dir),
         completed=False,
     )
+    verify_direct_return()
+    return payload
 
 
 def hold_phone_import(runtime, *, directory: str) -> dict[str, Any]:
+    snapshot = PhoneImportIndexSnapshot.read(runtime.document_store.recordings_root)
     evidence = validate_phone_admission(
         runtime.document_store.recordings_root,
         directory_name=directory,
+        verification_cache=runtime.document_store._import_cache,
+        phone_index_snapshot=snapshot,
     )
     hold = getattr(runtime, "hold_imported_postprocessing", None)
     if not callable(hold):
         raise ValueError("phone_import_hold_unavailable")
+    snapshot.assert_current(runtime.document_store._import_cache)
     hold(directory)
     admission = persist_admission_state(
-        evidence["directory"], evidence["admission"], state="held"
+        evidence["directory"],
+        evidence["admission"],
+        state="held",
+        before_write=lambda: snapshot.assert_current(
+            runtime.document_store._import_cache
+        ),
     )
-    return _status_payload(
+    payload = _status_payload(
         directory_name=directory,
         admission=admission,
         marker=read_active_marker(evidence["directory"]),
         completed=False,
     )
+    snapshot.assert_current(runtime.document_store._import_cache)
+    return payload
 
 
 def _phone_completion_matches(directory: Path, admission: dict[str, Any]) -> bool:

@@ -232,7 +232,7 @@ public final class ScarecrowPhoneProcessingAdmission {
             "pair_id": admission.pairID,
             "intent_id": admission.intentID,
             "intent_digest": admission.intentDigest,
-            "resume": true,
+            "resume": false,
         ]
         for attempt in 0...Self.admissionRetryDelays.count {
             do {

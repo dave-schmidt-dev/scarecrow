@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from dataclasses import replace
 
 import pytest
 
+from scarecrow import recording_document_io
+from scarecrow.native_runtime import phone_results as phone_results_module
 from scarecrow.native_runtime.phone_result_projection import labels as project_labels
 from scarecrow.native_runtime.phone_results import (
     MAX_RESULT_LABELS,
@@ -25,6 +28,7 @@ from scarecrow.recording_document import (
     DocumentNotFoundError,
     DocumentReadOnlyError,
     DocumentValidationError,
+    RecordingDocumentError,
 )
 from scarecrow.recording_document_store import RecordingDocumentStore
 from scarecrow.runtime_commands import ARCHIVE_COMMANDS, CommandName
@@ -599,3 +603,97 @@ def test_large_summary_and_labels_page_within_the_bridge_budget():
         label_cursor = page["next_cursor"]
     assert summary == expected_summary
     assert collected == labels
+
+
+def test_result_page_bounds_index_reads_and_decodes_with_nested_speaker_loads(
+    tmp_path, monkeypatch
+):
+    _session, receipt = _archive(tmp_path)
+    store = RecordingDocumentStore(tmp_path)
+    _page(store, receipt)
+
+    index_reads = 0
+    index_decodes = 0
+    original_read = recording_document_io._read_file_safe
+    original_json_loads = json.loads
+    index_bytes = (tmp_path / ".native-import-index.json").read_bytes()
+    index_text = index_bytes.decode("utf-8")
+
+    def count_index_read(path, max_bytes=recording_document_io.MAX_DOCUMENT_BYTES):
+        nonlocal index_reads
+        if os.fspath(path).endswith(".native-import-index.json"):
+            index_reads += 1
+        return original_read(path, max_bytes)
+
+    def count_index_decode(raw, *args, **kwargs):
+        nonlocal index_decodes
+        if raw in (index_bytes, index_text):
+            index_decodes += 1
+        return original_json_loads(raw, *args, **kwargs)
+
+    monkeypatch.setattr(recording_document_io, "_read_file_safe", count_index_read)
+    monkeypatch.setattr(json, "loads", count_index_decode)
+    _page(store, receipt)
+
+    assert index_reads == 3
+    assert index_decodes == 1
+
+
+@pytest.mark.parametrize(
+    "filename",
+    [".native-import-index.json", "phone_import.json", "transcript.jsonl", "audio.wav"],
+)
+def test_result_page_rejects_same_mtime_source_tamper_during_speaker_load(
+    tmp_path, monkeypatch, filename
+):
+    session, receipt = _archive(tmp_path)
+    store = RecordingDocumentStore(tmp_path)
+    target = (
+        tmp_path / filename
+        if filename == ".native-import-index.json"
+        else session / filename
+    )
+    before = target.stat()
+    original_labels = phone_results_module._labels
+
+    def tamper_after_load(*args, **kwargs):
+        labels = original_labels(*args, **kwargs)
+        prior = target.read_bytes()
+        if filename == ".native-import-index.json":
+            updated = prior.replace(receipt["manifest_digest"].encode(), b"0" * 64, 1)
+        elif filename == "phone_import.json":
+            updated = prior.replace(b"2026-01-02T03:04:05Z", b"2026-01-03T03:04:05Z", 1)
+        elif filename == "transcript.jsonl":
+            updated = prior.replace(b"2026-01-02", b"2026-01-03", 1)
+        else:
+            updated = bytes([prior[0] ^ 1]) + prior[1:]
+        assert updated != prior and len(updated) == len(prior)
+        target.write_bytes(updated)
+        os.utime(target, ns=(before.st_atime_ns, before.st_mtime_ns))
+        return labels
+
+    monkeypatch.setattr(phone_results_module, "_labels", tamper_after_load)
+    with pytest.raises(RecordingDocumentError):
+        _page(store, receipt)
+
+
+def test_result_page_preserves_primary_error_when_index_changes_during_read(
+    tmp_path, monkeypatch
+):
+    _session, receipt = _archive(tmp_path)
+    store = RecordingDocumentStore(tmp_path)
+    index_path = tmp_path / ".native-import-index.json"
+    before = index_path.stat()
+    original = index_path.read_bytes()
+
+    def fail_after_index_change(*_args, **_kwargs):
+        changed = original.replace(receipt["manifest_digest"].encode(), b"0" * 64, 1)
+        assert changed != original and len(changed) == len(original)
+        index_path.write_bytes(changed)
+        os.utime(index_path, ns=(before.st_atime_ns, before.st_mtime_ns))
+        raise RuntimeError("primary result failure")
+
+    monkeypatch.setattr(phone_results_module, "_labels", fail_after_index_change)
+    with pytest.raises(RuntimeError, match="primary result failure"):
+        _page(store, receipt)
+    assert not store._import_cache.proofs

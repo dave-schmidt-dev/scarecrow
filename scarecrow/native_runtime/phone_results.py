@@ -31,6 +31,7 @@ from scarecrow.native_runtime.phone_result_projection import (
 from scarecrow.native_runtime.phone_result_projection import (
     phone_transcript_event_ids as _phone_transcript_event_ids,
 )
+from scarecrow.phone_import_verification import PhoneImportIndexSnapshot
 from scarecrow.recording_document import (
     DEFAULT_PAGE_BYTES,
     MAX_DOCUMENT_BYTES,
@@ -46,6 +47,7 @@ from scarecrow.recording_document import (
 )
 from scarecrow.recording_document_io import verify_import_provenance
 from scarecrow.runtime_protocol import RuntimeResponse
+from scarecrow.session.phone_import_processing import validate_phone_admission
 
 ADMISSION_NAME = "phone_processing_admission.json"
 RECEIPT_NAME = "phone_import.json"
@@ -211,16 +213,10 @@ def build_result_page(
     if expected_source_sha256 is not None:
         _sha256_hex(expected_source_sha256, "expected source digest")
 
-    # Resolve the immutable import address, then hold Trash's shared permit for
-    # the complete source read, projection and final identity check.
-    index_raw = _read_file_safe(
-        store.recordings_root / ".native-import-index.json", 10 * 1024**2
-    )
-    try:
-        index = json.loads(index_raw)
-    except ValueError as exc:
-        raise DocumentValidationError("invalid phone import index") from exc
-    entry = index.get(session_id) if isinstance(index, dict) else None
+    # Resolve one operation-scoped index snapshot. Nested document and speaker
+    # loads reuse it, then the complete bytes are checked again before return.
+    snapshot = PhoneImportIndexSnapshot.read(store.recordings_root)
+    entry = snapshot.entry(session_id)
     if (
         not isinstance(entry, dict)
         or not isinstance(entry.get("directory"), str)
@@ -233,28 +229,63 @@ def build_result_page(
     directory = store.validate_address(entry["directory"])
     with store.trash_fence.acquire(directory.name) as permit:
         permit.check_current()
-        return _build_verified_result_page(
-            store,
-            directory=directory,
-            index_entry=entry,
-            permit=permit,
-            session_id=session_id,
-            pair_id=pair_id,
-            manifest_digest=manifest_digest,
-            cursor=cursor,
-            summary_cursor=summary_cursor,
-            byte_budget=byte_budget,
-            expected_revision=expected_revision,
-            expected_source_sha256=expected_source_sha256,
-        )
+        snapshot.assert_current(store._import_cache)
+        with snapshot.verify_current_on_exit(store._import_cache):
+            try:
+                evidence = validate_phone_admission(
+                    store.recordings_root,
+                    directory_name=directory.name,
+                    pair_id=pair_id,
+                    verification_cache=store._import_cache,
+                    phone_index_snapshot=snapshot,
+                )
+            except DocumentNotFoundError:
+                raise
+            except (OSError, ValueError) as exc:
+                raise DocumentNotFoundError(
+                    "verified phone import was not found"
+                ) from exc
+            receipt_bytes = evidence["receipt_bytes"]
+            receipt = evidence["receipt"]
+            if (
+                type(receipt.get("v")) is not int
+                or receipt.get("v") != 1
+                or receipt.get("status") != "imported"
+                or receipt.get("session_id") != session_id
+                or receipt.get("manifest_digest") != manifest_digest
+            ):
+                raise DocumentNotFoundError("verified phone import was not found")
+            read_pair_binding(
+                directory,
+                pair_id=pair_id,
+                session_id=session_id,
+                manifest_digest=manifest_digest,
+                receipt_bytes=receipt_bytes,
+            )
+            return _build_verified_result_page(
+                store,
+                directory=directory,
+                permit=permit,
+                phone_index_snapshot=snapshot,
+                phone_admission_evidence=evidence,
+                session_id=session_id,
+                pair_id=pair_id,
+                manifest_digest=manifest_digest,
+                cursor=cursor,
+                summary_cursor=summary_cursor,
+                byte_budget=byte_budget,
+                expected_revision=expected_revision,
+                expected_source_sha256=expected_source_sha256,
+            )
 
 
 def _build_verified_result_page(
     store,
     *,
     directory: Path,
-    index_entry: dict,
     permit,
+    phone_index_snapshot: PhoneImportIndexSnapshot,
+    phone_admission_evidence: dict,
     session_id: str,
     pair_id: str,
     manifest_digest: str,
@@ -265,32 +296,15 @@ def _build_verified_result_page(
     expected_source_sha256: str | None,
 ) -> dict:
     """Build a page while Trash and the archive mutation lock stay admitted."""
-    receipt_bytes = _read_file_safe(directory / RECEIPT_NAME, 1024**2)
-    try:
-        receipt = json.loads(receipt_bytes)
-    except ValueError as exc:
-        raise DocumentValidationError("invalid phone import receipt") from exc
-    if (
-        not isinstance(receipt, dict)
-        or type(receipt.get("v")) is not int
-        or receipt.get("v") != 1
-        or receipt.get("status") != "imported"
-        or receipt.get("session_id") != session_id
-        or receipt.get("manifest_digest") != manifest_digest
-    ):
-        raise DocumentNotFoundError("verified phone import was not found")
-    verify_import_provenance(store.recordings_root, directory, store._import_cache)
-    read_pair_binding(
-        directory,
-        pair_id=pair_id,
-        session_id=session_id,
-        manifest_digest=manifest_digest,
-        receipt_bytes=receipt_bytes,
-    )
-
     with store._lock_session(directory):
         permit.check_current()
-        doc = store._load_document(directory.name)
+        evidence = phone_admission_evidence
+        receipt_bytes = evidence["receipt_bytes"]
+        doc = store._load_document(
+            directory.name,
+            phone_admission_evidence=evidence,
+            phone_index_snapshot=phone_index_snapshot,
+        )
         if doc.session_id != directory.name or not (
             isinstance(doc.source_sha256, str) and len(doc.source_sha256) == 64
         ):
@@ -358,31 +372,17 @@ def _build_verified_result_page(
         # Recheck every source binding while the shared Trash permit and
         # session lock still fence deletion and concurrent archive writes.
         permit.check_current()
-        verify_import_provenance(store.recordings_root, directory, store._import_cache)
+        verify_import_provenance(
+            store.recordings_root,
+            directory,
+            store._import_cache,
+            phone_index_snapshot=phone_index_snapshot,
+        )
         receipt_after = _read_file_safe(directory / RECEIPT_NAME, 1024**2)
         if receipt_after != receipt_bytes:
             raise DocumentConflictError(
                 "phone import receipt changed during result read"
             )
-        index_after_raw = _read_file_safe(
-            store.recordings_root / ".native-import-index.json", 10 * 1024**2
-        )
-        try:
-            index_after = json.loads(index_after_raw)
-        except ValueError as exc:
-            raise DocumentConflictError(
-                "phone import index changed during result read"
-            ) from exc
-        current_entry = (
-            index_after.get(session_id) if isinstance(index_after, dict) else None
-        )
-        if (
-            not isinstance(current_entry, dict)
-            or current_entry.get("directory") != directory.name
-            or current_entry.get("manifest_digest") != manifest_digest
-            or index_entry.get("directory") != directory.name
-        ):
-            raise DocumentConflictError("phone import index changed during result read")
         read_pair_binding(
             directory,
             pair_id=pair_id,

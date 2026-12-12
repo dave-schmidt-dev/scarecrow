@@ -145,6 +145,7 @@ public actor ScarecrowRecordingLibrary {
         details: String? = nil,
         isIncomplete: Bool = false,
         isQuarantined: Bool = false,
+        firstSendEligible: Bool = true,
         eventsAsset: ScarecrowEventsAsset? = nil
     ) throws -> ScarecrowRecordingLibraryRecord {
         _ = try ScarecrowCanonicalSessionID.validate(sessionID)
@@ -192,6 +193,7 @@ public actor ScarecrowRecordingLibrary {
             displayTitle: Self.cleaned(displayTitle),
             details: Self.cleaned(details),
             hasVerifiedIPhoneAsset: true,
+            firstSendEligible: firstSendEligible && !isIncomplete && !isQuarantined,
             isIncomplete: isIncomplete,
             isQuarantined: isQuarantined)
         if let eventData, let eventDigest {
@@ -216,6 +218,26 @@ public actor ScarecrowRecordingLibrary {
     }
 
     public func record(for sessionID: String) -> ScarecrowRecordingLibraryRecord? { records[sessionID] }
+
+    func hasFirstSendEligibility(for sessionID: String) -> Bool {
+        records[sessionID]?.canRebuildFirstSend == true
+    }
+
+    @discardableResult
+    func consumeFirstSendEligibility(for sessionID: String) throws -> Bool {
+        guard var record = records[sessionID], record.canRebuildFirstSend else { return false }
+        let previous = record
+        record.firstSendEligible = false
+        record.updatedAt = Date()
+        records[sessionID] = record
+        do {
+            try saveJournal()
+        } catch {
+            records[sessionID] = previous
+            throw error
+        }
+        return true
+    }
 
     public func rename(sessionID: String, to title: String?) throws {
         guard var record = records[sessionID] else {
@@ -270,12 +292,19 @@ public actor ScarecrowRecordingLibrary {
         guard var record = records[sessionID] else {
             throw ScarecrowRecordingLibraryError.recordingNotFound(sessionID)
         }
+        let previous = record
         record.hasVerifiedMacAsset = true
+        record.firstSendEligible = false
         record.transferState = .sent
         record.lastTransferError = nil
         record.updatedAt = Date()
         records[sessionID] = record
-        try saveJournal()
+        do {
+            try saveJournal()
+        } catch {
+            records[sessionID] = previous
+            throw error
+        }
     }
 
     /// The delivery and enrollment asset. Quarantined rows are refused.
@@ -475,6 +504,7 @@ public actor ScarecrowRecordingLibrary {
                     createdAt: source.createdAt,
                     audioSourceURL: sourceURL,
                     isIncomplete: source.isMarkedIncomplete,
+                    firstSendEligible: false,
                     eventsAsset: nil)
             } else {
                 records[source.sessionID] = ScarecrowRecordingLibraryRecord(
@@ -534,6 +564,9 @@ public actor ScarecrowRecordingLibrary {
                 }
             } else {
                 record.isEventSidecarUnavailable = false
+            }
+            if !record.hasVerifiedIPhoneAsset || record.hasVerifiedMacAsset || record.isQuarantined {
+                record.firstSendEligible = false
             }
             records[sessionID] = record
         }

@@ -63,13 +63,33 @@ def test_ios_recording_library_is_durable_and_independent_from_staging() -> None
         assert badge in library
 
     journal = member_body(outbox, "func journalPackage(", "\n    }\n")
-    assert journal.index("commitLocalRecording") < journal.index(
+    assert journal.index("acquireDeliveryLease") < journal.index(
+        "stageJournalPackage"
+    ), "the recording lease must precede staging"
+    staging = member_body(outbox, "func stageJournalPackage(", "\n    }\n")
+    assert staging.index("commitLocalRecording") < staging.index(
         "let packageDir = outboxDirectory"
     ), "library asset must commit before transport staging"
     receipt = member_body(outbox, "func acceptExactReceipt(", "\n    }\n")
-    assert receipt.index("acknowledgeMacPresence") < receipt.index(
-        "try purgePackageFiles"
-    ), "library acknowledgement must commit before staging purge"
+    assert receipt.index("saveJournal(proposedRecords: proposed)") < receipt.index(
+        "finishAcknowledgement(for: updated)"
+    ), "the acknowledged outbox row must commit before finishing delivery"
+    finish = member_body(outbox, "func finishAcknowledgement(", "\n    }\n")
+    assert finish.index("acknowledgeMacPresence") < finish.index("purgePackageFiles"), (
+        "library acknowledgement must commit before staging purge"
+    )
+    delivery = member_body(outbox, "func deliver(", "\n    }\n")
+    assert "finishAcknowledgement(for: record)" in delivery
+    retry = member_body(
+        IOS_NEARBY_DELIVERY.read_text(), "func retryPersistedUpload(", "\n    }\n"
+    )
+    assert "outbox.deliver(sessionID: sessionID" in retry, (
+        "manual retry must use the same acknowledgement and cleanup path"
+    )
+    recovery = member_body(outbox, "func loadJournalAndDiscoverPackages(", "\n    }\n")
+    assert recovery.index("try saveJournal()") < recovery.index(
+        "finishAcknowledgement(for: record)"
+    ), "startup must durably reload before retrying acknowledgement cleanup"
     assert "migrateOutboxJournal" in library
     assert 'case awaitingReceipt = "awaiting_receipt"' in library
     assert 'guard record.audioFileName == "audio.wav"' in library

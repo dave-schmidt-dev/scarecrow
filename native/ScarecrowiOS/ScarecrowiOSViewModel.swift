@@ -216,6 +216,7 @@ public final class ScarecrowiOSViewModel: ObservableObject {
                 "Pending uploads could not be restored: \(error.localizedDescription)",
                 sessionID: nil,
                 retry: true)
+            await refreshRecordings()
             return
         }
         schedulePendingSaveRecovery()
@@ -237,15 +238,17 @@ public final class ScarecrowiOSViewModel: ObservableObject {
         recordingCatalogState = .loading
         do {
             if let libraryRecords = try await uploader.recordingLibraryRecords() {
+                let localOnlyReasons = await uploader.recordingLocalOnlyReasons()
                 incompleteLegacyRecoverySessionIDs = libraryRecords
                     .filter(Self.isEligibleLegacyRecoveryRecord)
                     .map(\.sessionID)
-                recordings = libraryRecords.map(ScarecrowRecordingCatalogItem.init(record:))
+                recordings = recordingCatalogItems(libraryRecords, localOnlyReasons: localOnlyReasons)
                     .sorted { $0.createdAt > $1.createdAt }
             } else {
                 incompleteLegacyRecoverySessionIDs = []
-                recordings = try await uploader.recordingPackages()
-                    .map(ScarecrowRecordingCatalogItem.init(record:))
+                let localOnlyReasons = await uploader.recordingLocalOnlyReasons()
+                let packages = try await uploader.recordingPackages()
+                recordings = recordingCatalogItems(packages, localOnlyReasons: localOnlyReasons)
                     .sorted { $0.createdAt > $1.createdAt }
             }
             updatePendingSaveCount()

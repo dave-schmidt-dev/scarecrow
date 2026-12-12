@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from scarecrow.recording_document import DocumentConflictError
 from scarecrow.runtime_protocol import (
     CommandName,
     RuntimeCommand,
@@ -25,7 +26,12 @@ class PhoneImportCommandMixin:
             if command.name is CommandName.PHONE_IMPORT_RECONCILE:
                 if payload:
                     raise ValueError("invalid_phone_import_command_fields")
-                result = reconcile_phone_imports(self)
+                try:
+                    result = reconcile_phone_imports(self)
+                except DocumentConflictError as exc:
+                    # Discard stale results. The Mac backs off and scans the
+                    # new index, where an active processor keeps its claim.
+                    raise ValueError("phone_import_busy") from exc
             elif command.name is CommandName.PHONE_IMPORT_HOLD:
                 if set(payload) != {"directory"}:
                     raise ValueError("invalid_phone_import_command_fields")
@@ -44,15 +50,21 @@ class PhoneImportCommandMixin:
                     intent_id=payload["intent_id"],
                     intent_digest=payload["intent_digest"],
                 )
-            else:
+            elif command.name in {
+                CommandName.PHONE_IMPORT_ADMIT,
+                CommandName.PHONE_IMPORT_RESUME,
+            }:
                 required = {"directory", "pair_id", "intent_id", "intent_digest"}
                 if set(payload) - {"resume"} != required:
                     raise ValueError("invalid_phone_import_command_fields")
                 if any(type(payload[key]) is not str for key in required):
                     raise ValueError("invalid_phone_import_command_types")
-                resume = payload.get("resume", True)
-                if type(resume) is not bool:
+                if "resume" in payload and type(payload["resume"]) is not bool:
                     raise ValueError("invalid_phone_import_command_types")
+                # Only the explicit Resume command grants hold-release authority.
+                # Keep validating the legacy flag, but never let auto-admit payloads
+                # claim that authority.
+                resume = command.name is CommandName.PHONE_IMPORT_RESUME
                 result = admit_phone_import(
                     self,
                     directory=payload["directory"],
@@ -61,6 +73,8 @@ class PhoneImportCommandMixin:
                     intent_digest=payload["intent_digest"],
                     resume=resume,
                 )
+            else:
+                raise ValueError("invalid_phone_import_command_fields")
             return RuntimeResponse(
                 request_id=command.request_id,
                 ok=True,

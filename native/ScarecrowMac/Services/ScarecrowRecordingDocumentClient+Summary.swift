@@ -58,16 +58,11 @@ public extension ScarecrowRecordingDocumentClient {
     /// Cancels through the archive owner so its model child is drained and reaped.
     internal func cancelSummaryRegeneration(
         intentID: String,
-        expectedIntentDigest: String?
+        expectedIntentDigest: String
     ) async throws -> ScarecrowSummaryRegenerationJobStatus {
-        guard isSafeSummaryVersionID(intentID) else { throw ScarecrowBridgeClientError.invalidFrame }
-        let response = try await sendSummaryCommand("archive_job_cancel", payload: ["intent_id": intentID])
-        let status = try decodeSummaryRegenerationStatus(response.payloadDictionary)
-        guard status.intentID == intentID,
-              expectedIntentDigest == nil || status.intentDigest == expectedIntentDigest else {
-            throw ScarecrowBridgeClientError.invalidFrame
-        }
-        return status
+        try await summaryRegenerationJobCommand(
+            "archive_job_cancel", intentID: intentID, expectedIntentDigest: expectedIntentDigest
+        )
     }
 
     private func summaryRegenerationJobCommand(

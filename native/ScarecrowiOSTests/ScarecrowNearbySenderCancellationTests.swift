@@ -49,6 +49,8 @@ final class ScarecrowNearbySenderCancellationTests: XCTestCase {
             }
         }
 
+        var acceptedConnections: Int { lock.withLock { held.count } }
+
         func stop() {
             listener.cancel()
             lock.withLock { held.forEach { $0.cancel() }; held.removeAll() }
@@ -79,7 +81,28 @@ final class ScarecrowNearbySenderCancellationTests: XCTestCase {
             sessionID: "00000000-0000-4000-8000-0000000000f3",
             createdAt: Date(),
             audioByteCount: 1,
-            audioSHA256: String(repeating: "a", count: 64))
+            audioSHA256: String(repeating: "a", count: 64),
+            destinationPairID: pair.pairID)
+        let mismatchedSender = ScarecrowNearbySender(
+            pair: pair,
+            identity: .make(),
+            discovery: FixedDiscovery(endpoint: .hostPort(host: "127.0.0.1", port: port)),
+            timeout: 0.5,
+            transferIdleTimeout: 0.5,
+            transferOverallTimeout: 0.5)
+        var mismatched = record
+        mismatched.destinationPairID = "another-pair"
+        do {
+            _ = try await mismatchedSender.send(
+                record: mismatched,
+                packageDirectory: FileManager.default.temporaryDirectory,
+                onProgress: { _ in })
+            XCTFail("the pair-backed sender must reject mismatch before connecting")
+        } catch {
+            XCTAssertEqual(error as? ScarecrowOutboxError, .destinationPairChanged)
+        }
+        XCTAssertEqual(silent.acceptedConnections, 0)
+
         let packageDirectory = FileManager.default.temporaryDirectory
         let tasks = ScarecrowPendingDeliveryTests.RecordingBackgroundTasks()
         let started = Date()

@@ -35,6 +35,8 @@ public struct ScarecrowRecordingLibraryRecord: Codable, Equatable, Identifiable,
     public var details: String?
     public var hasVerifiedIPhoneAsset: Bool
     public var hasVerifiedMacAsset: Bool
+    /// One-shot proof that a newly committed local recording has not been sent.
+    public var firstSendEligible: Bool
     public var transferState: ScarecrowRecordingTransferState
     public var lastTransferError: String?
     public var isIncomplete: Bool
@@ -62,6 +64,7 @@ public struct ScarecrowRecordingLibraryRecord: Codable, Equatable, Identifiable,
         details: String? = nil,
         hasVerifiedIPhoneAsset: Bool,
         hasVerifiedMacAsset: Bool = false,
+        firstSendEligible: Bool = false,
         transferState: ScarecrowRecordingTransferState = .waiting,
         lastTransferError: String? = nil,
         isIncomplete: Bool = false,
@@ -87,6 +90,7 @@ public struct ScarecrowRecordingLibraryRecord: Codable, Equatable, Identifiable,
         self.details = details
         self.hasVerifiedIPhoneAsset = hasVerifiedIPhoneAsset
         self.hasVerifiedMacAsset = hasVerifiedMacAsset
+        self.firstSendEligible = firstSendEligible
         self.transferState = transferState
         self.lastTransferError = lastTransferError
         self.isIncomplete = isIncomplete
@@ -100,7 +104,7 @@ public struct ScarecrowRecordingLibraryRecord: Codable, Equatable, Identifiable,
         case id, sessionID, createdAt, audioFileName, audioByteCount, audioSHA256
         case eventsFileName, eventsByteCount, eventsSHA256
         case originalEventsFileName, originalEventsByteCount, originalEventsSHA256, derivedEventsFileName
-        case displayTitle, details, hasVerifiedIPhoneAsset, hasVerifiedMacAsset
+        case displayTitle, details, hasVerifiedIPhoneAsset, hasVerifiedMacAsset, firstSendEligible
         case transferState, lastTransferError, isIncomplete, isQuarantined, quarantineReason
         case isEventSidecarUnavailable, updatedAt
     }
@@ -124,6 +128,7 @@ public struct ScarecrowRecordingLibraryRecord: Codable, Equatable, Identifiable,
         details = try container.decodeIfPresent(String.self, forKey: .details)
         hasVerifiedIPhoneAsset = try container.decode(Bool.self, forKey: .hasVerifiedIPhoneAsset)
         hasVerifiedMacAsset = try container.decode(Bool.self, forKey: .hasVerifiedMacAsset)
+        firstSendEligible = try container.decodeIfPresent(Bool.self, forKey: .firstSendEligible) ?? false
         transferState = try container.decode(ScarecrowRecordingTransferState.self, forKey: .transferState)
         lastTransferError = try container.decodeIfPresent(String.self, forKey: .lastTransferError)
         isIncomplete = try container.decode(Bool.self, forKey: .isIncomplete)
@@ -134,7 +139,14 @@ public struct ScarecrowRecordingLibraryRecord: Codable, Equatable, Identifiable,
         updatedAt = try container.decode(Date.self, forKey: .updatedAt)
     }
 
+    /// A missing outbox cannot itself establish that this is a first send.
+    var canRebuildFirstSend: Bool {
+        firstSendEligible && hasVerifiedIPhoneAsset && !hasVerifiedMacAsset &&
+            !isIncomplete && !isQuarantined
+    }
+
     mutating func quarantine(_ reason: ScarecrowRecordingQuarantineReason) {
+        firstSendEligible = false
         isQuarantined = true
         quarantineReason = reason
     }

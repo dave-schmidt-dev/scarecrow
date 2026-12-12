@@ -19,6 +19,7 @@ public actor ScarecrowOutbox {
     private let nearbySender: (any ScarecrowNearbySending)?
     let recordingLibrary: ScarecrowRecordingLibrary?
     public let autoPublish: Bool
+    let durability: ScarecrowRecordingDurability
 
     var records: [String: ScarecrowOutboxRecord] = [:]
     public private(set) var status: ScarecrowOutboxStatus = .init()
@@ -28,6 +29,9 @@ public actor ScarecrowOutbox {
     private var activeResultQueries: Set<String> = []
     private var resultConnectivityObserver: AnyCancellable?
     var packageDirectories: [String: URL] = [:]
+    var unresolvedJournalSnapshot: [String: ScarecrowOutboxRecord]?
+    var durableJournalSnapshot: [String: ScarecrowOutboxRecord] = [:]
+    var durableJournalData: Data?
     // Test-only seam for simulating a process stop after the durable
     // acknowledgement journal commit and before package-file deletion.
     var beforeAcknowledgedPackagePurge: (@Sendable (String) throws -> Void)?
@@ -37,6 +41,7 @@ public actor ScarecrowOutbox {
         connectivity: (any ScarecrowConnectivityProviding)? = nil,
         nearbySender: (any ScarecrowNearbySending)? = nil,
         recordingLibrary: ScarecrowRecordingLibrary? = nil,
+        durability: ScarecrowRecordingDurability = .init(),
         autoPublish: Bool = true
     ) {
         self.outboxDirectory = outboxDirectory
@@ -44,6 +49,7 @@ public actor ScarecrowOutbox {
         self.connectivity = resolvedConnectivity
         self.nearbySender = nearbySender
         self.recordingLibrary = recordingLibrary
+        self.durability = durability
         self.autoPublish = autoPublish
     }
 
@@ -92,8 +98,16 @@ public actor ScarecrowOutbox {
         sessionID: String,
         onProgress: (@Sendable (ScarecrowProgress) -> Void)? = nil
     ) async throws -> ScarecrowUploadResult {
+        try resolveUncertainJournalWrite()
         try acquireDeliveryLease(sessionID)
-        defer { releaseDeliveryLease(sessionID) }
+        defer {
+            releaseDeliveryLease(sessionID)
+            // A cancelled sender has no failure to publish. Count its
+            // retained row only after it is eligible to be tried again.
+            if status.state == .publishing, status.activeSessionID == sessionID {
+                updateStatus(state: .idle, message: "Transfer stopped. Recording retained.")
+            }
+        }
         guard let record = records[sessionID] else {
             throw ScarecrowOutboxError.packageNotFound(sessionID)
         }
@@ -104,30 +118,34 @@ public actor ScarecrowOutbox {
             throw ScarecrowNearbyError.terminalContentInvalid(
                 record.lastError ?? "Package content was rejected by the paired Mac")
         }
-        if record.state == .acknowledged { return uploadResult(for: record) }
+        if record.state == .acknowledged {
+            try await finishAcknowledgement(for: record)
+            return uploadResult(for: record)
+        }
+        guard let nearbySender else { throw ScarecrowOutboxError.pairingRequired }
+        let selectedPairID = try validatedDestinationPairID(for: record, sender: nearbySender)
         let packageDirectory = try packageDirectory(for: sessionID)
         do {
-            try verifyStagedPackage(record, in: packageDirectory)
+            _ = try verifyStagedPackage(record, in: packageDirectory)
         } catch {
-            markPackageFailed(sessionID: sessionID, error: error)
-            try? await recordingLibrary?.updateTransfer(
-                sessionID: sessionID, state: .needsRetry, error: error.localizedDescription)
+            await reportDeliveryFailure(sessionID: sessionID, error: error)
             throw error
         }
-        guard let nearbySender else {
-            throw ScarecrowOutboxError.storage("Pair a nearby Mac before sending")
+        let verifiedPairID = try validatedDestinationPairID(for: record, sender: nearbySender)
+        guard verifiedPairID == selectedPairID else {
+            throw ScarecrowOutboxError.destinationPairChanged
         }
-        // The authenticated destination is durable before the first upload
-        // byte. A lost receipt followed by a re-pair can never rebind it.
-        let deliveryRecord: ScarecrowOutboxRecord
-        if record.destinationPairID == nil, let pairID = try nearbySender.destinationPairID() {
-            var bound = record
-            bound.destinationPairID = pairID
-            records[sessionID] = bound
-            try saveJournal()
-            deliveryRecord = bound
-        } else {
-            deliveryRecord = record
+        let requiresFirstSendProof = record.destinationPairID == nil || record.deliveryAttempted == false
+        if requiresFirstSendProof, let recordingLibrary,
+           !(await recordingLibrary.hasFirstSendEligibility(for: sessionID)) {
+            throw ScarecrowOutboxError.ambiguousLegacyPackage
+        }
+        let deliveryRecord = try prepareDeliveryRecord(record, destinationPairID: selectedPairID)
+        if let recordingLibrary {
+            let consumed = try await recordingLibrary.consumeFirstSendEligibility(for: sessionID)
+            if requiresFirstSendProof && !consumed {
+                throw ScarecrowOutboxError.ambiguousLegacyPackage
+            }
         }
         updateStatus(
             state: .publishing,
@@ -140,27 +158,13 @@ public actor ScarecrowOutbox {
                 packageDirectory: packageDirectory,
                 onProgress: { progress in onProgress?(progress) })
         } catch let cancellation as CancellationError {
+            // The durable row already holds its original binding and retry state.
             throw cancellation
-        } catch let error as ScarecrowNearbyError
-            where error.failureDisposition == .contentInvalid {
-            // Only the Mac's `.error` frame reaches this terminal branch.
-            markPackageFailed(sessionID: sessionID, error: error)
-            try? await recordingLibrary?.markTerminalDeliveryFailure(
-                sessionID: sessionID,
-                error: error.localizedDescription)
-            updateStatus(
-                state: .error,
-                message: "Package content was rejected by the paired Mac",
-                activeSessionID: sessionID)
+        } catch let error as ScarecrowOutboxError where error == .destinationPairChanged {
+            updateStatus(state: .error, message: error.localizedDescription, activeSessionID: sessionID)
             throw error
         } catch {
-            markPackageFailed(sessionID: sessionID, error: error)
-            try? await recordingLibrary?.updateTransfer(sessionID: sessionID,
-                state: .needsRetry, error: error.localizedDescription)
-            let message = Self.failureDisposition(for: error) == .localFault
-                ? "A delivery check failed on this iPhone. Retry to send again."
-                : "Mac unavailable. Retry when nearby."
-            updateStatus(state: .error, message: message, activeSessionID: sessionID)
+            await reportDeliveryFailure(sessionID: sessionID, error: error)
             throw error
         }
         // Receipt validation, durable acknowledgement, and purge form the
@@ -181,15 +185,12 @@ public actor ScarecrowOutbox {
             return []
         }
 
-        let pending = records.values.filter {
-            ($0.state == .queued || $0.state == .failed || $0.state == .published) &&
-                !$0.isMarkedIncomplete &&
-                $0.failureDisposition != .contentInvalid
-        }.sorted { $0.createdAt < $1.createdAt }
+        let pending = pendingPackages()
 
         var results: [ScarecrowUploadResult] = []
         for package in pending {
             do {
+                try await restoreLibraryPackageIfNeeded(sessionID: package.sessionID)
                 let result = try await deliver(sessionID: package.sessionID, onProgress: onProgress)
                 results.append(result)
             } catch {
@@ -229,11 +230,35 @@ public actor ScarecrowOutbox {
     }
 
     public func pendingPackages() -> [ScarecrowOutboxRecord] {
-        records.values.filter {
+        eligiblePackages().sorted { $0.createdAt < $1.createdAt }
+    }
+
+    private func eligiblePackages() -> [ScarecrowOutboxRecord] {
+        let activePairID = selectedDestinationPairID()
+        return records.values.filter {
             ($0.state == .queued || $0.state == .failed || $0.state == .published) &&
+                !activeDeliveryLeases.contains($0.sessionID) &&
                 !$0.isMarkedIncomplete &&
-                $0.failureDisposition != .contentInvalid
-        }.sorted { $0.createdAt < $1.createdAt }
+                $0.failureDisposition != .contentInvalid &&
+                localOnlyReason(for: $0, activePairID: activePairID) == nil
+        }
+    }
+
+    /// Reasons are projected onto library rows without changing their durable
+    /// transfer state or the paired Mac's rejection classification.
+    public func localOnlyReasons() async -> [String: String] {
+        let libraryRows = await recordingLibrary?.records ?? [:]
+        let activePairID = selectedDestinationPairID()
+        var reasons: [String: String] = [:]
+        for record in records.values {
+            reasons[record.sessionID] = localOnlyReason(for: record, activePairID: activePairID)
+        }
+        for saved in libraryRows.values where records[saved.sessionID] == nil &&
+            saved.hasVerifiedIPhoneAsset && !saved.hasVerifiedMacAsset && !saved.isIncomplete &&
+            !saved.isQuarantined && !saved.firstSendEligible {
+            reasons[saved.sessionID] = ScarecrowOutboxError.ambiguousLegacyPackage.localizedDescription
+        }
+        return reasons
     }
 
     // MARK: - Saved results
@@ -341,15 +366,121 @@ public actor ScarecrowOutbox {
                 manifestDigest: digest))
     }
 
-    private func markPackageFailed(sessionID: String, error: Error) {
+    /// Update each failure record independently so a second write failure
+    /// cannot hide the integrity error, transport failure, or Mac rejection.
+    private func reportDeliveryFailure(sessionID: String, error: Error) async {
         guard var updated = records[sessionID] else { return }
+        let disposition = Self.failureDisposition(for: error)
         updated.state = .failed
         updated.lastError = error.localizedDescription
-        updated.failureDisposition = Self.failureDisposition(for: error)
+        updated.failureDisposition = disposition
         updated.retryCount += 1
         updated.updatedAt = Date()
-        records[sessionID] = updated
-        try? saveJournal()
+        var proposed = records
+        proposed[sessionID] = updated
+        do {
+            try saveJournal(proposedRecords: proposed)
+        } catch {
+            // Keep known bad staging out of use even if the journal rolled
+            // back. Local faults can be rebuilt only from the verified library.
+            if disposition != .retryableIO { records[sessionID] = updated }
+        }
+        let message: String
+        if disposition == .contentInvalid {
+            // Only the Mac's error frame is terminal.
+            try? await recordingLibrary?.markTerminalDeliveryFailure(
+                sessionID: sessionID, error: error.localizedDescription)
+            message = "Package content was rejected by the paired Mac"
+        } else {
+            try? await recordingLibrary?.updateTransfer(
+                sessionID: sessionID, state: .needsRetry, error: error.localizedDescription)
+            message = disposition == .localFault
+                ? "A delivery check failed on this iPhone. Retry to send again."
+                : "Mac unavailable. Retry when nearby."
+        }
+        updateStatus(state: .error, message: message, activeSessionID: sessionID)
+    }
+
+    /// A Mac rejection can reach the library even when the outbox was full.
+    /// Its quarantine only restricts future delivery, never authorizes cleanup.
+    func applyMacRejection(from saved: ScarecrowRecordingLibraryRecord) {
+        guard saved.quarantineReason == .macRejected,
+              var row = records[saved.sessionID],
+              row.state != .acknowledged, row.failureDisposition != .contentInvalid else { return }
+        row.state = .failed
+        row.failureDisposition = .contentInvalid
+        row.lastError = saved.lastTransferError ??
+            ScarecrowNearbyError.terminalContentInvalid("Package rejected").localizedDescription
+        row.updatedAt = saved.updatedAt
+        records[saved.sessionID] = row
+    }
+
+    private func validatedDestinationPairID(
+        for record: ScarecrowOutboxRecord,
+        sender: any ScarecrowNearbySending
+    ) throws -> String {
+        let selectedPairID = try sender.destinationPairID()
+        if let destinationPairID = record.destinationPairID {
+            guard selectedPairID == destinationPairID else {
+                throw ScarecrowOutboxError.destinationPairChanged
+            }
+            return destinationPairID
+        } else {
+            guard record.deliveryAttempted == false else {
+                throw ScarecrowOutboxError.ambiguousLegacyPackage
+            }
+            guard let selectedPairID else { throw ScarecrowOutboxError.pairingRequired }
+            return selectedPairID
+        }
+    }
+
+    private func prepareDeliveryRecord(
+        _ record: ScarecrowOutboxRecord,
+        destinationPairID: String
+    ) throws -> ScarecrowOutboxRecord {
+        guard record.destinationPairID == nil else { return record }
+        var bound = record
+        bound.destinationPairID = destinationPairID
+        bound.deliveryAttempted = true
+        bound.state = .queued
+        bound.lastError = nil
+        bound.failureDisposition = nil
+        bound.updatedAt = Date()
+        var proposed = records
+        proposed[record.sessionID] = bound
+        try saveJournal(proposedRecords: proposed)
+        var inFlight = bound
+        inFlight.state = .publishing
+        return inFlight
+    }
+
+    private func selectedDestinationPairID() -> Result<String?, Error> {
+        guard records.values.contains(where: {
+            $0.destinationPairID != nil && $0.state != .acknowledged && $0.failureDisposition != .contentInvalid
+        }) else { return .success(nil) }
+        return Result { try nearbySender?.destinationPairID() }
+    }
+
+    private func localOnlyReason(
+        for record: ScarecrowOutboxRecord,
+        activePairID: Result<String?, Error>
+    ) -> String? {
+        guard record.state != .acknowledged,
+              !record.isMarkedIncomplete,
+              record.failureDisposition != .contentInvalid else { return nil }
+        if let destinationPairID = record.destinationPairID {
+            // A temporary lookup failure proves nothing about ownership.
+            // Delivery always requires a fresh, successful selection check.
+            guard case .success(let selected) = activePairID else { return nil }
+            guard selected == destinationPairID else {
+                return ScarecrowOutboxError.destinationPairChanged.localizedDescription
+            }
+            return nil
+        }
+        guard record.deliveryAttempted == false else {
+            return ScarecrowOutboxError.ambiguousLegacyPackage.localizedDescription
+        }
+        return nil
     }
 
     /// Classifies a delivery error. Only a Mac rejection is terminal.
@@ -361,7 +492,10 @@ public actor ScarecrowOutbox {
             switch outbox {
             case .receiptMismatch, .receiptValidationFailed, .corruptPackage:
                 return .localFault
-            case .incompletePackage, .packageNotFound, .duplicatePublication, .invalidRecordType, .offline, .storage:
+            case .destinationPairChanged, .ambiguousLegacyPackage:
+                return .localFault
+            case .incompletePackage, .packageNotFound, .duplicatePublication, .invalidRecordType,
+                 .offline, .pairingRequired, .storage:
                 return .retryableIO
             }
         }
@@ -400,11 +534,7 @@ public actor ScarecrowOutbox {
         message: String,
         activeSessionID: String? = nil
     ) {
-        let pending = records.values.filter {
-            ($0.state == .queued || $0.state == .failed || $0.state == .published) &&
-                !$0.isMarkedIncomplete &&
-                $0.failureDisposition != .contentInvalid
-        }.count
+        let pending = eligiblePackages().count
         let published = records.values.filter { $0.state == .published }.count
         let acknowledged = records.values.filter { $0.state == .acknowledged }.count
 

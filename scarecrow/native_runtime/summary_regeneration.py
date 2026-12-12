@@ -18,6 +18,7 @@ from .summary_admission import atomic_json, load_admission, persist_admission
 
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _SUMMARY_KIND = "summary_regeneration"
+_MAX_COALESCED_INTENTS = 256
 
 
 def dispatch_summary_regeneration(runtime, command):
@@ -68,7 +69,9 @@ def dispatch_summary_regeneration(runtime, command):
             payload=status,
             command=command.name.value,
         )
-    active = _active_job_for_input(runtime, recording_id, revision, input_digest)
+    active = _coalesced_job_for_input(
+        runtime, intent_id, recording_id, revision, input_digest
+    )
     if active is not None:
         return RuntimeResponse(
             command.request_id,
@@ -194,32 +197,49 @@ def _existing_job(runtime, intent_id, recording_id, revision, input_digest):
         if job is None:
             return None
         frozen = json.loads(job["raw"])
-        snapshot = frozen.get("snapshot", {})
-        if (
-            frozen.get("kind") != _SUMMARY_KIND
-            or frozen.get("recording_id") != recording_id
-            or snapshot.get("revision") != revision
-            or snapshot.get("input_digest") != input_digest
-        ):
+        if not _same_summary_identity(frozen, recording_id, revision, input_digest):
             raise ValueError("summary_regeneration_identity_collision")
         return job
 
 
-def _active_job_for_input(runtime, recording_id, revision, input_digest):
-    """Coalesce a distinct request while identical input is still queued or running."""
+def _coalesced_job_for_input(runtime, request_id, recording_id, revision, input_digest):
+    """Bind each distinct request to its active input through terminal status."""
     with runtime._archive_jobs_lock:
         for intent_id, job in runtime._archive_jobs.items():
+            aliases = job.get("coalesced_intents", ())
+            if request_id in aliases:
+                frozen = json.loads(job["raw"])
+                if not _same_summary_identity(
+                    frozen, recording_id, revision, input_digest
+                ):
+                    raise ValueError("summary_regeneration_identity_collision")
+                return intent_id
+
+        for intent_id, job in runtime._archive_jobs.items():
             frozen = json.loads(job["raw"])
-            snapshot = frozen.get("snapshot", {})
-            if (
-                frozen.get("kind") == _SUMMARY_KIND
-                and frozen.get("recording_id") == recording_id
-                and snapshot.get("revision") == revision
-                and snapshot.get("input_digest") == input_digest
-                and job["state"] in {"admitted", "deferred", "running"}
-            ):
+            if _same_summary_identity(
+                frozen, recording_id, revision, input_digest
+            ) and job["state"] in {"admitted", "deferred", "running"}:
+                if request_id != intent_id:
+                    aliases = job.setdefault("coalesced_intents", set())
+                    if request_id in aliases:
+                        return intent_id
+                    if len(aliases) >= _MAX_COALESCED_INTENTS:
+                        raise ValueError("archive_intent_capacity")
+                    aliases.add(request_id)
                 return intent_id
     return None
+
+
+def _same_summary_identity(frozen, recording_id, revision, input_digest):
+    """Match the request identity shared by owner and coalesced retries."""
+    snapshot = frozen.get("snapshot", {})
+    return (
+        frozen.get("kind") == _SUMMARY_KIND
+        and frozen.get("recording_id") == recording_id
+        and snapshot.get("revision") == revision
+        and snapshot.get("input_digest") == input_digest
+    )
 
 
 def _admit_summary_regeneration_job(

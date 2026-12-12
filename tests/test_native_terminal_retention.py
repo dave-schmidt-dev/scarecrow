@@ -92,9 +92,15 @@ async def test_actual_owner_source_close_failure_retains_graph_and_replays(actio
             )
             assert not first.wait(2.0).ok
             repeated = owner._runtime.dispatch_operation(
-                {"command": "stop", "request_id": "terminal-repeat"}
+                {"command": action, "request_id": "terminal-repeat"}
             )
             assert repeated is first and not repeated.wait(1.0).ok
+            mismatch_command = "discard" if action == "stop" else "stop"
+            mismatch = owner._runtime.dispatch_operation(
+                {"command": mismatch_command, "request_id": "terminal-mismatch"}
+            )
+            assert not mismatch.wait(1.0).ok
+            assert mismatch.future.result().response.request_id == "terminal-mismatch"
             assert isinstance(owner._terminal_error, AECTerminalError)
             assert len(closes) == 1
             system_stop.assert_not_called()

@@ -42,6 +42,15 @@ class ArchiveComponentJobRunnerMixin:
             job = self._archive_jobs[safe_id(intent_id)]
             if job["state"] in {"running", "completed"}:
                 return self.archive_job_status(intent_id)
+            frozen = json.loads(job["raw"])
+            if (
+                frozen.get("kind") == "summary_regeneration"
+                and job["state"] == "cancelled"
+            ):
+                # A late Start must not turn a terminal user cancellation back
+                # into work. Check before adopting a reacquired permit or
+                # clearing the cancellation event.
+                return self.archive_job_status(intent_id)
             if borrowed and job.get("permit") is not permit:
                 return None
             if job.get("permit") is None:

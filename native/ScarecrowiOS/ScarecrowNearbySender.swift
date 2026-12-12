@@ -16,19 +16,18 @@ enum ScarecrowNearbyClientDeadline {
 }
 
 public protocol ScarecrowNearbySending: Sendable {
+    /// Authenticated pair that would receive the next send.
+    ///
+    /// This is required so every sender, including test doubles, makes its
+    /// destination explicit before the outbox can attempt delivery.
+    func destinationPairID() throws -> String?
+
     func send(
         record: ScarecrowOutboxRecord,
         packageDirectory: URL,
         onProgress: @Sendable @escaping (ScarecrowProgress) -> Void
     ) async throws -> ScarecrowNearbyReceiptEnvelope
 
-    /// The authenticated pair that would receive the next send. `nil` means
-    /// this sender has no pair evidence; a package then has no result owner.
-    func destinationPairID() throws -> String?
-}
-
-public extension ScarecrowNearbySending {
-    func destinationPairID() throws -> String? { nil }
 }
 
 /// Phone-side versioned result query. The phone asks only about a recording it
@@ -273,7 +272,11 @@ public final class ScarecrowKeychainNearbySender: ScarecrowNearbySending, Scarec
     ) async throws -> ScarecrowNearbyReceiptEnvelope {
         _ = try ScarecrowCanonicalSessionID.validate(record.sessionID)
         guard let pair = try keychain.selectedPair() else {
-            throw ScarecrowNearbyError.invalidFrame("no paired Mac")
+            throw ScarecrowOutboxError.destinationPairChanged
+        }
+        guard let destinationPairID = record.destinationPairID,
+              destinationPairID == pair.pairID else {
+            throw ScarecrowOutboxError.destinationPairChanged
         }
         return try await ScarecrowNearbySender(
             pair: pair,
@@ -313,7 +316,10 @@ public final class ScarecrowNearbySender: ScarecrowNearbySending, @unchecked Sen
         packageDirectory: URL,
         onProgress: @Sendable @escaping (ScarecrowProgress) -> Void
     ) async throws -> ScarecrowNearbyReceiptEnvelope {
-        try await ScarecrowNearbyCancellation.run { cancellation in
+        guard record.destinationPairID == pair.pairID else {
+            throw ScarecrowOutboxError.destinationPairChanged
+        }
+        return try await ScarecrowNearbyCancellation.run { cancellation in
             try await attempt(
                 record: record, packageDirectory: packageDirectory,
                 cancellation: cancellation, onProgress: onProgress)

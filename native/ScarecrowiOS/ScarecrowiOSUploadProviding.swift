@@ -28,6 +28,9 @@ public protocol ScarecrowiOSUploadProviding: AnyObject, Sendable {
     func recordingLibraryRecords() async throws -> [ScarecrowRecordingLibraryRecord]?
 
     @MainActor
+    func recordingLocalOnlyReasons() async -> [String: String]
+
+    @MainActor
     func commitRecordingToLibrary(
         sessionID: String,
         createdAt: Date,
@@ -112,6 +115,9 @@ public extension ScarecrowiOSUploadProviding {
 
     @MainActor
     func recordingLibraryRecords() async throws -> [ScarecrowRecordingLibraryRecord]? { nil }
+
+    @MainActor
+    func recordingLocalOnlyReasons() async -> [String: String] { [:] }
 
     @MainActor
     func commitRecordingToLibrary(

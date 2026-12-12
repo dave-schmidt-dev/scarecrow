@@ -5,6 +5,16 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 
 ## [Unreleased]
 
+### Fixed
+
+- An iPhone retry can no longer send a recording to a different Mac. The phone can recover if preparation stops before the first send. If it cannot confirm a previous upload's destination, the recording stays on the phone with Share Audio available.
+- After verifying the Mac's receipt, the phone saves delivery status in the outbox and recording library before removing the transfer copy. An interrupted cleanup can finish on retry.
+- On the Mac, phone-import holds require explicit Resume, which can recover a failed start.
+- Checking a failed file import no longer publishes it. Resume rechecks free space and can reuse a verified transcript.
+- The Mac reads the phone import index fewer times and avoids hashing unchanged audio on repeated scans. It rechecks the index before using the results.
+- A late Start can no longer undo a cancelled summary. After a lost reply, the Mac can check the original request and refresh the recording when completion is confirmed.
+- After Stop, equivalent terminal requests reuse their result. Shutdown has its own response and still shuts down. Discard returns `INVALID_STATE` without closing capture again.
+
 ## [0.6.0] - 2026-12-09
 
 ### Fixed

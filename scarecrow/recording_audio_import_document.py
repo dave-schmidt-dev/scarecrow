@@ -19,14 +19,37 @@ from .recording_document_io import ImportVerificationCache, _identity, _read_fil
 from .session_layout import diarization_path
 
 
-def _dependency_identity(session_dir: Path) -> tuple:
-    """Open the fixed audio-import dependencies without following links."""
+def _dependency_identity(
+    session_dir: Path,
+    *,
+    include_receipt: bool = True,
+    stable_directory: bool = False,
+) -> tuple:
+    """Stat fixed import dependencies with owner and permission checks.
+
+    Status proofs use only directory device/inode because unrelated sidecars
+    may appear during postprocessing; publication and document proofs retain
+    the full directory identity.
+    """
     from .audio_import_receipt import AUDIO_FILENAME, RECEIPT_FILENAME
 
     directory_fd = os.open(session_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        identity = [_identity(os.fstat(directory_fd))]
-        for name in (RECEIPT_FILENAME, AUDIO_FILENAME, "transcript.jsonl"):
+        info = os.fstat(directory_fd)
+        if (
+            not stat.S_ISDIR(info.st_mode)
+            or stat.S_IMODE(info.st_mode) & 0o022
+            or (hasattr(os, "getuid") and info.st_uid != os.getuid())
+        ):
+            raise DocumentValidationError("audio import directory permissions")
+        directory_identity = _identity(info)
+        if stable_directory:
+            directory_identity = directory_identity[:2]
+        dependencies = []
+        names = (AUDIO_FILENAME, "transcript.jsonl")
+        if include_receipt:
+            names = (RECEIPT_FILENAME, *names)
+        for name in names:
             fd = os.open(
                 name,
                 os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
@@ -34,14 +57,18 @@ def _dependency_identity(session_dir: Path) -> tuple:
             )
             try:
                 info = os.fstat(fd)
-                if not stat.S_ISREG(info.st_mode):
+                if (
+                    not stat.S_ISREG(info.st_mode)
+                    or stat.S_IMODE(info.st_mode) & 0o077
+                    or (hasattr(os, "getuid") and info.st_uid != os.getuid())
+                ):
                     raise DocumentValidationError(
-                        f"audio import dependency is not regular: {name}"
+                        f"audio import dependency permissions: {name}"
                     )
-                identity.append((name, _identity(info)))
+                dependencies.append((name, _identity(info)))
             finally:
                 os.close(fd)
-        return tuple(identity)
+        return directory_identity, tuple(dependencies)
     finally:
         os.close(directory_fd)
 
@@ -88,6 +115,95 @@ def validate_audio_import_provenance(
         except Exception:
             cache.audio_proofs.pop(key, None)
             raise
+
+
+def remember_audio_import_status(
+    session_dir: Path,
+    receipt: dict,
+    *,
+    cache: ImportVerificationCache | None,
+    expected_identity: tuple | None = None,
+) -> bool:
+    """Cache an already verified receipt only while its assets remain stable."""
+    session = Path(session_dir)
+    if (
+        cache is None
+        or receipt.get("recording_id") != session.name
+        or not isinstance(receipt.get("intent_id"), str)
+        or not isinstance(receipt.get("intent_digest"), str)
+    ):
+        return False
+    identity = _dependency_identity(session, stable_directory=True)
+    if expected_identity is not None and (
+        identity[0] != expected_identity[0][:2] or identity[1] != expected_identity[1]
+    ):
+        return False
+    key = str(session)
+    with cache.lock:
+        cache.audio_proofs[key] = (identity, dict(receipt))
+        cache.audio_proofs.move_to_end(key)
+        while len(cache.audio_proofs) > cache.capacity:
+            cache.audio_proofs.popitem(last=False)
+    return True
+
+
+def verify_audio_import_status(
+    session_dir: Path,
+    *,
+    intent_id: str,
+    intent_digest: str,
+    cache: ImportVerificationCache | None = None,
+) -> dict:
+    """Bounded, event-free status evidence for one published import.
+
+    Fresh or changed dependencies perform exactly one full validation with
+    before/after descriptor comparison; warm unchanged polls reuse the cached
+    verified receipt without parsing the transcript. This generic status
+    evidence stays distinct from the phone and document provenance proofs,
+    which own separate cache instances.
+    """
+    from .audio_import_receipt import validate_audio_import
+
+    session = Path(session_dir)
+    cache_key = str(session)
+    try:
+        before = _dependency_identity(session, stable_directory=True)
+    except (OSError, RecordingDocumentError):
+        if cache is not None:
+            with cache.lock:
+                cache.audio_proofs.pop(cache_key, None)
+        raise
+    if cache is not None:
+        with cache.lock:
+            cached = cache.audio_proofs.get(cache_key)
+            if cached is not None and cached[0] == before:
+                receipt = cached[1]
+                if (
+                    receipt.get("intent_id") != intent_id
+                    or receipt.get("intent_digest") != intent_digest
+                ):
+                    cache.audio_proofs.pop(cache_key, None)
+                    raise ValueError("audio_import_status_identity_mismatch")
+                cache.audio_proofs.move_to_end(cache_key)
+                if _dependency_identity(session, stable_directory=True) == before:
+                    return receipt
+                cache.audio_proofs.pop(cache_key, None)
+                raise ValueError("audio import changed during status verification")
+            cache.audio_proofs.pop(cache_key, None)
+    receipt = validate_audio_import(
+        session, intent_id=intent_id, intent_digest=intent_digest
+    )
+    if receipt.get("recording_id") != session.name:
+        raise ValueError("audio import recording address mismatch")
+    after = _dependency_identity(session, stable_directory=True)
+    if before != after:
+        raise ValueError("audio import changed during status verification")
+    if cache is not None:
+        with cache.lock:
+            cache.audio_proofs[cache_key] = (before, dict(receipt))
+            while len(cache.audio_proofs) > cache.capacity:
+                cache.audio_proofs.popitem(last=False)
+    return receipt
 
 
 def resolve_audio_import_receipt(
@@ -269,6 +385,8 @@ def bind_audio_import_memberships(
 __all__ = [
     "audio_import_display_evidence",
     "bind_audio_import_memberships",
+    "remember_audio_import_status",
     "resolve_audio_import_receipt",
     "validate_audio_import_provenance",
+    "verify_audio_import_status",
 ]

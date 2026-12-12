@@ -194,6 +194,35 @@ def test_passive_admission_coalesces_same_recording_input(tmp_path):
         runtime.shutdown()
 
 
+def test_lost_coalesced_submit_replays_its_cancelled_owner(tmp_path, monkeypatch):
+    runtime, session, _store = fixture(tmp_path)
+    capture_passive_admission(runtime, monkeypatch)
+    try:
+        first = request(runtime, session, intent="first")
+        coalesced = request(runtime, session, intent="lost-reply")
+        assert first.ok and first.payload["intent_id"] == "first"
+        assert coalesced.ok and coalesced.payload["intent_id"] == "first"
+        assert len(runtime._archive_jobs) == 1
+
+        assert runtime.cancel_archive_job("first")["state"] == "cancelled"
+        replay = request(runtime, session, intent="lost-reply")
+        assert replay.ok
+        assert replay.payload["intent_id"] == "first"
+        assert replay.payload["state"] == "cancelled"
+        assert len(runtime._archive_jobs) == 1
+
+        collision = request(runtime, session, intent="lost-reply", digest="d" * 64)
+        assert not collision.ok
+        assert len(runtime._archive_jobs) == 1
+
+        fresh = request(runtime, session, intent="fresh")
+        assert fresh.ok
+        assert fresh.payload["intent_id"] == "fresh"
+        assert len(runtime._archive_jobs) == 2
+    finally:
+        runtime.shutdown()
+
+
 def test_regeneration_selects_only_after_successful_generation(tmp_path):
     runtime, session, _store = fixture(tmp_path)
     (session / "summary.md").unlink()
@@ -231,6 +260,45 @@ def test_cancel_reaps_child_and_does_not_select_generated_version(tmp_path):
         assert child.closed
     finally:
         hold.set()
+        runtime.shutdown()
+
+
+def test_cancelled_deferred_summary_rejects_late_start_without_adopting_permit(
+    tmp_path,
+):
+    runtime, session, _store = fixture(tmp_path)
+    begin_calls = []
+    child_calls = []
+    original_begin = runtime.capture.begin_archive_model_job
+    original_lane = runtime._archive_lane_available
+    original_factory = runtime._archive_model_child_factory
+    runtime.capture.begin_archive_model_job = lambda callback: (
+        begin_calls.append(callback) or True
+    )
+    runtime._archive_lane_available = lambda: False
+    runtime._archive_model_child_factory = lambda *_args: child_calls.append(True)
+    try:
+        admitted = request(runtime, session)
+        assert admitted.ok and admitted.payload["state"] == "deferred"
+        assert runtime.cancel_archive_job("regen")["state"] == "cancelled"
+        with runtime._archive_jobs_lock:
+            assert runtime._archive_jobs["regen"].get("permit") is None
+
+        runtime._archive_lane_available = lambda: True
+        late = runtime.start_archive_job("regen")
+
+        assert late["state"] == "cancelled"
+        assert begin_calls == []
+        assert child_calls == []
+        assert (
+            runtime.document_store.load_document(session.name).summary_selection == {}
+        )
+        with runtime._archive_jobs_lock:
+            assert runtime._archive_jobs["regen"].get("permit") is None
+    finally:
+        runtime.capture.begin_archive_model_job = original_begin
+        runtime._archive_lane_available = original_lane
+        runtime._archive_model_child_factory = original_factory
         runtime.shutdown()
 
 

@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from scarecrow.atomic_io import fsync_directory
-from scarecrow.audio_import_receipt import AUDIO_FILENAME, validate_audio_import
+from scarecrow.audio_import_receipt import AUDIO_FILENAME, is_audio_import_address
 from scarecrow.capture_lifecycle import OperationKind
 from scarecrow.native_runtime.audio_import_commands import AudioImportCommandMixin
 from scarecrow.native_runtime.audio_import_finalization import (
@@ -80,6 +80,12 @@ from scarecrow.native_runtime.audio_import_storage import (
 from scarecrow.native_runtime.audio_import_worker import AudioImportWorkerMixin
 from scarecrow.native_runtime.phone_import_commands import PhoneImportCommandMixin
 from scarecrow.native_runtime.primitives import log
+from scarecrow.recording_audio_import_document import verify_audio_import_status
+from scarecrow.recording_document import (
+    RecordingDocumentError,
+    validate_session_address,
+)
+from scarecrow.recording_document_io import ImportVerificationCache
 
 
 class RuntimeAudioImportMixin(
@@ -93,6 +99,9 @@ class RuntimeAudioImportMixin(
     def _init_audio_import_jobs(self) -> None:
         self._audio_import_lock = threading.RLock()
         self._audio_import_jobs: dict[str, dict[str, Any]] = {}
+        # Generic status evidence stays distinct from the phone and document
+        # provenance proofs, which own their own cache instances.
+        self._audio_import_status_cache = ImportVerificationCache()
         root = self.document_store.recordings_root
         self._audio_import_root = root
         try:
@@ -231,46 +240,51 @@ class RuntimeAudioImportMixin(
             if not job["committed"] and not job["worker_running"]:
                 try:
                     self._reconcile_audio_import_job(job)
-                except (OSError, ValueError) as exc:
-                    job.update(
-                        state="failed",
-                        phase="failed",
-                        error=_import_error_code(exc),
-                    )
-                    self._persist_audio_import_job(job)
+                except (OSError, RecordingDocumentError, ValueError) as exc:
+                    failure = _import_error_code(exc)
+                    if (
+                        job["state"] != "failed"
+                        or job["phase"] != "failed"
+                        or job["error"] != failure
+                    ):
+                        job.update(
+                            state="failed",
+                            phase="failed",
+                            error=failure,
+                        )
+                        self._persist_audio_import_job(job)
             state = job["state"]
             phase = job["phase"]
+            error = job["error"]
+            status_errors = {
+                "committed_import_invalid",
+                "import_completion_unverified",
+                "invalid_import_processing_marker",
+            }
             committed = bool(job["committed"])
             recording_id = job["recording_id"]
             if committed and recording_id:
+                completion_unverified = False
                 try:
-                    directory = self.document_store.validate_address(recording_id)
-                    receipt = validate_audio_import(
+                    self.document_store.trash_fence.check(recording_id)
+                    directory = validate_session_address(
+                        self.document_store.recordings_root, recording_id
+                    )
+                    if not is_audio_import_address(directory.name):
+                        raise ValueError("audio_import_recording_address_invalid")
+                    receipt = verify_audio_import_status(
                         directory,
                         intent_id=job["intent_id"],
                         intent_digest=job["intent_digest"],
-                        verify_audio=False,
+                        cache=self._audio_import_status_cache,
                     )
                     if receipt["recording_id"] != recording_id:
                         raise ValueError("audio_import_recording_mismatch")
-                    marker_path = directory / ".active"
-                    if marker_path.is_symlink():
-                        raise ValueError("unsafe_import_processing_marker")
-                    if marker_path.exists():
-                        from scarecrow.session import read_active_marker
-
-                        marker = read_active_marker(directory)
-                        if (
-                            marker is None
-                            or marker.get("owner") != "local-capture"
-                            or marker.get("origin") != "audio-file-import"
-                            or marker.get("intent_id") != job["intent_id"]
-                            or marker.get("intent_digest") != job["intent_digest"]
-                        ):
-                            state, phase = "failed", "failed"
-                            if not job["error"]:
-                                job["error"] = "invalid_import_processing_marker"
-                        elif marker.get("import_held") is True:
+                    marker = self._verify_import_processing_marker(
+                        directory, job, allow_missing=True
+                    )
+                    if marker is not None:
+                        if marker.get("import_held") is True:
                             running = self._import_processing_running(directory)
                             state, phase = (
                                 ("processing", "held") if running else ("held", "held")
@@ -292,12 +306,15 @@ class RuntimeAudioImportMixin(
                             state, phase = "processing", "postprocessing"
                         else:
                             state, phase = "committed", "postprocessing"
-                            job["error"] = "import_completion_unverified"
-                except (OSError, ValueError):
-                    if job["state"] not in {"failed", "cancelled"}:
-                        state, phase = "failed", "failed"
-                        if not job["error"]:
-                            job["error"] = "committed_import_invalid"
+                            completion_unverified = True
+                    if completion_unverified:
+                        error = "import_completion_unverified"
+                    elif error in status_errors:
+                        error = None
+                except (OSError, RecordingDocumentError, ValueError):
+                    state, phase = "failed", "failed"
+                    if error is None or error in status_errors:
+                        error = "committed_import_invalid"
             result = {
                 "schema_version": 1,
                 "stage_id": job["stage_id"],
@@ -309,12 +326,22 @@ class RuntimeAudioImportMixin(
                 "total_frames": job["total_frames"],
                 "committed": committed,
                 "recording_id": recording_id,
-                "error": job["error"],
+                "error": error,
                 "stage_claimed": bool(job["stage_claimed"]),
             }
-            if state in {"failed", "completed", "held", "processing", "committed"}:
+            if state in {"failed", "completed", "held", "processing", "committed"} and (
+                job["state"],
+                job["phase"],
+                job["error"],
+            ) != (
+                state,
+                phase,
+                error,
+            ):
+                # Warm unchanged polls never replace the durable journal.
                 job["state"] = state
                 job["phase"] = phase
+                job["error"] = error
                 job["updated_at"] = (
                     datetime.now().astimezone().isoformat(timespec="seconds")
                 )
@@ -367,6 +394,7 @@ class RuntimeAudioImportMixin(
             raise ValueError("audio_import_runtime_closed")
         if _available_bytes(self._audio_import_root) < _IMPORT_FREE_SPACE_FLOOR:
             raise ValueError("audio_import_free_space_floor")
+        start_worker = False
         with self._audio_import_lock, self._audio_import_file_lock():
             existing_path = self._map_path(stage_id)
             if existing_path.exists() or existing_path.is_symlink():
@@ -380,6 +408,8 @@ class RuntimeAudioImportMixin(
                 if claim.get("manifest") != manifest:
                     raise ValueError("audio_import_stage_collision")
                 self._import_capture_admitted()
+                # Begin is idempotent for an existing intent. Only Resume
+                # retries a worker after its first admission attempt.
             else:
                 _ensure_private_directory(self._audio_import_inbox)
                 active_jobs = sum(
@@ -471,7 +501,9 @@ class RuntimeAudioImportMixin(
                 fsync_directory(directory)
                 fsync_directory(self._audio_import_map_root)
                 self._audio_import_jobs[intent_id] = job
-        self._start_import_audio_worker(job)
+                start_worker = True
+        if start_worker:
+            self._start_import_audio_worker(job)
         return self._status_for_job(job)
 
     def _start_import_audio_worker(self, job: dict[str, Any]) -> dict[str, Any]:
@@ -480,7 +512,7 @@ class RuntimeAudioImportMixin(
                 try:
                     if self._reconcile_audio_import_job(job):
                         return self._status_for_job(job)
-                except (OSError, ValueError) as exc:
+                except (OSError, RecordingDocumentError, ValueError) as exc:
                     job.update(
                         state="failed",
                         phase="failed",

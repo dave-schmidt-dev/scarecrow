@@ -20,6 +20,7 @@ final class ScarecrowPendingDeliveryTests: XCTestCase {
         init(_ script: [Error] = []) { self.script = script }
 
         var attempts: Int { lock.withLock { sentSessionIDs.count } }
+        func destinationPairID() throws -> String? { "test-pair" }
 
         func send(
             record: ScarecrowOutboxRecord,

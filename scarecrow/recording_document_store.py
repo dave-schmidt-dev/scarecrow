@@ -260,9 +260,21 @@ class RecordingDocumentStore(RecordingMutationsMixin):
         with self.trash_fence.admission(address):
             return self._load_document(address, _resolve_summary=_resolve_summary)
 
-    def _load_document(self, address: str, *, _resolve_summary=True):
+    def _load_document(
+        self,
+        address: str,
+        *,
+        _resolve_summary=True,
+        phone_admission_evidence: dict | None = None,
+        phone_index_snapshot=None,
+    ):
         """Project source and corrections while the caller retains admission."""
         session_dir = self.validate_address(address)
+        if phone_admission_evidence is not None and (
+            phone_admission_evidence.get("directory") != session_dir
+            or phone_admission_evidence.get("directory_name") != session_dir.name
+        ):
+            raise DocumentValidationError("phone import evidence address changed")
         from .audio_import_receipt import is_audio_import_address
         from .recording_audio_import_document import (
             validate_audio_import_provenance,
@@ -278,6 +290,8 @@ class RecordingDocumentStore(RecordingMutationsMixin):
             session_dir,
             audio_import_receipt=audio_import_receipt,
             verification_cache=self._import_cache,
+            phone_admission_evidence=phone_admission_evidence,
+            phone_index_snapshot=phone_index_snapshot,
         )
 
         summary_text = None
@@ -308,11 +322,15 @@ class RecordingDocumentStore(RecordingMutationsMixin):
             session_dir / "phone_import.json"
         ).exists():
             try:
-                from .recording_document import verify_import_provenance
+                from .recording_document_io import verify_import_provenance
 
-                verify_import_provenance(
-                    self.recordings_root, session_dir, self._import_cache
-                )
+                if phone_admission_evidence is None:
+                    verify_import_provenance(
+                        self.recordings_root,
+                        session_dir,
+                        self._import_cache,
+                        phone_index_snapshot=phone_index_snapshot,
+                    )
             except (OSError, ValueError, RecordingDocumentError) as exc:
                 is_read_only = True
                 conflict_reason = f"unverified imported recording: {exc}"
@@ -500,6 +518,8 @@ class RecordingDocumentStore(RecordingMutationsMixin):
                     audio_import_receipt=audio_import_receipt,
                     entries=doc.entries,
                     verification_cache=self._import_cache,
+                    phone_admission_evidence=phone_admission_evidence,
+                    phone_index_snapshot=phone_index_snapshot,
                 )
             voice = corrections.get(VOICE_KEY, {}).get("value", {})
             doc.voice_assignments = voice.get("assignments", {})

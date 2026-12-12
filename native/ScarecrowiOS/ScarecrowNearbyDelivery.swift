@@ -97,6 +97,15 @@ public final class LiveScarecrowiOSUploader: @unchecked Sendable, ScarecrowiOSUp
         return await recordingLibrary.allRecords()
     }
 
+    public func recordingLocalOnlyReasons() async -> [String: String] {
+        do {
+            try await prepare()
+            return await outbox?.localOnlyReasons() ?? [:]
+        } catch {
+            return [:]
+        }
+    }
+
     public func commitRecordingToLibrary(
         sessionID: String,
         createdAt: Date,
@@ -162,15 +171,18 @@ public final class LiveScarecrowiOSUploader: @unchecked Sendable, ScarecrowiOSUp
     }
 
     public func renameRecording(sessionID: String, title: String?) async throws {
+        try await prepareRecordingLibrary()
         try await recordingLibrary.rename(sessionID: sessionID, to: title)
     }
 
     public func editRecordingDetails(sessionID: String, details: String?) async throws {
+        try await prepareRecordingLibrary()
         try await recordingLibrary.editDetails(sessionID: sessionID, details: details)
     }
 
     public func recordingAssetURL(sessionID: String) async throws -> URL {
-        try await recordingLibrary.validatedAssetURL(for: sessionID)
+        try await prepareRecordingLibrary()
+        return try await recordingLibrary.validatedAssetURL(for: sessionID)
     }
 
     public func recoverLegacyIncompleteLocalRecord(

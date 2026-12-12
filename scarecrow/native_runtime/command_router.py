@@ -80,6 +80,7 @@ class CommandRouterMixin(LiveSpeakersMixin, LiveSummaryMixin, AgendaMixin):
         generation, lease, and bounded executor without inventing a second
         command on the bridge.
         """
+        kind = self.lifecycle._normalize_kind(kind)
 
         def execute(token: OperationToken) -> object:
             bind = getattr(self.capture, "bind_operation", None)
@@ -97,30 +98,17 @@ class CommandRouterMixin(LiveSpeakersMixin, LiveSummaryMixin, AgendaMixin):
             OperationKind.CLEANUP_AFTER_EXIT,
         }
         if terminal:
-            with self._terminal_operation_lock:
-                if self._terminal_operation_handle is not None:
-                    handle = self._terminal_operation_handle
-                else:
-                    active = self.lifecycle.active
-                    if active is not None:
-                        self.lifecycle.expire(
-                            active.token.operation_id,
-                            reason="superseded by terminal capture operation",
-                        )
-                    handle = self.lifecycle.dispatch_operation(
-                        kind,
-                        execute,
-                        operation_id=operation_id,
-                        deadline=deadline,
-                        metadata=metadata,
-                        on_complete=on_complete,
-                    )
-                    self._terminal_operation_handle = handle
-                    return handle
-            self._replay_terminal_completion(
-                handle, operation_id or handle.operation_id, on_complete
+            return self._dispatch_terminal_latched(
+                kind,
+                kind.value,
+                operation_id or kind.value,
+                execute,
+                operation_id=operation_id,
+                deadline=deadline,
+                metadata=metadata,
+                success=None,
+                on_complete=on_complete,
             )
-            return handle
         return self.lifecycle.dispatch_operation(
             kind,
             execute,

@@ -251,7 +251,11 @@ def _dependency(path: Path, limit: int) -> tuple[bytes, tuple]:
 
 
 def verify_import_provenance(
-    root: Path, session: Path, cache: ImportVerificationCache | None = None
+    root: Path,
+    session: Path,
+    cache: ImportVerificationCache | None = None,
+    *,
+    phone_index_snapshot=None,
 ) -> None:
     """Verify current receipt/source/index and reuse only exact verified asset proofs.
 
@@ -269,9 +273,17 @@ def verify_import_provenance(
             receipt_bytes, receipt_identity = _dependency(
                 session / "phone_import.json", 1024**2
             )
-            index_bytes, index_identity = _dependency(
-                root / ".native-import-index.json", MAX_DOCUMENT_BYTES
-            )
+            if phone_index_snapshot is None:
+                index_bytes, index_identity = _dependency(
+                    root / ".native-import-index.json", MAX_DOCUMENT_BYTES
+                )
+            else:
+                if Path(phone_index_snapshot.root) != Path(root).resolve():
+                    raise DocumentValidationError(
+                        "phone import index snapshot belongs to another root"
+                    )
+                index_bytes = phone_index_snapshot.raw
+                index_identity = phone_index_snapshot.identity
             try:
                 _, source_identity = _dependency(
                     session / "transcript.jsonl", MAX_DOCUMENT_BYTES
@@ -281,7 +293,12 @@ def verify_import_provenance(
                 # transcript. Its exact receipt and immutable assets still
                 # form a verified source identity for the recording document.
                 source_identity = None
-            receipt, index = json.loads(receipt_bytes), json.loads(index_bytes)
+            receipt = json.loads(receipt_bytes)
+            index = (
+                json.loads(index_bytes)
+                if phone_index_snapshot is None
+                else phone_index_snapshot.entries
+            )
             if (
                 not isinstance(receipt, dict)
                 or receipt.get("v") != 1
@@ -357,7 +374,7 @@ def verify_import_provenance(
                     raise DocumentValidationError(
                         "import asset changed during verification"
                     )
-            for path, identity, limit in (
+            dependencies = (
                 (session / "phone_import.json", receipt_identity, 1024**2),
                 (
                     root / ".native-import-index.json",
@@ -365,7 +382,16 @@ def verify_import_provenance(
                     MAX_DOCUMENT_BYTES,
                 ),
                 (session / "transcript.jsonl", source_identity, MAX_DOCUMENT_BYTES),
-            ):
+            )
+            for path, identity, limit in dependencies:
+                if (
+                    phone_index_snapshot is not None
+                    and path.name == ".native-import-index.json"
+                ):
+                    # The operation-scoped snapshot is re-read by its owner at
+                    # the next effect/return boundary. Generic callers retain
+                    # per-proof reads and checks below.
+                    continue
                 if identity is None:
                     try:
                         path.stat(follow_symlinks=False)
@@ -460,6 +486,8 @@ def load_source_entries(
     *,
     audio_import_receipt: dict | None = None,
     verification_cache=None,
+    phone_admission_evidence: dict | None = None,
+    phone_index_snapshot=None,
 ):
     """Load immutable source anchors and explicit producer membership fields."""
     from .recording_document import (
@@ -518,7 +546,11 @@ def load_source_entries(
         )
 
         entries, _evidence = project_phone_import_speaker_evidence(
-            session_dir, entries, verification_cache=verification_cache
+            session_dir,
+            entries,
+            verification_cache=verification_cache,
+            admission_evidence=phone_admission_evidence,
+            phone_index_snapshot=phone_index_snapshot,
         )
     elif any(
         path.exists() or path.is_symlink()
@@ -668,6 +700,7 @@ def load_display_evidence(
     entries: list | None = None,
     verification_cache=None,
     phone_admission_evidence: dict | None = None,
+    phone_index_snapshot=None,
 ) -> dict:
     """Load legacy display inputs without promoting them to membership evidence."""
     from .recording_audio_import_document import (
@@ -695,6 +728,7 @@ def load_display_evidence(
             entries,
             verification_cache=verification_cache,
             admission_evidence=phone_admission_evidence,
+            phone_index_snapshot=phone_index_snapshot,
         )
         return evidence
     journal = ARCHIVE_TURN_SPANS.at(session_dir)

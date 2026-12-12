@@ -38,6 +38,8 @@ final class ScarecrowSavedRecordingIntegrationTests: XCTestCase {
             self.receiptDigest = receiptDigest
         }
 
+        nonisolated func destinationPairID() throws -> String? { "test-pair" }
+
         func send(record: ScarecrowOutboxRecord, packageDirectory: URL,
                   onProgress: @Sendable @escaping (ScarecrowProgress) -> Void) async throws -> ScarecrowNearbyReceiptEnvelope {
             sent.append(.init(record: record,
@@ -69,7 +71,7 @@ final class ScarecrowSavedRecordingIntegrationTests: XCTestCase {
         XCTAssertEqual(digest(events), sourceManifest.eventsSHA256)
 
         // Preserve every raw event, including unknown kinds. This restores a
-        // persisted, verified library; Phase 1 separately exercises actual Stop
+        // persisted, verified library before its first send. Phase 1 exercises actual Stop
         // enrollment. Re-encoding EventsAsset here would drop the future kind.
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("saved-phone-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -84,7 +86,7 @@ final class ScarecrowSavedRecordingIntegrationTests: XCTestCase {
         let record = ScarecrowRecordingLibraryRecord(sessionID: runtimeSessionID,
             createdAt: sourceManifest.createdAt, audioByteCount: Int64(audio.count), audioSHA256: digest(audio),
             eventsFileName: "iphone_events.jsonl", eventsByteCount: Int64(events.count), eventsSHA256: digest(events),
-            hasVerifiedIPhoneAsset: true, updatedAt: sourceManifest.createdAt)
+            hasVerifiedIPhoneAsset: true, firstSendEligible: true, updatedAt: sourceManifest.createdAt)
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         try encoder.encode([record]).write(to: libraryDirectory.appendingPathComponent("recording_library.json"), options: .atomic)
@@ -129,6 +131,7 @@ final class ScarecrowSavedRecordingIntegrationTests: XCTestCase {
         XCTAssertTrue(outbox.hasRetainedBytes(for: runtimeSessionID))
         let unacknowledged = await library.record(for: runtimeSessionID)
         XCTAssertEqual(unacknowledged?.hasVerifiedMacAsset, false)
+        XCTAssertEqual(unacknowledged?.firstSendEligible, false)
         XCTAssertEqual(try Data(contentsOf: libraryAudio), audio)
         XCTAssertEqual(try Data(contentsOf: libraryEvents), events)
 

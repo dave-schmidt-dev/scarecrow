@@ -652,6 +652,10 @@ public struct ScarecrowOutboxRecord: Codable, Equatable, Sendable, Identifiable 
     /// a later re-pair can never claim the earlier pair's results. Nil means no
     /// provable owner (for example a legacy journal row).
     public var destinationPairID: String?
+    /// Nil distinguishes older rows that cannot prove they were never sent.
+    /// New rows record false until a real destination is durably bound before
+    /// the first upload attempt.
+    public var deliveryAttempted: Bool?
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -672,6 +676,7 @@ public struct ScarecrowOutboxRecord: Codable, Equatable, Sendable, Identifiable 
         case isMarkedIncomplete = "is_marked_incomplete"
         case failureDisposition = "failure_disposition"
         case destinationPairID = "destination_pair_id"
+        case deliveryAttempted = "delivery_attempted"
     }
 
     public init(
@@ -692,7 +697,8 @@ public struct ScarecrowOutboxRecord: Codable, Equatable, Sendable, Identifiable 
         updatedAt: Date = Date(),
         isMarkedIncomplete: Bool = false,
         failureDisposition: ScarecrowTransferFailureDisposition? = nil,
-        destinationPairID: String? = nil
+        destinationPairID: String? = nil,
+        deliveryAttempted: Bool? = false
     ) {
         self.id = id ?? sessionID
         self.sessionID = sessionID
@@ -712,5 +718,6 @@ public struct ScarecrowOutboxRecord: Codable, Equatable, Sendable, Identifiable 
         self.isMarkedIncomplete = isMarkedIncomplete
         self.failureDisposition = failureDisposition
         self.destinationPairID = destinationPairID
+        self.deliveryAttempted = deliveryAttempted
     }
 }

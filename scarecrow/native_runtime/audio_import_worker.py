@@ -32,6 +32,10 @@ class AudioImportWorkerMixin:
                 or not self.accepting
             ):
                 raise InterruptedError("audio_import_cancelled")
+            if self._recover_import_publication(job):
+                # A receipt-complete stage publishes without retranscribing;
+                # postprocessing still starts after the permit is released.
+                return
             self._restore_import_checkpoint(job)
             with job["lock"]:
                 job.update(state="running", phase="transcribing", error=None)

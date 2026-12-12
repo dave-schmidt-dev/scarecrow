@@ -174,6 +174,7 @@ final class ScarecrowNearbyRetryTests: XCTestCase {
         }
 
         func release() { releaseWaiter?.resume(); releaseWaiter = nil }
+        nonisolated func destinationPairID() throws -> String? { "test-pair" }
 
         func send(record: ScarecrowOutboxRecord, packageDirectory: URL,
                   onProgress: @Sendable @escaping (ScarecrowProgress) -> Void) async throws -> ScarecrowNearbyReceiptEnvelope {
@@ -360,6 +361,7 @@ final class ScarecrowNearbyRetryTests: XCTestCase {
         private let lock = NSLock()
         private var count = 0
         var attempts: Int { lock.withLock { count } }
+        func destinationPairID() throws -> String? { "test-pair" }
 
         func send(
             record: ScarecrowOutboxRecord,
@@ -458,6 +460,7 @@ final class ScarecrowNearbyRetryTests: XCTestCase {
         private var count = 0
 
         var attempts: Int { lock.withLock { count } }
+        func destinationPairID() throws -> String? { "test-pair" }
 
         init(shouldFail: Bool = false, shouldCancel: Bool = false, terminalContentInvalid: Bool = false) {
             self.shouldFail = shouldFail

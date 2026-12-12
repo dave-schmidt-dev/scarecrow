@@ -283,11 +283,12 @@ final class ScarecrowPhoneProcessingAdmissionTests: XCTestCase {
         let committed = try await committer.commit(package, pairID: pairID, onProgress: { _ in })
         let directory = try XCTUnwrap(committed.receiptURL).deletingLastPathComponent()
         var admitCalls = 0
-        let owner = ScarecrowPhoneProcessingAdmission(recordingsDirectory: destination) { name, _ in
+        let owner = ScarecrowPhoneProcessingAdmission(recordingsDirectory: destination) { name, payload in
             guard name == "phone_import_admit" else {
                 XCTFail("unexpected command \(name)")
                 return [:]
             }
+            XCTAssertEqual(payload["resume"] as? Bool, false, "automatic publication must not request hold release")
             admitCalls += 1
             let busy = admitCalls == 1
             return [
@@ -343,6 +344,55 @@ final class ScarecrowPhoneProcessingAdmissionTests: XCTestCase {
         owner.notePublished(pairID: pairID, result: committed)
         try await Task.sleep(nanoseconds: 1_300_000_000)
         XCTAssertEqual(admitCalls, 1, "an explicit hold must remain user controlled")
+    }
+
+    func testExplicitResumeRequestsHoldRelease() async throws {
+        let destination = try temporaryDirectory(for: self)
+        var commandName: String?
+        var sentPayload: [String: Any]?
+        let owner = ScarecrowPhoneProcessingAdmission(recordingsDirectory: destination) { name, payload in
+            commandName = name
+            sentPayload = payload
+            return [
+                "directory": "recording",
+                "session_id": "11111111-1111-4111-8111-111111111111",
+                "pair_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+                "intent_id": "11111111-1111-4111-8111-111111111111",
+                "intent_digest": String(repeating: "a", count: 64),
+                "state": "processing",
+                "phase": NSNull(),
+                "held": false,
+                "defer_reason": NSNull(),
+                "completed": false,
+                "transfer_received": true,
+            ]
+        }
+
+        _ = try await owner.resume(
+            directory: "recording",
+            pairID: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            intentID: "11111111-1111-4111-8111-111111111111",
+            intentDigest: String(repeating: "a", count: 64))
+        XCTAssertEqual(commandName, "phone_import_resume")
+        XCTAssertEqual(sentPayload?["resume"] as? Bool, true)
+    }
+
+    func testStartupReconcileRetriesAChangedIndexAfterBusyResponse() async throws {
+        let destination = try temporaryDirectory(for: self)
+        let retried = expectation(description: "Re-read the import index")
+        var calls = 0
+        let owner = ScarecrowPhoneProcessingAdmission(recordingsDirectory: destination) { name, _ in
+            XCTAssertEqual(name, "phone_import_reconcile")
+            calls += 1
+            if calls == 1 {
+                throw ScarecrowBridgeClientError.commandFailed("phone_import_busy", code: "busy")
+            }
+            retried.fulfill()
+            return ["results": []]
+        }
+        owner.reconcileOnStartup()
+        await fulfillment(of: [retried], timeout: 5)
+        XCTAssertEqual(calls, 2)
     }
 
     func testStartupReconcileRetriesBusyImportUntilProcessorIsIdle() async throws {

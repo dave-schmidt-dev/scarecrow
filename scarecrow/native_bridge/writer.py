@@ -31,14 +31,22 @@ class _QueuedFrame(bytes):
     """One byte-compatible frame with its local send-order position."""
 
     order: int
+    close_after: bool
     # A full ``live_speakers`` frame the writer may send as a delta, and the
     # message it encodes (read-only from here on).
     live_speakers = False
     message: Mapping[str, object] | None = None
 
-    def __new__(cls, frame: bytes, order: int) -> _QueuedFrame:
+    def __new__(
+        cls,
+        frame: bytes,
+        order: int,
+        *,
+        close_after: bool = False,
+    ) -> _QueuedFrame:
         queued = super().__new__(cls, frame)
         queued.order = order
+        queued.close_after = close_after
         return queued
 
 
@@ -77,6 +85,8 @@ class _SocketWriter:
         self._last_meter_log = time.monotonic()
         self._last_meter_snapshot = (0, 0, 0, 0, 0)
         self._stop = threading.Event()
+        self._close_after_requested = threading.Event()
+        self._after_close_stop_event: threading.Event | None = None
         self._close_lock = threading.Lock()
         self._thread = threading.Thread(
             target=self._run, name="scarecrow-bridge-writer", daemon=True
@@ -94,17 +104,31 @@ class _SocketWriter:
         event_name: str | None = None,
         is_archive: bool = False,
         is_archive_control: bool = False,
+        close_after: bool = False,
+        stop_event: threading.Event | None = None,
     ) -> bool:
         if self._stop.is_set():
+            if close_after:
+                self._register_close_after_stop_event(stop_event)
+                self._finish_close_after()
             return False
         try:
             frame = encode_frame(message)
         except BridgeProtocolError:
             log.exception("failed to encode bridge message")
+            if close_after:
+                self._register_close_after_stop_event(stop_event)
+                self._finish_close_after()
+            return False
+        if close_after and (event_name is not None or is_archive or is_archive_control):
+            self._register_close_after_stop_event(stop_event)
+            self._finish_close_after()
+            return False
+        if not close_after and self._close_after_requested.is_set():
             return False
         if event_name == EventName.METER.value:
             with self._meter_lock:
-                if self._stop.is_set():
+                if self._stop.is_set() or self._close_after_requested.is_set():
                     return False
                 self._meter_received += 1
                 payload = message.get("payload")
@@ -123,12 +147,16 @@ class _SocketWriter:
             self._log_meter_stats()
             return True
         if is_archive_control:
+            if self._close_after_requested.is_set():
+                return False
             try:
                 self.archive_control_queue.put_nowait(frame)
                 return True
             except Full:
                 return False
         if is_archive:
+            if self._close_after_requested.is_set():
+                return False
             try:
                 # Dedicated bounded archive queue: archive traffic never
                 # evicts capture frames.
@@ -137,65 +165,110 @@ class _SocketWriter:
             except Full:
                 return False
         processing_step = self._processing_step(message, event_name)
+        queue_failed = False
+        stop_won = False
+        duplicate_terminal = False
         with self._outbound_lock:
             if self._stop.is_set():
-                return False
-            self._outbound_order += 1
-            queued = _QueuedFrame(frame, self._outbound_order)
-            if event_name == EventName.LIVE_SPEAKERS.value:
-                queued.live_speakers, queued.message = True, message
-            if processing_step is not None:
-                if processing_step in self._pending_processing_steps:
-                    with self._meter_lock:
-                        self.dropped += 1
-                # The protocol has seven step names, so this latest-state
-                # lane remains bounded independently of the ordinary FIFO.
-                self._pending_processing_steps[processing_step] = queued
-                return True
-            if event_name == EventName.STATE.value:
-                if self._pending_state_event is not None:
-                    with self._meter_lock:
-                        self.dropped += 1
-                self._pending_state_event = queued
-                return True
-            try:
-                self.queue.put_nowait(queued)
-                return True
-            except Full:
-                # Preserve the existing bounded-queue policy for ordinary
-                # non-meter events.
-                with contextlib.suppress(Empty):
-                    self.queue.get_nowait()
-                with self._meter_lock:
-                    self.dropped += 1
+                stop_won = close_after
+            elif self._close_after_requested.is_set():
+                duplicate_terminal = close_after
+            else:
+                if close_after:
+                    self._close_after_requested.set()
+                    self._after_close_stop_event = stop_event
+                self._outbound_order += 1
+                queued = _QueuedFrame(
+                    frame,
+                    self._outbound_order,
+                    close_after=close_after,
+                )
+                if event_name == EventName.LIVE_SPEAKERS.value:
+                    queued.live_speakers, queued.message = True, message
+                if processing_step is not None:
+                    if processing_step in self._pending_processing_steps:
+                        with self._meter_lock:
+                            self.dropped += 1
+                    # This latest-state lane is bounded by the step-name set.
+                    self._pending_processing_steps[processing_step] = queued
+                    return True
+                if event_name == EventName.STATE.value:
+                    if self._pending_state_event is not None:
+                        with self._meter_lock:
+                            self.dropped += 1
+                    self._pending_state_event = queued
+                    return True
                 try:
                     self.queue.put_nowait(queued)
                     return True
                 except Full:
-                    return False
+                    # Use the normal bounded queue policy for the final frame.
+                    with contextlib.suppress(Empty):
+                        self.queue.get_nowait()
+                    with self._meter_lock:
+                        self.dropped += 1
+                    try:
+                        self.queue.put_nowait(queued)
+                        return True
+                    except Full:
+                        queue_failed = close_after
+        if duplicate_terminal or stop_won:
+            self._register_close_after_stop_event(stop_event)
+        if stop_won or queue_failed:
+            self._finish_close_after()
+        return False
+
+    def _register_close_after_stop_event(
+        self, stop_event: threading.Event | None
+    ) -> None:
+        """Attach the server stop signal to this writer's terminal drain."""
+        if stop_event is None:
+            return
+        with self._outbound_lock:
+            if self._after_close_stop_event is None:
+                self._after_close_stop_event = stop_event
+            run_now = (
+                self._stop.is_set() or self._after_close_stop_event is not stop_event
+            )
+        if run_now:
+            stop_event.set()
+
+    def _finish_close_after(self) -> None:
+        """Wake the reader and request server stop after terminal output ends."""
+        self._stop.set()
+        with contextlib.suppress(OSError):
+            self.conn.shutdown(socket.SHUT_RD)
+        with self._outbound_lock:
+            stop_event = self._after_close_stop_event
+        if stop_event is not None:
+            stop_event.set()
 
     def close(self) -> None:
         """Stop the writer without attempting to join its own thread."""
         with self._close_lock:
-            with self._meter_lock:
-                self._stop.set()
-                if self._pending_meter is not None:
-                    self._pending_meter = None
-                    self._meter_shutdown_dropped += 1
-                    self.dropped += 1
-            with self._outbound_lock:
-                if (
-                    self._pending_processing_steps
-                    or self._pending_state_event is not None
-                ):
-                    with self._meter_lock:
-                        self.dropped += len(self._pending_processing_steps) + int(
-                            self._pending_state_event is not None
-                        )
-                    self._pending_processing_steps.clear()
-                    self._pending_state_event = None
+            drain_terminal = (
+                self._close_after_requested.is_set() and not self._stop.is_set()
+            )
+            if not drain_terminal:
+                with self._meter_lock:
+                    self._stop.set()
+                    if self._pending_meter is not None:
+                        self._pending_meter = None
+                        self._meter_shutdown_dropped += 1
+                        self.dropped += 1
+                with self._outbound_lock:
+                    if (
+                        self._pending_processing_steps
+                        or self._pending_state_event is not None
+                    ):
+                        with self._meter_lock:
+                            self.dropped += len(self._pending_processing_steps) + int(
+                                self._pending_state_event is not None
+                            )
+                        self._pending_processing_steps.clear()
+                        self._pending_state_event = None
             join_writer = self._thread.is_alive()
-            if join_writer:
+            if join_writer and not drain_terminal:
                 with contextlib.suppress(Full):
                     self.queue.put_nowait(None)
                 with contextlib.suppress(Full):
@@ -203,7 +276,13 @@ class _SocketWriter:
         if join_writer and self._thread is not threading.current_thread():
             self._thread.join(timeout=WRITER_JOIN_TIMEOUT)
             if self._thread.is_alive():
+                if drain_terminal:
+                    self._finish_close_after()
                 raise TimeoutError("bridge writer did not stop before the deadline")
+        if drain_terminal and (
+            not join_writer or self._thread is threading.current_thread()
+        ):
+            self._finish_close_after()
         self._log_meter_stats(force=True)
 
     def runs_on_current_thread(self) -> bool:
@@ -211,6 +290,13 @@ class _SocketWriter:
         return self._thread is threading.current_thread()
 
     def _run(self) -> None:
+        try:
+            self._write_loop()
+        finally:
+            if self._close_after_requested.is_set():
+                self._finish_close_after()
+
+    def _write_loop(self) -> None:
         nonmeter_frames_since_meter = 0
         queued_frame: _QueuedFrame | None = None
         while not self._stop.is_set():
@@ -269,6 +355,11 @@ class _SocketWriter:
                         self._meter_send_errors += 1
                 self._stop.set()
                 self._log_meter_stats(force=True)
+                return
+            if getattr(frame, "close_after", False):
+                # Deliver the queued response before waking the reader. This
+                # preserves wire order and prevents the server's stop path
+                # from closing the connection ahead of the response.
                 return
             if is_meter:
                 with self._meter_lock:

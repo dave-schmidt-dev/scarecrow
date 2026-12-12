@@ -976,6 +976,29 @@ connection, so the phone retries later. A pairing peer must finish the commit/re
 exchange within the 10 s handshake lease or lose the single pairing slot; after a
 verified reveal the human code check is bounded by the two-minute window.
 
+The phone durably records a package's Mac pairing before sending any audio.
+Every retry stays bound to that pairing, including after a lost acknowledgement.
+If staging stops before the first send, the phone can rebuild the package from
+its library. The library records that a new recording is unsent and clears that
+evidence durably before sending audio. If the outbox is lost after an attempt,
+the phone cannot prove the original destination. That recording stays on the
+phone with Share Audio available, as do older transfers with an unknown owner
+and transfers bound to a different Mac. Unrelated transfers can still proceed.
+
+After verifying the Mac's receipt, the phone saves the acknowledgement in the
+outbox and marks the recording as sent in its library. Only then can it remove
+the staged transfer copy. If interrupted, the phone resumes from the saved
+outbox state. The original recording remains in the library. Re-pairing gives
+the Mac a new pairing ID without changing the recording or package identity.
+
+On the Mac, phone-import Status, Hold and result-page reads use verified import
+data and recheck for changes before actions or returning results. Automatic
+delivery preserves the processing hold. The wire `resume` Boolean remains for
+older runtimes, where omitting it defaults to `true`. The current runtime accepts
+and type-checks the field but ignores it when deciding whether to release a hold.
+Only explicit Resume on the Mac (`phone_import_resume`) releases the hold, and
+Resume can also recover a failed processing start.
+
 The [saved-recording contract](docs/ios-mac-saved-recording-contract.md) defines
 UUID/manifest/source/receipt identities, immutable originals, revisioned document
 edit/export anchors, the initial-projection trust limit, end-to-end retry through
@@ -1308,6 +1331,11 @@ Recover for the selected Recordings row resumes only when its marker and either
 the absence of a checkpoint or an exact recognized version-2 pre-step-admission
 checkpoint qualify; malformed, ambiguous and unsupported recovery candidates
 fail closed, and already-completed destructive steps are not repeated.
+
+After Stop, equivalent retries reuse its result even with a new operation ID.
+Discard returns `INVALID_STATE` without closing capture a second time. Shutdown
+receives its own response and closes the runtime. Once it finishes, only another
+Shutdown can reuse that result.
 
 After Stop, Capture keeps the speaker transcript visible, including while it
 resynchronizes; notes use the same elapsed-time labels as speaker turns. Process
@@ -1799,6 +1827,14 @@ where you selected it. The library identifies the single audio track as
 the recording appears, you can pause processing and resume it from Recordings
 without transcribing it again.
 
+File-import polling may adopt a folder only after verifying its public recording
+target. It never publishes a private stage. If an admitted private import has a
+verified receipt, Resume can finish guarded publication from that receipt
+without transcribing again. Publication rechecks available space and recording
+identity at the commit boundary. Import audio stays in its local recovery area
+until publication succeeds. File-import and iPhone-import receipts keep
+separate formats and recovery paths.
+
 #### Effective snapshot, edits and receipts
 
 Search, export, report and archive-model inputs use one effective snapshot of the
@@ -2085,6 +2121,14 @@ selected human or provenance-unknown summary stays selected. The Mac detail view
 offers an explicit regenerate action. Progress, failure and cancellation remain
 attached to the recording when the user changes selection. Generation failures
 retain the previously selected summary and require an explicit retry.
+
+A cancelled summary remains cancelled when a late Start uses its request ID.
+After a lost reply, **Check status** reads the known job by its ID and digest
+without starting generation. **Retry request** resubmits the original request
+ID. It can start generation if the initial request never arrived or was
+deferred, but cannot revive cancelled work. The Mac refreshes the recording once
+when it confirms completion. A new regeneration receives a new request ID.
+
 Synthetic receipts remain synthetic. Selection uses `recording_summary_select`.
 Native Summary presentation resolves the selected immutable bundle and verifies
 its manifest, summary and input identity, including stale state. It shows an

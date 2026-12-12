@@ -10,6 +10,9 @@ public enum ScarecrowOutboxError: Error, Equatable, LocalizedError, Sendable {
     case receiptValidationFailed(String)
     case invalidRecordType(String)
     case corruptPackage(String)
+    case destinationPairChanged
+    case ambiguousLegacyPackage
+    case pairingRequired
     case offline
     case storage(String)
 
@@ -22,6 +25,11 @@ public enum ScarecrowOutboxError: Error, Equatable, LocalizedError, Sendable {
         case .receiptValidationFailed(let message): return "Receipt validation failed: \(message)"
         case .invalidRecordType(let type): return "Ignored record of type \(type)."
         case .corruptPackage(let message): return "Corrupt package: \(message)"
+        case .destinationPairChanged:
+            return "The original pairing is unavailable. Share Audio is available on this iPhone."
+        case .ambiguousLegacyPackage:
+            return "This recording has no saved Mac owner. Share Audio is available on this iPhone."
+        case .pairingRequired: return "Pair a nearby Mac before sending."
         case .offline: return "Cannot publish while offline."
         case .storage(let message): return "Outbox storage error: \(message)"
         }

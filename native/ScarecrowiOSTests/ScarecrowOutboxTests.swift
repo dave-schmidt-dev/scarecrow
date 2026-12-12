@@ -69,6 +69,8 @@ final class ScarecrowOutboxTests: XCTestCase {
             attemptsLock.withLock { attemptCount }
         }
 
+        func destinationPairID() throws -> String? { "test-pair" }
+
         init(
             shouldFail: Bool = false,
             shouldCancel: Bool = false,

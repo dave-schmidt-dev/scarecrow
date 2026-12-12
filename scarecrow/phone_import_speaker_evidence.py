@@ -224,6 +224,7 @@ def project_phone_import_speaker_evidence(
     *,
     verification_cache=None,
     admission_evidence: dict | None = None,
+    phone_index_snapshot=None,
 ):
     """Return safely bound entries and display evidence for a phone import.
 
@@ -251,6 +252,7 @@ def project_phone_import_speaker_evidence(
             session_dir.parent,
             directory_name=session_dir.name,
             verification_cache=verification_cache,
+            phone_index_snapshot=phone_index_snapshot,
         )
         if (
             admitted.get("directory") != session_dir

@@ -31,7 +31,41 @@ struct ScarecrowSummaryRegenerationStatus: View {
                             .disabled(operation.intentDigest == nil)
                             .accessibilityIdentifier("scarecrow.summaryRegeneration.cancel")
                     }
+                    .accessibilityElement(children: .contain)
                     .accessibilityIdentifier("scarecrow.summaryRegeneration.progress")
+                case .cancelling, .checking, .refreshing:
+                    HStack(spacing: ScarecrowDesign.Spacing.s) {
+                        ProgressView().controlSize(.small)
+                        Text(operation.message).scarecrowFont(.caption)
+                            .foregroundStyle(Color.scarecrowTextSecondary)
+                    }
+                    .accessibilityIdentifier("scarecrow.summaryRegeneration.progress")
+                case .unknown:
+                    HStack(spacing: ScarecrowDesign.Spacing.s) {
+                        Text(operation.message).scarecrowFont(.caption)
+                            .foregroundStyle(Color.scarecrowTextSecondary)
+                        Spacer(minLength: ScarecrowDesign.Spacing.s)
+                        if operation.intentDigest != nil,
+                           operation.ownerState == "admitted" || operation.ownerState == "deferred" {
+                            Button("Resume summary") {
+                                coordinator.resume(namespace: namespace, address: address,
+                                    revision: revision, inputDigest: inputDigest)
+                            }
+                            .buttonStyle(ScarecrowMacActionButtonStyle())
+                            .accessibilityIdentifier("scarecrow.summaryRegeneration.resume")
+                        } else {
+                            Button(operation.intentDigest == nil ? "Retry request" : "Check status") {
+                                coordinator.checkStatus(namespace: namespace, address: address,
+                                    revision: revision, inputDigest: inputDigest)
+                            }
+                            .buttonStyle(ScarecrowMacActionButtonStyle())
+                            .accessibilityIdentifier(operation.intentDigest == nil
+                                ? "scarecrow.summaryRegeneration.retryRequest"
+                                : "scarecrow.summaryRegeneration.checkStatus")
+                        }
+                    }
+                    .accessibilityElement(children: .contain)
+                    .accessibilityIdentifier("scarecrow.summaryRegeneration.unknown")
                 case .preserved:
                     actionRow(message: operation.message, title: "Regenerate summary")
                 case .failed:

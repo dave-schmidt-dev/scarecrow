@@ -165,7 +165,8 @@ def start_phone_imported_postprocessing(
     *,
     intent_id: str,
     intent_digest: str,
-    resume: bool = True,
+    resume: bool = False,
+    phone_index_snapshot=None,
 ) -> bool:
     """Resume a verified phone import on the same exclusive processing owner."""
     from scarecrow.session.phone_import_processing import (
@@ -178,6 +179,8 @@ def start_phone_imported_postprocessing(
         directory_name=recording_id,
         intent_id=intent_id,
         intent_digest=intent_digest,
+        verification_cache=runtime.document_store._import_cache,
+        phone_index_snapshot=phone_index_snapshot,
     )
     directory = evidence["directory"]
     admission = evidence["admission"]
@@ -243,6 +246,11 @@ def start_phone_imported_postprocessing(
             ):
                 raise ValueError(
                     "Import processing marker belongs to a different intent"
+                )
+            if phone_index_snapshot is not None:
+                # Recheck index evidence immediately before consuming the marker.
+                phone_index_snapshot.assert_current(
+                    runtime.document_store._import_cache
                 )
             _claim(session, marker)
             if not session.update_active_metadata(import_held=False):

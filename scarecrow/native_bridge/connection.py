@@ -200,7 +200,8 @@ class ConnectionMixin:
                     "version": self._version or BRIDGE_VERSION,
                     "type": "error",
                     "error": str(exc),
-                }
+                },
+                close_after=True,
             )
         finally:
             if clip_owner is not None:
@@ -343,8 +344,16 @@ class ConnectionMixin:
                 )
             else:
                 response = self.runtime.dispatch(frame)
-                self._safe_send({"protocol": BRIDGE_PROTOCOL, **response.to_message()})
-                if response.ok and command == CommandName.SHUTDOWN.value:
+                close_after = response.ok and command == CommandName.SHUTDOWN.value
+                with self._shutdown_condition:
+                    writer = self._writer
+                sent = self._send_to_writer(
+                    writer,
+                    {"protocol": BRIDGE_PROTOCOL, **response.to_message()},
+                    close_after=close_after,
+                    stop_event=self._stop if close_after else None,
+                )
+                if close_after and not sent:
                     self._stop.set()
             return True
         if frame_type == "decision":
@@ -431,15 +440,18 @@ class ConnectionMixin:
                 getattr(response, "command", "") in archive_names
                 or getattr(response, "command", "") in VOICE_CLIP_COMMANDS
             )
-            self._send_to_writer(
+            close_after = (
+                getattr(response, "ok", False)
+                and response.command == CommandName.SHUTDOWN.value
+            )
+            sent = self._send_to_writer(
                 writer,
                 {"protocol": BRIDGE_PROTOCOL, **response.to_message()},
                 is_archive=is_archive,
+                close_after=close_after,
+                stop_event=self._stop if close_after else None,
             )
-            if (
-                getattr(response, "ok", False)
-                and response.command == CommandName.SHUTDOWN.value
-            ):
+            if close_after and not sent:
                 self._stop.set()
             return
         cmd = getattr(getattr(outcome, "kind", None), "value", "")
@@ -538,11 +550,22 @@ class ConnectionMixin:
         return decision_ids
 
     def _safe_send(
-        self, message: Mapping[str, object], *, is_archive: bool = False
+        self,
+        message: Mapping[str, object],
+        *,
+        is_archive: bool = False,
+        close_after: bool = False,
+        stop_event: threading.Event | None = None,
     ) -> bool:
         with self._shutdown_condition:
             writer = self._writer
-        return self._send_to_writer(writer, message, is_archive=is_archive)
+        return self._send_to_writer(
+            writer,
+            message,
+            is_archive=is_archive,
+            close_after=close_after,
+            stop_event=stop_event,
+        )
 
     def _send_to_writer(
         self,
@@ -550,6 +573,8 @@ class ConnectionMixin:
         message: Mapping[str, object],
         *,
         is_archive: bool = False,
+        close_after: bool = False,
+        stop_event: threading.Event | None = None,
     ) -> bool:
         """Keep response, overload fallback and failure shutdown on one writer."""
         if writer is None:
@@ -559,7 +584,12 @@ class ConnectionMixin:
             getattr(self, "_document_version", None) or 2,
             getattr(self, "runtime", None),
         )
-        sent = writer.send(message, is_archive=is_archive)
+        sent = writer.send(
+            message,
+            is_archive=is_archive,
+            close_after=close_after,
+            stop_event=stop_event,
+        )
         if not sent and is_archive:
             cmd = message.get("command", "")
             req_id = message.get("request_id", "")

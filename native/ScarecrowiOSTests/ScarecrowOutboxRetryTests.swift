@@ -6,6 +6,73 @@ import Foundation
 import XCTest
 
 extension ScarecrowOutboxTests {
+    final class JournalWriteFault: @unchecked Sendable {
+        private let lock = NSLock()
+        private var targetFile: String?
+        private var targetPoint: ScarecrowRecordingDurabilityCheckpoint?
+        private var didFail = false
+
+        func arm(file: String, point: ScarecrowRecordingDurabilityCheckpoint) {
+            lock.withLock {
+                targetFile = file
+                targetPoint = point
+                didFail = false
+            }
+        }
+
+        func inject(at url: URL, point: ScarecrowRecordingDurabilityCheckpoint) throws {
+            let shouldFail = lock.withLock { () -> Bool in
+                guard !didFail, targetFile == url.lastPathComponent, targetPoint == point else { return false }
+                didFail = true
+                return true
+            }
+            if shouldFail { throw ScarecrowOutboxError.storage("simulated durable write fault") }
+        }
+    }
+
+    final class AckJournalFaultSender: ScarecrowNearbySending, @unchecked Sendable {
+        let fault: JournalWriteFault
+        let failureFile: String
+        let failurePoint: ScarecrowRecordingDurabilityCheckpoint
+        private let lock = NSLock()
+        private var sendCount = 0
+
+        init(
+            fault: JournalWriteFault,
+            failureFile: String = "outbox_journal.json",
+            failurePoint: ScarecrowRecordingDurabilityCheckpoint = .directorySync
+        ) {
+            self.fault = fault
+            self.failureFile = failureFile
+            self.failurePoint = failurePoint
+        }
+
+        var attempts: Int { lock.withLock { sendCount } }
+        func destinationPairID() throws -> String? { "test-pair" }
+
+        func send(
+            record: ScarecrowOutboxRecord,
+            packageDirectory: URL,
+            onProgress: @Sendable @escaping (ScarecrowProgress) -> Void
+        ) async throws -> ScarecrowNearbyReceiptEnvelope {
+            lock.withLock { sendCount += 1 }
+            let receipt = PhoneImportReceipt(
+                sessionID: record.sessionID,
+                manifestDigest: try XCTUnwrap(record.manifestDigest),
+                audioSHA256: record.audioSHA256,
+                eventsSHA256: record.eventsSHA256,
+                audioByteCount: record.audioByteCount,
+                eventsByteCount: record.eventsByteCount,
+                importedAt: Date(),
+                eventCounts: [:])
+            fault.arm(file: failureFile, point: failurePoint)
+            return .init(
+                sessionID: record.sessionID,
+                receiptDigest: try receipt.receiptDigest(),
+                receipt: try receipt.canonicalData())
+        }
+    }
+
     func testLibrarySidecarIdentitySurvivesRelaunchAndRejectsStagedCorruption() async throws {
         let root = createTempDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -152,6 +219,193 @@ extension ScarecrowOutboxTests {
         XCTAssertTrue(temporaryFiles.isEmpty)
     }
 
+    func testBindingWriteFailureBeforeRenameSendsNothingAndCanRetry() async throws {
+        let root = createTempDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fault = JournalWriteFault()
+        let durability = ScarecrowRecordingDurability(checkpoint: { url, point in
+            try fault.inject(at: url, point: point)
+        })
+        let sender = MockNearbySender()
+        let directory = root.appendingPathComponent("outbox")
+        let outbox = ScarecrowOutbox(
+            outboxDirectory: directory,
+            nearbySender: sender,
+            durability: durability,
+            autoPublish: false)
+        try await outbox.start()
+        let source = root.appendingPathComponent("before-rename.wav")
+        _ = try createSampleAudio(at: source)
+        let sessionID = "00000000-0000-4000-8000-000000000041"
+        _ = try await outbox.journalPackage(
+            sessionID: sessionID, createdAt: Date(), audioSourceURL: source)
+
+        fault.arm(file: "outbox_journal.json", point: .beforeReplace)
+        do {
+            _ = try await outbox.deliver(sessionID: sessionID)
+            XCTFail("a binding write failure must stop before send")
+        } catch let error as ScarecrowOutboxError {
+            XCTAssertEqual(error, .storage("simulated durable write fault"))
+        }
+        XCTAssertEqual(sender.attempts, 0)
+        let unchanged = await outbox.package(for: sessionID)
+        XCTAssertNil(unchanged?.destinationPairID)
+        XCTAssertEqual(unchanged?.deliveryAttempted, false)
+
+        _ = try await outbox.deliver(sessionID: sessionID)
+        XCTAssertEqual(sender.attempts, 1)
+        let delivered = await outbox.package(for: sessionID)
+        XCTAssertEqual(delivered?.destinationPairID, "test-pair")
+        XCTAssertEqual(delivered?.deliveryAttempted, true)
+    }
+
+    func testPostRenameDirectorySyncFailureIsReconciledBeforeRetry() async throws {
+        let root = createTempDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fault = JournalWriteFault()
+        let durability = ScarecrowRecordingDurability(checkpoint: { url, point in
+            try fault.inject(at: url, point: point)
+        })
+        let sender = MockNearbySender()
+        let directory = root.appendingPathComponent("outbox")
+        let outbox = ScarecrowOutbox(
+            outboxDirectory: directory,
+            nearbySender: sender,
+            durability: durability,
+            autoPublish: false)
+        try await outbox.start()
+        let source = root.appendingPathComponent("after-rename.wav")
+        _ = try createSampleAudio(at: source)
+        let sessionID = "00000000-0000-4000-8000-000000000042"
+        _ = try await outbox.journalPackage(
+            sessionID: sessionID, createdAt: Date(), audioSourceURL: source)
+
+        fault.arm(file: "outbox_journal.json", point: .directorySync)
+        do {
+            _ = try await outbox.deliver(sessionID: sessionID)
+            XCTFail("the interrupted directory sync must be returned")
+        } catch let error as ScarecrowOutboxError {
+            XCTAssertEqual(error, .storage("simulated durable write fault"))
+        }
+        XCTAssertEqual(sender.attempts, 0)
+        let durableBinding = await outbox.package(for: sessionID)
+        XCTAssertEqual(durableBinding?.destinationPairID, "test-pair")
+        XCTAssertEqual(durableBinding?.deliveryAttempted, true)
+
+        _ = try await outbox.deliver(sessionID: sessionID)
+        XCTAssertEqual(sender.attempts, 1)
+        let retried = await outbox.package(for: sessionID)
+        XCTAssertEqual(retried?.state, .acknowledged)
+    }
+
+    func testLibraryAckWriteFailureRetainsBytesAndRetryDoesNotResend() async throws {
+        let root = createTempDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fault = JournalWriteFault()
+        let library = ScarecrowRecordingLibrary(
+            libraryDirectory: root.appendingPathComponent("Library"),
+            durability: ScarecrowRecordingDurability(checkpoint: { url, point in
+                try fault.inject(at: url, point: point)
+            }))
+        try await library.start()
+        let sender = AckJournalFaultSender(
+            fault: fault,
+            failureFile: "recording_library.json",
+            failurePoint: .afterReplace)
+        let outbox = ScarecrowOutbox(
+            outboxDirectory: root.appendingPathComponent("Outbox"),
+            nearbySender: sender,
+            recordingLibrary: library,
+            autoPublish: false)
+        try await outbox.start()
+        let source = root.appendingPathComponent("library-ack.wav")
+        _ = try createSampleAudio(at: source)
+        let sessionID = "00000000-0000-4000-8000-000000000043"
+        _ = try await outbox.journalPackage(
+            sessionID: sessionID, createdAt: Date(), audioSourceURL: source)
+
+        await XCTAssertThrowsErrorAsync(try await outbox.deliver(sessionID: sessionID))
+        XCTAssertEqual(sender.attempts, 1)
+        XCTAssertTrue(outbox.hasRetainedBytes(for: sessionID))
+        let libraryBeforeRetry = await library.record(for: sessionID)
+        XCTAssertEqual(libraryBeforeRetry?.hasVerifiedMacAsset, false)
+        let acknowledged = await outbox.package(for: sessionID)
+        XCTAssertEqual(acknowledged?.state, .acknowledged)
+
+        _ = try await outbox.deliver(sessionID: sessionID)
+        XCTAssertEqual(sender.attempts, 1)
+        XCTAssertFalse(outbox.hasRetainedBytes(for: sessionID))
+        let libraryAfterRetry = await library.record(for: sessionID)
+        XCTAssertEqual(libraryAfterRetry?.hasVerifiedMacAsset, true)
+    }
+
+    func testAckJournalSyncFaultRetriesCleanupWithoutDroppingAnotherPackage() async throws {
+        let root = createTempDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fault = JournalWriteFault()
+        let sender = AckJournalFaultSender(fault: fault)
+        let library = ScarecrowRecordingLibrary(
+            libraryDirectory: root.appendingPathComponent("Library"))
+        try await library.start()
+        let directory = root.appendingPathComponent("Outbox")
+        let outbox = ScarecrowOutbox(
+            outboxDirectory: directory,
+            nearbySender: sender,
+            recordingLibrary: library,
+            durability: ScarecrowRecordingDurability(checkpoint: { url, point in
+                try fault.inject(at: url, point: point)
+            }),
+            autoPublish: false)
+        try await outbox.start()
+
+        let acknowledgedID = "00000000-0000-4000-8000-000000000051"
+        let queuedID = "00000000-0000-4000-8000-000000000052"
+        let acknowledgedAudio = root.appendingPathComponent("ack.wav")
+        let queuedAudio = root.appendingPathComponent("queued.wav")
+        _ = try createSampleAudio(at: acknowledgedAudio)
+        _ = try createSampleAudio(at: queuedAudio)
+        _ = try await outbox.journalPackage(
+            sessionID: acknowledgedID, createdAt: Date(), audioSourceURL: acknowledgedAudio)
+        _ = try await outbox.journalPackage(
+            sessionID: queuedID, createdAt: Date(), audioSourceURL: queuedAudio)
+
+        do {
+            _ = try await outbox.deliver(sessionID: acknowledgedID)
+            XCTFail("the acknowledgement directory-sync fault must be returned")
+        } catch let error as ScarecrowOutboxError {
+            XCTAssertEqual(error, .storage("simulated durable write fault"))
+        }
+        XCTAssertEqual(sender.attempts, 1)
+        XCTAssertTrue(outbox.hasRetainedBytes(for: acknowledgedID))
+        let libraryBeforeRetry = await library.record(for: acknowledgedID)
+        XCTAssertEqual(libraryBeforeRetry?.hasVerifiedMacAsset, false)
+        let queuedBeforeRetry = await outbox.package(for: queuedID)
+        XCTAssertEqual(queuedBeforeRetry?.state, .queued)
+
+        _ = try await outbox.deliver(sessionID: acknowledgedID)
+        XCTAssertEqual(sender.attempts, 1)
+        XCTAssertFalse(outbox.hasRetainedBytes(for: acknowledgedID))
+        let libraryAfterRetry = await library.record(for: acknowledgedID)
+        XCTAssertEqual(libraryAfterRetry?.hasVerifiedMacAsset, true)
+
+        // An online relaunch sends pending packages. Inspect the saved queue offline.
+        let relaunched = ScarecrowOutbox(
+            outboxDirectory: directory,
+            connectivity: ScarecrowSimpleConnectivityProvider(isConnected: false),
+            nearbySender: sender,
+            recordingLibrary: library,
+            autoPublish: false)
+        try await relaunched.start()
+        _ = try await relaunched.relaunch()
+        XCTAssertEqual(sender.attempts, 1)
+        XCTAssertFalse(relaunched.hasRetainedBytes(for: acknowledgedID))
+        XCTAssertTrue(relaunched.hasRetainedBytes(for: queuedID))
+        let retainedAck = await relaunched.package(for: acknowledgedID)
+        XCTAssertEqual(retainedAck?.state, .acknowledged)
+        let retainedQueueRow = await relaunched.package(for: queuedID)
+        XCTAssertEqual(retainedQueueRow?.state, .queued)
+    }
+
     func testFailedPackageRemainsRetryableAfterRelaunch() async throws {
         let root = createTempDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -186,6 +440,54 @@ extension ScarecrowOutboxTests {
         let retried = await relaunched.package(for: sessionID)
         XCTAssertEqual(retried?.state, .acknowledged)
         XCTAssertEqual(nearby.attempts, 1)
+    }
+
+    func testAmbiguousLegacyRowStaysLocalWhileEligibleQueueDrains() async throws {
+        let root = createTempDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let directory = root.appendingPathComponent("outbox")
+        let seed = ScarecrowOutbox(outboxDirectory: directory, autoPublish: false)
+        try await seed.start()
+        let oldAudio = root.appendingPathComponent("legacy.wav")
+        let currentAudio = root.appendingPathComponent("fresh.wav")
+        _ = try createSampleAudio(at: oldAudio)
+        _ = try createSampleAudio(at: currentAudio)
+        let ambiguousID = "00000000-0000-4000-8000-000000000031"
+        let freshID = "00000000-0000-4000-8000-000000000032"
+        var ambiguous = try await seed.journalPackage(
+            sessionID: ambiguousID, createdAt: Date(), audioSourceURL: oldAudio)
+        let fresh = try await seed.journalPackage(
+            sessionID: freshID, createdAt: Date(), audioSourceURL: currentAudio)
+        ambiguous.deliveryAttempted = nil
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        try encoder.encode([ambiguous, fresh]).write(
+            to: directory.appendingPathComponent("outbox_journal.json"), options: .atomic)
+
+        let sender = MockNearbySender()
+        let outbox = ScarecrowOutbox(
+            outboxDirectory: directory,
+            nearbySender: sender,
+            autoPublish: false)
+        try await outbox.start()
+        let pending = await outbox.pendingPackages()
+        XCTAssertEqual(pending.map(\.sessionID), [freshID])
+        let reasons = await outbox.localOnlyReasons()
+        XCTAssertTrue(reasons[ambiguousID]?.contains("no saved Mac owner") == true)
+        do {
+            _ = try await outbox.deliver(sessionID: ambiguousID)
+            XCTFail("a legacy row with no attempt proof must remain local")
+        } catch {
+            XCTAssertEqual(error as? ScarecrowOutboxError, .ambiguousLegacyPackage)
+        }
+        XCTAssertEqual(sender.attempts, 0)
+
+        let results = try await outbox.publishAllPending()
+        XCTAssertEqual(results.map(\.sessionID), [freshID])
+        XCTAssertEqual(sender.attempts, 1)
+        let preserved = await outbox.package(for: ambiguousID)
+        XCTAssertNil(preserved?.destinationPairID)
+        XCTAssertNil(preserved?.deliveryAttempted)
     }
 
     func testRelaunchRejectsSymlinkSessionDirectory() async throws {

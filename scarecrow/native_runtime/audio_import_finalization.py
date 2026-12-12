@@ -144,7 +144,11 @@ class RuntimeAudioImportFinalizationMixin(RuntimeAudioImportPublicationMixin):
             jobs = list(self._audio_import_jobs.values())
         for job in jobs:
             with job["lock"]:
-                if job["committed"] or job["state"] in _TERMINAL_STATES:
+                if (
+                    job["committed"]
+                    or job["state"] in _TERMINAL_STATES
+                    or job["state"] == "failed"
+                ):
                     continue
                 if not job["worker_running"]:
                     job.update(

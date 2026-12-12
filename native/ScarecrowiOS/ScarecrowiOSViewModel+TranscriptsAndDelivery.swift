@@ -7,6 +7,20 @@ import SwiftUI
 import UIKit
 
 extension ScarecrowiOSViewModel {
+    func recordingCatalogItems(
+        _ records: [ScarecrowRecordingLibraryRecord],
+        localOnlyReasons: [String: String]
+    ) -> [ScarecrowRecordingCatalogItem] {
+        records.map { ScarecrowRecordingCatalogItem(record: $0, localOnlyReason: localOnlyReasons[$0.sessionID]) }
+    }
+
+    func recordingCatalogItems(
+        _ records: [ScarecrowOutboxRecord],
+        localOnlyReasons: [String: String]
+    ) -> [ScarecrowRecordingCatalogItem] {
+        records.map { ScarecrowRecordingCatalogItem(record: $0, localOnlyReason: localOnlyReasons[$0.sessionID]) }
+    }
+
     public var speechStatusText: String {
         switch speechModelState {
         case .checking:
@@ -594,7 +608,15 @@ extension ScarecrowiOSViewModel {
     }
 
     static func isRetryable(_ error: Error) -> Bool {
-        ScarecrowOutbox.failureDisposition(for: error) != .contentInvalid
+        if let outboxError = error as? ScarecrowOutboxError {
+            switch outboxError {
+            case .destinationPairChanged, .ambiguousLegacyPackage:
+                return false
+            default:
+                break
+            }
+        }
+        return ScarecrowOutbox.failureDisposition(for: error) != .contentInvalid
     }
 
     private func retryPersistedUpload(sessionID: String) async {

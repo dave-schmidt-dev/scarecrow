@@ -8,7 +8,6 @@ from __future__ import annotations
 import threading
 import time
 from collections.abc import Callable, Mapping
-from concurrent.futures import Future
 from pathlib import Path
 
 from scarecrow.capture_executor import (
@@ -24,7 +23,6 @@ from scarecrow.capture_lifecycle import (
     OperationHandle,
     OperationKind,
     OperationOutcome,
-    OperationState,
     OperationToken,
 )
 from scarecrow.components import ReadinessService
@@ -173,7 +171,17 @@ class RuntimeCoordinator(
         self._closed = threading.Event()
         self._postprocessing_ready = False
         self._terminal_operation_lock = threading.Lock()
+        self._terminal_operation_condition = threading.Condition(
+            self._terminal_operation_lock
+        )
         self._terminal_operation_handle: OperationHandle | None = None
+        self._terminal_operation_key: tuple[object, ...] | None = None
+        self._terminal_operation_pending: (
+            tuple[tuple[object, ...], int, object] | None
+        ) = None
+        # The handle whose success proves this session's capture already
+        # closed; Shutdown reads it to avoid closing the capture twice.
+        self._terminal_capture_teardown_handle: OperationHandle | None = None
         self.lifecycle = CaptureLifecycle(
             executor=operation_executor,
             scheduler=operation_scheduler,
@@ -305,47 +313,20 @@ class RuntimeCoordinator(
             )
         except (ValueError, TypeError) as exc:
             # Protocol rejection must not acquire the capture START lane.
-            now = time.monotonic()
             raw_id = command.get("request_id") if isinstance(command, Mapping) else None
             try:
                 request_id = _request_id(raw_id)
             except ValueError:
                 request_id = _request_id(None)
-            token = OperationToken(
+            return self._correlated_error_handle(
+                OperationKind.COMMAND,
+                request_id,
+                _attempted_command(command),
+                RuntimeErrorCode.INVALID_COMMAND,
+                str(exc),
+                on_complete,
                 operation_id=operation_id or request_id,
-                generation=0,
-                kind=OperationKind.COMMAND,
-                admitted_at=now,
-                deadline=now,
             )
-            state, state_sequence = self._state_with_sequence()
-            response = RuntimeResponse(
-                request_id=request_id,
-                ok=False,
-                state=state,
-                state_sequence=state_sequence,
-                error_code=RuntimeErrorCode.INVALID_COMMAND,
-                error=str(exc),
-                command=_attempted_command(command),
-            )
-            outcome = OperationOutcome(
-                operation_id=token.operation_id,
-                generation=0,
-                kind=OperationKind.COMMAND,
-                state=OperationState.FAILED,
-                ok=False,
-                result=response,
-                admitted_at=now,
-                completed_at=now,
-            )
-            future = Future()
-            future.set_result(outcome)
-            if on_complete is not None:
-                try:
-                    on_complete(outcome)
-                except Exception:
-                    log.exception("runtime on_complete failed")
-            return OperationHandle(token, future)
         if parsed.name in VOICE_CLIP_COMMANDS:
             return self.dispatch_voice_clip_operation(
                 parsed,
@@ -441,32 +422,20 @@ class RuntimeCoordinator(
             OperationKind.CLEANUP_AFTER_EXIT,
         }
         if terminal:
-            with self._terminal_operation_lock:
-                if self._terminal_operation_handle is not None:
-                    handle = self._terminal_operation_handle
-                else:
-                    active = self.lifecycle.active
-                    if active is not None:
-                        self.lifecycle.expire(
-                            active.token.operation_id,
-                            reason="superseded by terminal capture operation",
-                        )
-                    handle = self.lifecycle.dispatch_operation(
-                        kind,
-                        execute,
-                        operation_id=requested_id,
-                        deadline=deadline,
-                        metadata=parsed.payload,
-                        success=lambda response: (
-                            isinstance(response, RuntimeResponse) and response.ok
-                        ),
-                        on_complete=on_complete,
-                        inline=inline,
-                    )
-                    self._terminal_operation_handle = handle
-                    return handle
-            self._replay_terminal_completion(handle, parsed.request_id, on_complete)
-            return handle
+            return self._dispatch_terminal_latched(
+                kind,
+                parsed.name.value,
+                parsed.request_id,
+                execute,
+                operation_id=requested_id,
+                deadline=deadline,
+                metadata=parsed.payload,
+                success=lambda response: (
+                    isinstance(response, RuntimeResponse) and response.ok
+                ),
+                on_complete=on_complete,
+                inline=inline,
+            )
         return self.lifecycle.dispatch_operation(
             kind,
             execute,
@@ -516,6 +485,10 @@ class RuntimeCoordinator(
                 RuntimeState.PAUSED,
                 RuntimeState.PROCESSING,
             }
+        if active and self._capture_teardown_committed():
+            # This session's terminal command already proved the capture
+            # closed; Shutdown must not close the capture a second time.
+            active = False
         if active:
             try:
                 durable_close = getattr(self.capture, "durable_close", None)
