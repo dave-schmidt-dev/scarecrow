@@ -296,7 +296,7 @@ class EventsStateMixin:
             try:
                 on_complete(outcome)
             except Exception:
-                log.exception("runtime error completion callback failed")
+                log.exception("runtime on_complete failed")
         return OperationHandle(token, future)
 
     def _capture_teardown_committed(self) -> bool:

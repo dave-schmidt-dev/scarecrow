@@ -12,6 +12,7 @@ from scarecrow.native_runtime import (
     RuntimeCoordinator,
     ScarecrowHeadlessCaptureOwner,
 )
+from scarecrow.runtime_protocol import RuntimeErrorCode, RuntimeState
 from scarecrow.session import Session
 from tests.test_system_routing_boundary import staged_capture as staged_capture
 
@@ -79,7 +80,7 @@ def test_runtime_shutdown_uses_durable_close_and_is_repeatable() -> None:
     assert calls == ["start", "durable-close"]
 
 
-def test_crossed_terminal_commands_join_one_operation_and_publish_once() -> None:
+def test_crossed_terminal_commands_report_busy_and_stop_publishes_once() -> None:
     entered = threading.Event()
     release = threading.Event()
     calls: list[str] = []
@@ -107,20 +108,30 @@ def test_crossed_terminal_commands_join_one_operation_and_publish_once() -> None
 
     stop_handle = runtime.dispatch_operation({"command": "stop", "request_id": "stop"})
     assert entered.wait(0.5)
-    discard_handle = runtime.dispatch_operation(
-        {"command": "discard", "request_id": "discard"}
-    )
-    shutdown_handle = runtime.dispatch_operation(
-        {"command": "shutdown", "request_id": "shutdown"}
-    )
-    release.set()
+    try:
+        repeated = runtime.dispatch_operation(
+            {"command": "stop", "request_id": "again"}
+        )
+        assert repeated is stop_handle
+        for action in ("discard", "shutdown"):
+            request_id = f"while-stopping-{action}"
+            conflict = runtime.dispatch_operation(
+                {"command": action, "request_id": request_id}
+            )
+            assert conflict is not stop_handle and conflict.done
+            outcome = conflict.wait(0.5)
+            assert not outcome.ok
+            assert outcome.response.command == action
+            assert outcome.response.request_id == request_id
+            assert outcome.response.error_code is RuntimeErrorCode.BUSY
+    finally:
+        release.set()
 
-    assert discard_handle is stop_handle
-    assert shutdown_handle is stop_handle
     assert stop_handle.wait(1.0).ok
     assert calls == ["stop"]
     assert events.count("lifecycle") == 1
     runtime.shutdown()
+    assert calls == ["stop"]
 
 
 def test_failed_terminal_operation_replays_failure_without_retrying() -> None:
@@ -135,15 +146,51 @@ def test_failed_terminal_operation_replays_failure_without_retrying() -> None:
     assert runtime.dispatch({"command": "start", "request_id": "start"}).ok
 
     first = runtime.dispatch_operation({"command": "stop", "request_id": "stop-1"})
-    second = runtime.dispatch_operation(
-        {"command": "shutdown", "request_id": "shutdown-2"}
-    )
+    second = runtime.dispatch_operation({"command": "stop", "request_id": "stop-2"})
 
     assert second is first
-    assert not first.wait(1.0).ok
-    assert not second.wait(1.0).ok
+    failed = first.wait(1.0)
+    assert not failed.ok
+    assert failed.response.error_code is RuntimeErrorCode.CAPTURE_FAILURE
+    assert failed.response.error == "terminal close failed"
+    assert second.wait(1.0) is failed
+    replayed = runtime.dispatch({"command": "stop", "request_id": "stop-3"})
+    assert not replayed.ok and replayed.request_id == "stop-3"
+    assert replayed.error == failed.response.error
+    shutdown = runtime.dispatch({"command": "shutdown", "request_id": "exit"})
+    assert shutdown.ok and shutdown.state is RuntimeState.STOPPED
+    assert shutdown.command == "shutdown" and shutdown.request_id == "exit"
     assert calls == ["stop"]
     runtime.shutdown()
+    assert calls == ["stop"]
+
+
+def test_disconnected_terminal_conflict_callback_keeps_its_response(caplog) -> None:
+    calls = []
+
+    def disconnected(outcome):
+        calls.append(outcome)
+        raise ConnectionError("consumer disconnected")
+
+    owner = CaptureExecutor(
+        start=lambda _payload: "session",
+        pause=lambda: None,
+        resume=lambda: None,
+        stop=lambda: "closed",
+    )
+    runtime = RuntimeCoordinator(capture=owner)
+    try:
+        assert runtime.dispatch({"command": "start", "request_id": "start"}).ok
+        assert runtime.dispatch({"command": "stop", "request_id": "stop"}).ok
+        conflict = runtime.dispatch_operation(
+            {"command": "discard", "request_id": "late"}, on_complete=disconnected
+        ).wait(0.5)
+        assert calls == [conflict]
+        assert conflict.response.error_code is RuntimeErrorCode.INVALID_STATE
+        assert conflict.response.request_id == "late"
+        assert caplog.messages.count("runtime on_complete failed") == 1
+    finally:
+        runtime.shutdown()
 
 
 def _raise_terminal() -> str:
