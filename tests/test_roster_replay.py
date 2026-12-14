@@ -174,7 +174,13 @@ def test_unlocatable_recording_still_reports_its_truth_shape(tmp_path) -> None:
     assert "Remote" not in json.dumps(report)
 
 
-async def test_replay_scores_a_real_recording_without_touching_it(tmp_path) -> None:
+async def test_replay_scores_a_real_recording_without_touching_it(
+    tmp_path, monkeypatch
+) -> None:
+    # The test writes every speaker op itself. A live detector that finishes
+    # before Stop would journal its own ls:1 detections into the recording,
+    # and the roster below would then reuse ids that are no longer fresh.
+    monkeypatch.setenv("SCARECROW_LIVE_SPEAKER_DETECTION", "0")
     async with native_pipeline(
         sys_audio=True, with_runtime=True, recordings_dir=tmp_path
     ) as owner:
