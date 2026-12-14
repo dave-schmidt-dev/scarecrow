@@ -15,6 +15,11 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 - A late Start can no longer undo a cancelled summary. After a lost reply, the Mac can check the original request and refresh the recording when completion is confirmed.
 - After Stop, equivalent terminal requests reuse their result. Shutdown has its own response and still shuts down. Discard returns `INVALID_STATE` without closing capture again.
 
+### Security
+
+- Upgraded `filelock` from 4.2.1 to 4.5.3, which clears 29 OSV advisories.
+- The unfixed `diskcache` advisory (PYSEC-2026-2447) is documented as an accepted risk: llama.cpp's prompt cache is never enabled, and a test now fails if code starts to use it.
+
 ## [0.6.0] - 2026-12-09
 
 ### Fixed

@@ -1691,6 +1691,16 @@ The sensitive-content gate is a local provenance and path-enforcement check. It
 does not decode audio or semantically determine whether a recording contains
 PII; secret scanning and human review remain separate responsibilities.
 
+### Known dependency advisories
+
+`diskcache` 5.6.3 (`PYSEC-2026-2447` / `GHSA-w8v5-vhqr-4h9v`, unsafe pickle
+loading with no fixed upstream release) arrives transitively in `uv.lock` via
+`llama-cpp-python` (`llama_cpp/llama.py` imports `llama_cache`). It is unused
+because Scarecrow uses `llama_cpp.Llama` and `LlamaGrammar` only and never
+enables the prompt cache, so no cache file is ever written or read.
+`tests/test_llama_cache_guard.py` scans `scarecrow/` and fails if prompt-cache
+APIs or `diskcache` are referenced.
+
 ## Troubleshooting
 
 ### Model download failures / offline mode
