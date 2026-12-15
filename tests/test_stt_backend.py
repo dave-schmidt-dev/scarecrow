@@ -88,6 +88,34 @@ class TestDaemonRouting:
         assert text == "routed text"
         assert results == [("routed text", 30)]
 
+    def test_snapshot_routes_cohere_model_and_preload(self) -> None:
+        from scarecrow.transcription_models import (
+            COHERE_KEY,
+            COHERE_MODEL_ID,
+            COHERE_REVISION,
+            resolve_transcription_model,
+        )
+
+        snapshot = resolve_transcription_model(COHERE_KEY)
+        t = Transcriber(cfg=Config(), model_snapshot=snapshot)
+        t._model_manager = MagicMock()
+        calls: list[dict] = []
+
+        def _fake_stt_pcm(_audio, **kwargs):
+            calls.append(kwargs)
+            return {
+                "text": "cohere text",
+                "model": COHERE_MODEL_ID,
+                "model_revision": COHERE_REVISION,
+            }
+
+        with patch.object(client, "stt_pcm", side_effect=_fake_stt_pcm):
+            t.preload_batch_model()
+            out = t._transcribe_parakeet(np.zeros(16000, dtype=np.float32))
+
+        assert out == "cohere text"
+        assert [c["model"] for c in calls] == [COHERE_MODEL_ID, COHERE_MODEL_ID]
+
 
 # ---------------------------------------------------------------------------
 # 3. Busy -> logged tick-skip (PM-3): no retry, no failure, no breaker trip

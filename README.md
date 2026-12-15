@@ -161,7 +161,7 @@ uv run --with textual python scripts/live_caption_prototype.py
 
 ### 2.0 output compatibility
 
-CLI/package **0.6.0** (prepared for local install; pre-1.0) identifies the candidate. The current Mac app version is **0.14.0**. iOS is
+CLI/package **0.7.0** (prepared for local install; pre-1.0) identifies the candidate. The current Mac app version is **0.15.0**. iOS is
 **0.4.1** and its native build number is **5**. Canonical Mac install builds
 reserve monotonically increasing integer build numbers (`CURRENT_PROJECT_VERSION`,
 consuming the number on each build attempt) with persistent state in `.build/mac_build_number`. Install from the canonical
@@ -606,6 +606,20 @@ Transcript dividers show the start time of each audio batch window (not the time
 - **Bluetooth-speaker limitation:** AEC works for the **built-in speakers**. It cannot cancel echo from a **Bluetooth speaker** — BT output latency is invisible below the audio HAL, so AEC has no accurate reference there. Use the built-in speakers, or Bluetooth **headphones** (which the mic can't hear), for echo-free capture. AEC also targets the built-in mic and does not follow a `Ctrl+V` switch to a different input device.
 
 > **Office Mode Phase 0 (experimental):** `companion/` and `scripts/tcc_spike/` contain a signed-companion TCC proof harness. They are not an Office Mode service and do not change the native foreground recorder. A Developer ID target-Mac lifecycle verdict is still required before Office Mode can ship.
+
+### Transcription model (Mac Settings, Models)
+
+Models has a "Transcription" single-choice control, separate from voice identification and summarization:
+
+- **Parakeet 1.1B** (default): "Recommended for limited RAM or lower resource use."
+- **Cohere Nano Q4** (`cohere-transcribe-2.0-nano-q4`, pinned revision `eca8f6dd...`, Apache-2.0, about 366 MB): "Fewer errors on our meeting replay. Uses more memory."
+
+The Details disclosure shows the measured figures: live meeting replay word error rate 30.34% (Parakeet 1.1B) and 14.40% (Cohere Nano Q4); median short-turn processing 81 ms and 76 ms. Transcription is not incremental streaming: both models work on drained speech batches, and the role title and the Active badge in Models show the model of the recording in progress (otherwise the saved choice). While recording, a saved choice that differs is labelled "Next recording".
+
+- **Per-recording snapshot.** Start (and the start of a file import) copies the saved choice to `.scarecrow/transcription_model.json` (`key`, `model`, `revision`, written atomically through `scarecrow/session_layout.py`). Changing the choice during a recording applies to the next recording. Live batches, after-Stop gap fill, recovery and import resume read that file, and a recording without it is Parakeet 1.1B.
+- **Install (no in-app download).** Scarecrow never downloads model files. Install Cohere Nano Q4 from Terminal: `~/.venvs/speech/bin/python -m speech_stack.model_assets install cohere-transcribe-2.0-nano-q4`. Until the speech daemon's capabilities report the files `installed`, the card shows the state (not installed, partly installed, invalid, or speech worker update required) with that command as selectable text, and a Recheck button that reads the capabilities again. Capabilities are read only when Settings asks, never on Record.
+- **Refused switch.** Selecting Cohere is refused, and the previous choice stays, unless the files are installed. The refusal names `update_worker` (the speech worker is too old to report on Cohere) or `install_model` (run the command above). If a Cohere load fails with `cohere_assets_invalid` although the files looked installed, the card shows that code and the command and leaves the selection alone; Recheck (or a Cohere reply that validates) clears it. A recording stopped while the files were missing keeps its audio and deferred gap rows, and recovery fills them from the retained audio with the same model once the files are installed. The bridge capability is `transcription_model_v1` (`component_settings` with `transcription_action` `read`, `recheck` or `select`).
+- **No fallback.** A Cohere reply must carry the snapshot's model and `model_revision`, or it is rejected as a worker error. The `cohere_runtime_missing`, `cohere_assets_missing`, `cohere_assets_invalid` and `cohere_worker_failed` errors are never retried with Parakeet: capture continues, the loss is recorded as a gap, and recovery replays the retained audio with the same model. Import checkpoints include model and revision, so a checkpoint from the other model is never reused. Speaker embeddings, voice matching and summary models are unchanged (INV-21).
 
 ## Session files
 

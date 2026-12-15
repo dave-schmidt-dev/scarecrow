@@ -38,6 +38,9 @@ struct ScarecrowModelsView: View {
                        enabled: !model.isRefreshing, emphasis: .prominent, perform: model.refresh)
                     .fixedSize(horizontal: true, vertical: false)
             }
+            if let transcription = model.transcription {
+                ScarecrowTranscriptionModelView(model: transcription)
+            }
             ggufSelection
             if let template = model.summaryTemplate { ScarecrowSummarySettingsView(model: template) }
             if let connection = model.connection { ScarecrowModelConnectionView(model: connection) }
@@ -113,6 +116,7 @@ struct ScarecrowModelsView: View {
 
     private func roleTitle(_ role: ScarecrowComponentRole) -> String {
         switch role {
+        case .transcription: return "Transcription · \(model.activeTranscriptionTitle)"
         case .diarization: return "Speaker detection · pyannote"
         case .voiceIdentification: return "Voice matching · WeSpeaker"
         default: return role.title

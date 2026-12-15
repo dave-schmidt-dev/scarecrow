@@ -334,6 +334,8 @@ struct ScarecrowCaptureNoticeText: NSViewRepresentable {
     let identifier: String
     var font: ScarecrowFont = .body
     var textColor: NSColor? = nil
+    /// Lets the reader select and copy the text (a command to run, for example).
+    var selectable = false
     final class Label: NSTextField {
         // SwiftUI lays out the alignment rect. The default label insets extend
         // native drawing two points beyond each horizontal edge of that rect.
@@ -344,6 +346,7 @@ struct ScarecrowCaptureNoticeText: NSViewRepresentable {
         field.font = font.nsFont(scale: context.environment.scarecrowTextScale)
         field.textColor = textColor ?? .labelColor
         field.maximumNumberOfLines = 0
+        field.isSelectable = selectable
         field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         return field
     }

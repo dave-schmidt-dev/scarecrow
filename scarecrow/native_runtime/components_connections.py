@@ -35,6 +35,7 @@ def connection_request_fields(command) -> set[str]:
     if (
         action not in ("read", "save", "probe")
         or "template_action" in payload
+        or "transcription_action" in payload
         or (
             action == "save"
             and (type(revision) is not int or not 0 <= revision < 2**53)

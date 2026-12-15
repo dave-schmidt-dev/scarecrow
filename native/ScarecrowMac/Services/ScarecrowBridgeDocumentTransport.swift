@@ -73,14 +73,17 @@ final class ScarecrowBridgeComponentTransportState {
     static let commands: Set<String> = ["component_status", "component_settings", "component_inspect", "component_select", "component_clear"]
     let awaiter = ScarecrowBridgeDocumentResponseAwaiter()
     private var capability: Bool?
+    private var transcriptionCapability: Bool?
     private var listeners: [UUID: @MainActor (ScarecrowBridgeConnectionState) -> Void] = [:]
     private var state: ScarecrowBridgeConnectionState = .disconnected
 
     func negotiated(_ capabilities: Set<String>) {
         capability = capabilities.contains("component_settings_v1")
+        transcriptionCapability = capabilities.contains("transcription_model_v1")
     }
     func reset() {
         capability = nil
+        transcriptionCapability = nil
         awaiter.failAll(ScarecrowBridgeClientError.unavailable("Component connection ended before confirmation. Reload before retrying."))
     }
     func publish(_ value: ScarecrowBridgeConnectionState) {
@@ -99,6 +102,9 @@ final class ScarecrowBridgeComponentTransportState {
               timeout: TimeInterval, write: (Data) throws -> Void) async throws -> ScarecrowRecordingDocumentResponse {
         guard capability != nil else { throw ScarecrowBridgeClientError.unavailable("Recorder capabilities are not confirmed.") }
         guard capability == true else { throw ScarecrowBridgeClientError.commandFailed("Recorder does not support component settings.") }
+        if payload["transcription_action"] != nil, transcriptionCapability != true {
+            throw ScarecrowBridgeClientError.commandFailed("Speech worker update required", code: "update_worker")
+        }
         guard Self.commands.contains(name), timeout.isFinite, timeout > 0, timeout <= 30 else {
             throw ScarecrowBridgeClientError.invalidFrame
         }

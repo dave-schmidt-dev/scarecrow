@@ -399,14 +399,14 @@ def test_stop_path_continues_replay_after_the_180_second_run_cap(tmp_path, monke
             np.zeros(int(duration * gap_fill_job.STT_RATE), dtype=np.float32)
         ],
     )
-    monkeypatch.setattr(gap_fill_job, "_model_name", lambda: "test-model")
+    monkeypatch.setattr(gap_fill_job, "_model_name", lambda *_a, **_k: "test-model")
     calls: list[int] = []
 
     def transcribe(audio, _source, _elapsed):
         calls.append(len(audio))
         return "recovered phrase"
 
-    monkeypatch.setattr(gap_fill_job, "_default_transcriber", lambda: transcribe)
+    monkeypatch.setattr(gap_fill_job, "_default_transcriber", lambda *_a: transcribe)
     monkeypatch.setattr(gap_recovery.time, "sleep", lambda _delay: None)
 
     gap_recovery.recover_gaps_before_summary(
@@ -445,7 +445,7 @@ def test_stop_path_admits_a_digest_bound_incomplete_audio_notice(tmp_path, monke
     monkeypatch.setattr(
         gap_fill_job,
         "_default_transcriber",
-        lambda: lambda *_args: (_ for _ in ()).throw(AssertionError("unused")),
+        lambda *_a: lambda *_args: (_ for _ in ()).throw(AssertionError("unused")),
     )
 
     gap_recovery.recover_gaps_before_summary(

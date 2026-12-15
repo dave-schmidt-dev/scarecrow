@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import math
 import threading
 import time
@@ -30,11 +31,24 @@ from scarecrow.runtime_protocol import (
     RuntimeCommand,
     RuntimeErrorCode,
     RuntimeResponse,
+    RuntimeState,
     _request_id,
+)
+from scarecrow.transcription_models import (
+    DEFAULT_TRANSCRIPTION_MODEL_KEY,
+    TranscriptionModelSnapshot,
+    resolve_transcription_model,
 )
 
 from .components_connections import connection_request_fields, service_connection_work
 from .components_templates import summary_template_work, template_request_fields
+from .components_transcription import (
+    default_daemon_capabilities,
+    transcription_model_work,
+    transcription_request_fields,
+)
+
+log = logging.getLogger(__name__)
 
 
 class RuntimeComponentsMixin:
@@ -49,8 +63,22 @@ class RuntimeComponentsMixin:
         self._component_selection = Selection()
         self._capture_component_selection = None
         self._capture_component_session_id = None
+        self._transcription_model_key = DEFAULT_TRANSCRIPTION_MODEL_KEY
+        if settings is not None:
+            try:
+                self._transcription_model_key = settings.transcription_model_snapshot(
+                    lock=False
+                )[1]
+            except (OSError, ValueError):
+                log.warning("Saved transcription model unreadable; using default")
+        self._capture_transcription_selection: TranscriptionModelSnapshot | None = None
+        self._capture_transcription_session_id: str | None = None
+        self._transcription_capabilities_probe = default_daemon_capabilities
         self._component_settings_busy = False
         self._components_lock = threading.RLock()
+        # Guards only the cached key. Start reads it, so it must never wait on
+        # ``_components_lock``, which a settings save holds across its rename.
+        self._transcription_key_lock = threading.Lock()
         self._components_generation = 0
         self._components_pending = 0
         self._components_closed = False
@@ -59,9 +87,12 @@ class RuntimeComponentsMixin:
         self._components_requests: set[str] = set()
 
     def component_selection_snapshot(self) -> Selection:
-        """Read the cached immutable reference with no file I/O at admission."""
-        with self._components_lock:
-            return self._component_selection
+        """Read the cached immutable reference with no file I/O at admission.
+
+        The reference is replaced whole, so reading it takes no lock: Start must
+        not wait behind a save that holds ``_components_lock`` across its rename.
+        """
+        return self._component_selection
 
     def freeze_capture_component_selection(self, selection, session=None) -> None:
         """Bind one selection to the session opened by START."""
@@ -98,6 +129,95 @@ class RuntimeComponentsMixin:
         store = self.component_settings_store
         return None if store is None else store.template_snapshot()[1]
 
+    def _set_cached_transcription_model_key(self, key: str) -> None:
+        with self._transcription_key_lock:
+            self._transcription_model_key = key
+
+    def transcription_model_snapshot(self, cfg=None) -> TranscriptionModelSnapshot:
+        """Return the saved selection as an immutable snapshot, read fresh.
+
+        Start and import admission read the preference file itself, so a
+        selection saved by another runtime or process applies to the very next
+        recording. The read takes no settings lock and never creates the state
+        directory (the file is replaced atomically, so a plain read is safe and
+        cannot wait behind a slow settings store). Only if the read fails does
+        the last good value apply, and that is logged.
+        """
+        store = self.component_settings_store
+        key = None
+        if store is not None:
+            try:
+                key = store.transcription_model_snapshot(lock=False)[1]
+            except (OSError, ValueError):
+                log.warning(
+                    "Saved transcription model unreadable; using the last good value"
+                )
+            else:
+                self._set_cached_transcription_model_key(key)
+        if key is None:
+            with self._transcription_key_lock:
+                key = self._transcription_model_key
+        return resolve_transcription_model(key, cfg)
+
+    def freeze_capture_transcription_selection(
+        self,
+        selection: TranscriptionModelSnapshot | None,
+        session=None,
+    ) -> None:
+        """Bind one transcription model snapshot to the session opened by START."""
+        session_dir = getattr(session, "session_dir", None)
+        session_id = (
+            str(Path(session_dir).resolve()) if session_dir is not None else None
+        )
+        with self._lock:
+            self._capture_transcription_selection = selection
+            self._capture_transcription_session_id = session_id
+
+    def bind_started_capture_transcription_selection(
+        self,
+        selection: TranscriptionModelSnapshot | None,
+    ) -> None:
+        """Bind the START-frozen transcription snapshot to the new capture session."""
+        capture_session = getattr(self.capture, "session", None)
+        if capture_session is None:
+            capture_session = getattr(self.capture, "_session", None)
+        self.freeze_capture_transcription_selection(selection, capture_session)
+
+    def pending_capture_transcription_selection(
+        self,
+    ) -> TranscriptionModelSnapshot | None:
+        """Return the START-frozen transcription snapshot while session startup runs."""
+        with self._lock:
+            return self._capture_transcription_selection
+
+    def active_transcription_snapshot(self) -> TranscriptionModelSnapshot | None:
+        """Return the snapshot of the recording in progress, else ``None``.
+
+        Reads two attributes without a lock, so the settings worker never waits
+        on anything Record needs.
+        """
+        if self.state not in {
+            RuntimeState.RECORDING,
+            RuntimeState.PAUSED,
+            RuntimeState.PROCESSING,
+        }:
+            return None
+        selection = self._capture_transcription_selection
+        if selection is None:
+            return None
+        # The snapshot belongs to the live capture session that Start froze it
+        # for. Post-processing of an import (a different session) has none.
+        session = getattr(self.capture, "session", None) or getattr(
+            self.capture, "_session", None
+        )
+        session_dir = getattr(session, "session_dir", None)
+        current = str(Path(session_dir).resolve()) if session_dir is not None else None
+        return selection if current == self._capture_transcription_session_id else None
+
+    def probe_transcription_capabilities(self, *, timeout: float = 10.0):
+        """Query speech daemon capabilities via the configured probe."""
+        return self._transcription_capabilities_probe(timeout=timeout)
+
     def _component_settings_work(self, command, token, job) -> dict[str, object] | None:
         """Run named-asset inspection on command I/O work, never the loop/capture."""
         store = self.component_settings_store
@@ -129,6 +249,18 @@ class RuntimeComponentsMixin:
                 job["published"] = selection
                 self._component_selection = selection
 
+        @contextmanager
+        def transcription_publication(committed):
+            # Same commit fence as the summary selection: generation, shutdown
+            # and timeout are checked while the rename happens, so a request the
+            # bridge already answered (or fenced) can never change what the next
+            # recording uses.
+            with self._components_lock:
+                check_authority()
+                yield
+                job["transcription_committed"] = committed
+                self._set_cached_transcription_model_key(committed[0])
+
         if (
             command.name is CommandName.COMPONENT_SETTINGS
             and "template_action" in command.payload
@@ -138,6 +270,17 @@ class RuntimeComponentsMixin:
             "connection_action" in command.payload
         ):
             return service_connection_work(self, command, store, token)
+        if command.name is CommandName.COMPONENT_SETTINGS and (
+            "transcription_action" in command.payload
+        ):
+            return transcription_model_work(
+                self,
+                command,
+                store,
+                token,
+                publication=transcription_publication,
+                job=job,
+            )
         if command.name is CommandName.COMPONENT_INSPECT:
             asset = inspect_asset(command.payload["path"], progress=progress)
             progress("Component asset inspected")
@@ -236,7 +379,12 @@ class RuntimeComponentsMixin:
         future: Future[OperationOutcome] = Future()
         generation = 0
         seconds = 1.0
-        job = {"published": None, "invalidated": None}
+        job = {
+            "published": None,
+            "invalidated": None,
+            "transcription_committed": None,
+            "transcription_render": None,
+        }
 
         def finish(response: RuntimeResponse) -> None:
             outcome = OperationOutcome(
@@ -317,6 +465,7 @@ class RuntimeComponentsMixin:
                     raise ValueError("invalid selection")
             allowed |= template_request_fields(command)
             allowed |= connection_request_fields(command)
+            allowed |= transcription_request_fields(command)
             if command.name is CommandName.COMPONENT_CLEAR:
                 allowed.add("expected_revision")
                 revision = payload.get("expected_revision")
@@ -412,6 +561,19 @@ class RuntimeComponentsMixin:
                         "load_verified": published.load_verified,
                         "applies_to": "next_summary_admission",
                     }
+                elif (
+                    code is not None
+                    and job["transcription_committed"] is not None
+                    and job["transcription_render"] is not None
+                ):
+                    # Only an answer that crossed its deadline is rebuilt from
+                    # the committed save. A normal reply keeps the worker's
+                    # fresh read, which may already include a newer selection.
+                    key, revision = job["transcription_committed"]
+                    code = None
+                    operation_payload = job["transcription_render"](
+                        "saved", None, None, revision, key
+                    )
                 elif code is not None:
                     job["invalidated"] = code
                 finish(response(code, operation_payload))

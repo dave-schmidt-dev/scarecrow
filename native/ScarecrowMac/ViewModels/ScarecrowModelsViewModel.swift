@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import SwiftUI
 
@@ -30,6 +31,12 @@ final class ScarecrowModelsViewModel: ObservableObject {
     let summaryTemplate: ScarecrowSummaryTemplateViewModel?
     /// Optional local model service; `nil` when the recorder has no connection service.
     let connection: ScarecrowModelConnectionViewModel?
+    /// Transcription model selector and Cohere install state; `nil` when unmounted.
+    let transcription: ScarecrowTranscriptionModelViewModel?
+    private var transcriptionCancellable: AnyCancellable?
+    var activeTranscriptionTitle: String {
+        transcription?.activeChoice.title ?? ScarecrowTranscriptionModelChoice.parakeet11B.title
+    }
     private var selectionTicket: UUID?
     private var selectionCancel: Cancel?
     private var selectionTimer: Cancel?
@@ -57,6 +64,7 @@ final class ScarecrowModelsViewModel: ObservableObject {
          selectionClient: (any ScarecrowGGUFSelectionServing)? = nil,
          summaryTemplateClient: (any ScarecrowSummaryTemplateServing)? = nil,
          connectionClient: (any ScarecrowModelConnectionServing)? = nil,
+         transcriptionClient: (any ScarecrowTranscriptionModelServing)? = nil,
          deadline: TimeInterval = 1, maxAge: TimeInterval = 30, selectionDeadline: TimeInterval? = nil,
          clock: @escaping () -> Date = Date.init, schedule: Schedule? = nil,
          draftStorage: UserDefaults? = .standard) {
@@ -70,6 +78,8 @@ final class ScarecrowModelsViewModel: ObservableObject {
         self.selectionClient = selectionClient
         self.summaryTemplate = summaryTemplateClient.map(ScarecrowSummaryTemplateViewModel.init(client:))
         self.connection = connectionClient.map(ScarecrowModelConnectionViewModel.init(client:))
+        let transcriptionModel = transcriptionClient.map { ScarecrowTranscriptionModelViewModel(client: $0) }
+        self.transcription = transcriptionModel
         self.configured = configured
         self.deadline = deadline
         self.selectionDeadline = selectionDeadline ?? deadline
@@ -78,12 +88,18 @@ final class ScarecrowModelsViewModel: ObservableObject {
         self.clock = clock
         self.schedule = schedule ?? Self.scheduleDeadline
         rebuild()
+        if let transcriptionModel {
+            transcriptionCancellable = transcriptionModel.objectWillChange.sink { [weak self] _ in
+                self?.objectWillChange.send()
+            }
+        }
         if let selectionClient {
             selectionProgress = "Choose an existing GGUF reference"
             reconnectCancel = selectionClient.observeReconnect { [weak self] in
                 guard let self else { return }
                 self.cancelSelection()
                 self.reloadSelection()
+                self.transcription?.load()
                 self.refresh()
             }
         }

@@ -21,6 +21,12 @@ from scarecrow.transcript_words import (
     normalize_words,
     split_transcription,
 )
+from scarecrow.transcription_models import (
+    TranscriptionModelSnapshot,
+    note_cohere_failure,
+    resolve_transcription_model,
+    validate_stt_response,
+)
 
 SAMPLE_RATE = 16_000
 TranscribeChunk = Callable[[np.ndarray], object]
@@ -29,22 +35,34 @@ TranscribeChunk = Callable[[np.ndarray], object]
 class ResidentSpeechTranscriber:
     """Call the local daemon directly, without capture retry or loss policy."""
 
-    def __init__(self, cfg: Config) -> None:
+    def __init__(
+        self,
+        cfg: Config,
+        model_snapshot: TranscriptionModelSnapshot | None = None,
+    ) -> None:
         self._cfg = cfg
+        self._snapshot = model_snapshot or resolve_transcription_model(None, cfg)
         self._warmed = False
 
     def __call__(self, audio: np.ndarray) -> object:
         timeout = STT_DEADLINE if self._warmed else STT_WARMUP_DEADLINE
-        response = client.stt_pcm(
-            audio,
-            sample_rate=SAMPLE_RATE,
-            model=self._cfg.PARAKEET_MODEL,
-            timeout=timeout,
-            with_tokens=True,
-        )
+        try:
+            response = client.stt_pcm(
+                audio,
+                sample_rate=SAMPLE_RATE,
+                model=self._snapshot.model,
+                timeout=timeout,
+                with_tokens=True,
+            )
+        except client.WorkerError as exc:
+            note_cohere_failure(exc)
+            raise
         self._warmed = True
         if not isinstance(response, Mapping):
             raise AudioImportTranscriptionError("audio_import_invalid_daemon_response")
+        validate_stt_response(
+            response, self._snapshot, audio_seconds=len(audio) / SAMPLE_RATE
+        )
         text = response.get("text")
         if not isinstance(text, str):
             raise AudioImportTranscriptionError("audio_import_invalid_daemon_text")

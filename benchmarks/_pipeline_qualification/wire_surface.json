@@ -218,9 +218,9 @@
             "exchanges": [
               {
                 "reply": {
-                  "decoded_sha256": "7f1bff43e109926d3160d48b30a67c9f7808d9b77716df9c286475847b941640",
-                  "encoded_bytes": 783,
-                  "encoded_sha256": "d7512444054ce97ff02e6f80c1dc2b0ad2cfa6ac309e4c23b987435cd1fcc958"
+                  "decoded_sha256": "19853d94208d0a339ff51018ff69c3e96cc9fb2c9370893e7682f2b8be9f5a07",
+                  "encoded_bytes": 808,
+                  "encoded_sha256": "1144207ba1150e25b6179587a212f7e512d7097eac30c93d60185b146340e3c2"
                 },
                 "request": {
                   "decoded_sha256": "9b62db015460b7f7c4d8d0ac0fa5ba3e2cc1a4883006b6c0e710fd714ec232e0",

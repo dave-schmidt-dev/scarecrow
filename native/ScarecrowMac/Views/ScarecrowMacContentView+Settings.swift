@@ -207,6 +207,9 @@ extension ScarecrowMacContentView {
 
     private var modelsSettingsCard: some View {
         Self.modelsSettingsCard(model: componentsModel)
+            // The card's Active model is the recording's snapshot: read it again
+            // when a recording starts or ends.
+            .onChange(of: model.runtimeState) { _, _ in componentsModel.transcription?.load() }
     }
 
     /// The production Settings composition is shared by mounted render fixtures.

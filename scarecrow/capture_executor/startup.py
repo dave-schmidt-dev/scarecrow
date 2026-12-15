@@ -67,6 +67,11 @@ class StartupMixin:
             transferred = False
             try:
                 self._session = self._make_session(payload)
+                from scarecrow.transcription_models import (
+                    bind_capture_transcription_model,
+                )
+
+                bind_capture_transcription_model(self, self._session)
                 self._register_session_address(self._session)
                 from .source_clocks import bind_source_factories
 

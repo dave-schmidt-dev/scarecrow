@@ -37,6 +37,16 @@ _TEST_PEER_VERIFY_SLACK_SECONDS = 5.0
 
 
 @pytest.fixture(autouse=True)
+def _no_recorded_cohere_failure():
+    """Keep the process-wide Cohere failure note from leaking between tests."""
+    from scarecrow.transcription_models import clear_cohere_failure
+
+    clear_cohere_failure()
+    yield
+    clear_cohere_failure()
+
+
+@pytest.fixture(autouse=True)
 def _no_inherited_git_env(monkeypatch):
     """Drop GIT_* variables a git hook exports (GIT_DIR, GIT_INDEX_FILE, ...).
 

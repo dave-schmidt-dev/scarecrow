@@ -57,6 +57,8 @@ public enum ScarecrowSessionLayout {
         case mixedAlignment = "mixed_alignment.json"
         /// The capture-time gain metadata.
         case captureGain = "capture_gain.json"
+        /// The frozen per-recording transcription model snapshot.
+        case transcriptionModel = "transcription_model.json"
         /// The capture-time speech-gap table.
         case sttGaps = "stt_gaps.json"
         /// The capture-time speech-gap fill journal.

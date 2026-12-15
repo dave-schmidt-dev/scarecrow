@@ -19,6 +19,7 @@ from scarecrow.capture_executor.gap_recovery import (
 )
 from scarecrow.runtime_protocol import RuntimeState
 from scarecrow.session import read_active_marker, session_is_live
+from scarecrow.transcription_models import is_not_ready_reason
 
 
 @dataclass(frozen=True, slots=True)
@@ -579,9 +580,20 @@ class RecordingRepairScheduler:
         if rows is None:
             return None
         safe_reason = re.compile(r"[a-z][a-z0-9_]{0,63}\Z")
+        digest = gap_fills.gaps_digest(session_dir)
         causes = set()
+        blockers = set()
         exhausted = False
         for row in rows:
+            if (
+                row.get("status") == gap_fills.NOT_ATTEMPTED
+                and is_not_ready_reason(row.get("reason"))
+                and row.get("gaps_sha256") == digest
+            ):
+                # Deferred, not exhausted: the retry budget is untouched and
+                # the owner has a recovery action (install the model).
+                blockers.add(row["reason"])
+                continue
             if row.get("status") != gap_fills.FAILED:
                 continue
             provenance = row.get("provenance", {})
@@ -590,8 +602,8 @@ class RecordingRepairScheduler:
             if isinstance(reason, str) and safe_reason.fullmatch(reason):
                 causes.add(reason)
         if exhausted:
-            return ",".join(sorted(causes)) or "retry_exhausted"
-        return None
+            return ",".join(sorted(causes | blockers)) or "retry_exhausted"
+        return ",".join(sorted(blockers)) or None
 
     def _report_deferred(self, cause: str) -> None:
         safe_cause = (

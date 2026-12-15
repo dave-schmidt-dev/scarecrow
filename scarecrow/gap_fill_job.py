@@ -25,6 +25,15 @@ import numpy as np
 from scarecrow import gap_fills as store
 from scarecrow.roster_replay import STT_RATE
 from scarecrow.session_layout import STT_GAPS
+from scarecrow.transcription_models import (
+    COHERE_KEY,
+    UPDATE_REQUIRED_CODE,
+    InvalidTranscriptionSnapshotError,
+    TranscriptionModelSnapshot,
+    cohere_not_ready_code,
+    load_session_transcription_model,
+    snapshot_for_daemon_model,
+)
 from scarecrow.turn_audio_map import build_turn_audio_map
 
 log = logging.getLogger(__name__)
@@ -50,6 +59,15 @@ class GapSttError(Exception):
         self.bucket = bucket
 
 
+class GapNotReadyError(GapSttError):
+    """The selected model cannot run yet; ``bucket`` is the recovery code.
+
+    Raised for a missing Cohere runtime, missing or invalid assets, a worker
+    that needs an update, or an unreadable session snapshot. The owner fixes
+    these, so repair defers the slice without spending a retry attempt.
+    """
+
+
 @dataclass
 class GapFillOutcome:
     """Counts of what one run did, by interval status."""
@@ -63,7 +81,11 @@ class GapFillOutcome:
         self.counts[status] = self.counts.get(status, 0) + 1
 
 
-def daemon_transcriber(model: str | None = None) -> Transcribe:
+def daemon_transcriber(
+    model: str | TranscriptionModelSnapshot | None = None,
+    *,
+    session_dir: Path | str | None = None,
+) -> Transcribe:
     """The production transcriber: ``Transcriber`` over the resident daemon.
 
     It keeps the batch path's per-call deadline and hallucination filter but
@@ -72,29 +94,66 @@ def daemon_transcriber(model: str | None = None) -> Transcribe:
     ``GapSttError`` with the loss bucket, so a busy or failed call is never
     mistaken for silence.
     """
+    from speech_stack import client
+
     from scarecrow.transcriber import Transcriber, TranscriberBindings
 
     losses: list[str] = []
-    engine = Transcriber(
-        TranscriberBindings(on_loss=lambda _source, bucket, _n: losses.append(bucket))
-    )
+    failures: list[BaseException] = []
+    state: dict[str, object] = {}
+
+    def resolve() -> tuple[Transcriber, TranscriptionModelSnapshot | None]:
+        """Build the engine on first use so a bad snapshot is a typed result."""
+        if "engine" not in state:
+            if isinstance(model, TranscriptionModelSnapshot):
+                snapshot: TranscriptionModelSnapshot | None = model
+            elif isinstance(model, str):
+                snapshot = snapshot_for_daemon_model(model)
+            elif session_dir is not None:
+                snapshot = load_session_transcription_model(session_dir)
+            else:
+                snapshot = None  # no session given: the Parakeet default
+            state["snapshot"] = snapshot
+            state["engine"] = Transcriber(
+                TranscriberBindings(
+                    on_loss=lambda _source, bucket, _n: losses.append(bucket),
+                    on_failure=lambda _source, exc: failures.append(exc),
+                ),
+                model_snapshot=snapshot,
+            )
+        return state["engine"], state["snapshot"]  # type: ignore[return-value]
 
     def transcribe(audio: np.ndarray, source: str, elapsed: int) -> str:
+        try:
+            engine, snapshot = resolve()
+        except InvalidTranscriptionSnapshotError as exc:
+            raise GapNotReadyError(exc.code) from exc
         losses.clear()
+        failures.clear()
         text = engine.transcribe_batch(
             audio, elapsed, source=source, emit_callback=False, max_retries=0
         )
         if losses or text is None:
+            cause = failures[-1] if failures else None
+            code = cohere_not_ready_code(cause) if cause is not None else None
+            if (
+                code is None
+                and isinstance(cause, client.ProtocolMismatch)
+                and snapshot is not None
+                and snapshot.key == COHERE_KEY
+            ):
+                code = UPDATE_REQUIRED_CODE
+            if code is not None:
+                raise GapNotReadyError(code)
             raise GapSttError(losses[-1] if losses else "failed_drops")
         return text
 
     return transcribe
 
 
-def _model_name() -> str:
-    from scarecrow.config import config
-
-    return str(config.PARAKEET_MODEL)
+def _model_name(session_dir: Path | str) -> str:
+    """Daemon model id recorded for the session (Parakeet when legacy)."""
+    return load_session_transcription_model(session_dir).model
 
 
 def _identity_valid(gap: dict) -> bool:
@@ -195,7 +254,7 @@ def _pcm_pieces(audio_map, gap: dict) -> list[np.ndarray]:
     return [p for p in pieces if p is not None and len(p)]
 
 
-def _row(gap: dict, gaps_sha: str, status: str, **extra) -> dict:
+def _row(model: str, gap: dict, gaps_sha: str, status: str, **extra) -> dict:
     row = {
         "schema": store.SCHEMA,
         "interval_id": store.interval_id(gap),
@@ -224,7 +283,7 @@ def _row(gap: dict, gaps_sha: str, status: str, **extra) -> dict:
         "provenance": {
             "kind": "after_stop_stt",
             "engine": ENGINE,
-            "model": _model_name(),
+            "model": model,
             "attempted_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
         },
     }
@@ -249,6 +308,14 @@ class _Run:
         should_yield: Callable[[], bool] | None,
     ) -> None:
         self.session = session
+        self.stop_reason: str | None = None
+        try:
+            self.model_name = _model_name(session)
+        except InvalidTranscriptionSnapshotError as exc:
+            # Never guess a model: every window stays pending with this code
+            # and its audio stays on disk until the snapshot is repaired.
+            self.model_name = "unavailable"
+            self.stop_reason = exc.code
         self.transcribe = transcribe
         self.max_intervals = max_intervals
         self.max_interval_seconds = max_interval_seconds
@@ -258,7 +325,6 @@ class _Run:
         self.cancelled = cancelled
         self.should_yield = should_yield
         self.outcome = GapFillOutcome()
-        self.stop_reason: str | None = None
 
     def _halted(self) -> str | None:
         if self.stop_reason is None:
@@ -303,10 +369,13 @@ class _Run:
             # A short, missing or damaged WAV is this window's failure only;
             # ``failed`` lets a later run retry it without a daemon call first.
             log.warning("Gap fill audio unreadable: %s", type(exc).__name__)
-            return _row(gap, gaps_sha, store.FAILED, reason="audio_unreadable")
+            return _row(
+                self.model_name, gap, gaps_sha, store.FAILED, reason="audio_unreadable"
+            )
         total = sum(len(p) for p in pieces) / STT_RATE
         if not pieces:
             return _row(
+                self.model_name,
                 gap,
                 gaps_sha,
                 store.SKIPPED,
@@ -324,7 +393,9 @@ class _Run:
             for item in prior.get("provenance", {}).get("slices", [])
             if isinstance(item, dict) and isinstance(item.get("key"), str)
         }
-        row = _row(gap, gaps_sha, store.NOT_ATTEMPTED, reason="slice_pending")
+        row = _row(
+            self.model_name, gap, gaps_sha, store.NOT_ATTEMPTED, reason="slice_pending"
+        )
         row["provenance"]["slices"] = list(progress.values())
         row["provenance"]["retry_attempts"] = (
             max(0, prior.get("provenance", {}).get("retry_attempts", 0))
@@ -415,6 +486,14 @@ class _Run:
                 text = self.transcribe(audio, gap["source"], int(gap["start_s"]))
                 if not isinstance(text, str):
                     raise TypeError("transcriber returned non-text")
+            except GapNotReadyError as exc:
+                # Not a failed attempt: hand the attempt back, keep the code in
+                # the persisted row, and stop this run (every later slice would
+                # fail the same way) so a later run can finish once the owner
+                # has installed the runtime or assets.
+                item.update(status=store.FAILED, reason=exc.bucket, attempts=attempts)
+                self.stop_reason = exc.bucket
+                return save_pending(exc.bucket)
             except GapSttError as exc:
                 item.update(status=store.FAILED, reason=exc.bucket)
                 self._count_failed_attempt(row)
@@ -492,6 +571,30 @@ class _Run:
             row["incomplete_audio"] = incomplete
         return row
 
+    def _deferred_row(
+        self, gap: dict, gaps_sha: str, prior: dict, halted: str | None
+    ) -> dict:
+        """A pending row for a window this run does not attempt.
+
+        Saved slice text and per-slice attempts of the prior row are carried
+        over: deferring must never erase recovered words or reset a retry
+        budget, or the slice would run again after the owner fixes the cause.
+        """
+        row = _row(
+            self.model_name,
+            gap,
+            gaps_sha,
+            store.NOT_ATTEMPTED,
+            reason=halted or "interval_cap",
+        )
+        slices = prior.get("provenance", {}).get("slices")
+        if isinstance(slices, list) and slices:
+            row["provenance"]["slices"] = [dict(s) for s in slices]
+            for field in ("audio_seconds", "truncated_seconds"):
+                if store.valid_seconds(prior.get(field)):
+                    row[field] = prior[field]
+        return row
+
     def _count_failed_attempt(self, row: dict) -> None:
         attempts = row["provenance"].get("retry_attempts", 0)
         if type(attempts) is not int or attempts < 0:
@@ -499,6 +602,9 @@ class _Run:
         row["provenance"]["retry_attempts"] = attempts + 1
 
     def run(self) -> GapFillOutcome:
+        return self._run_session()
+
+    def _run_session(self) -> GapFillOutcome:
         audio_map = build_turn_audio_map(self.session)
         gaps_sha = store.gaps_digest(self.session)
         if not audio_map.available or gaps_sha is None or not audio_map.gaps:
@@ -534,18 +640,14 @@ class _Run:
             try:
                 reason = _skip_reason(gap)
                 if reason is not None:
-                    row = _row(gap, gaps_sha, store.SKIPPED, reason=reason)
+                    row = _row(
+                        self.model_name, gap, gaps_sha, store.SKIPPED, reason=reason
+                    )
                     incomplete = _incomplete_audio(gap)
                     if incomplete is not None:
                         row["incomplete_audio"] = incomplete
-                elif self._halted():
-                    row = _row(
-                        gap, gaps_sha, store.NOT_ATTEMPTED, reason=self.stop_reason
-                    )
-                elif attempts >= self.max_intervals:
-                    row = _row(
-                        gap, gaps_sha, store.NOT_ATTEMPTED, reason="interval_cap"
-                    )
+                elif (halted := self._halted()) or attempts >= self.max_intervals:
+                    row = self._deferred_row(gap, gaps_sha, prior, halted)
                 else:
                     attempts += 1
                     if self.progress is not None:
@@ -566,6 +668,7 @@ class _Run:
                 log.warning("Gap fill window failed: %s", type(exc).__name__)
                 malformed = isinstance(exc, (KeyError, TypeError, ValueError))
                 row = _row(
+                    self.model_name,
                     {**gap, "ranges": [], "unlocated": []},
                     gaps_sha,
                     store.FAILED,
@@ -640,8 +743,9 @@ def run_gap_fill(
         Counts by status. Terminal rows from an earlier run are kept untouched
         and cost no daemon call; ``failed`` and ``not_attempted`` rows are retried.
     """
+    session_path = Path(session_dir)
     return _Run(
-        Path(session_dir),
+        session_path,
         transcribe,
         max_intervals=max_intervals,
         max_interval_seconds=max_interval_seconds,
@@ -661,12 +765,13 @@ def run_after_stop_hook(
     should_yield: Callable[[], bool] | None = None,
 ) -> GapFillOutcome | None:
     """Post-session entry point: never raises, returns None on any failure."""
+    session_path = Path(session_dir)
     try:
-        if not STT_GAPS.at(Path(session_dir)).is_file():
+        if not STT_GAPS.at(session_path).is_file():
             return None
         outcome = run_gap_fill(
-            session_dir,
-            _default_transcriber(),
+            session_path,
+            _default_transcriber(session_path),
             progress=progress,
             cancelled=cancelled,
             should_yield=should_yield,
@@ -680,5 +785,6 @@ def run_after_stop_hook(
         return None
 
 
-def _default_transcriber() -> Transcribe:
-    return daemon_transcriber()
+def _default_transcriber(session_dir: Path | str) -> Transcribe:
+    """Production transcriber bound to the session's saved model snapshot."""
+    return daemon_transcriber(session_dir=session_dir)

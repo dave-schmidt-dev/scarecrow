@@ -192,7 +192,8 @@ public struct ScarecrowMacContentView: View {
                   componentClient: ScarecrowBridgeComponentObservationClient(bridge: model.bridge),
                   selectionClient: ScarecrowBridgeGGUFSelectionClient(bridge: model.bridge),
                   summaryTemplateClient: ScarecrowBridgeSummaryTemplateClient(bridge: model.bridge),
-                  connectionClient: ScarecrowBridgeModelConnectionClient(bridge: model.bridge))
+                  connectionClient: ScarecrowBridgeModelConnectionClient(bridge: model.bridge),
+                  transcriptionClient: ScarecrowBridgeTranscriptionModelClient(bridge: model.bridge))
         self.loadsLibraryAtLaunch = loadsLibraryAtLaunch
     }
 
@@ -203,6 +204,7 @@ public struct ScarecrowMacContentView: View {
          selectionClient: (any ScarecrowGGUFSelectionServing)? = nil,
          summaryTemplateClient: (any ScarecrowSummaryTemplateServing)? = nil,
          connectionClient: (any ScarecrowModelConnectionServing)? = nil,
+         transcriptionClient: (any ScarecrowTranscriptionModelServing)? = nil,
          componentDraftStorage: UserDefaults? = .standard,
          nearbyModel: ScarecrowMacNearbyViewModel? = nil,
          recordingsModel: ScarecrowMacRecordingsViewModel? = nil,
@@ -215,6 +217,7 @@ public struct ScarecrowMacContentView: View {
         _componentsModel = StateObject(wrappedValue: ScarecrowModelsViewModel(
             client: componentClient, configured: configuredComponents, selectionClient: selectionClient,
             summaryTemplateClient: summaryTemplateClient, connectionClient: connectionClient,
+            transcriptionClient: transcriptionClient,
             selectionDeadline: 30, draftStorage: componentDraftStorage))
         let directory = (recordingsDirectory ?? ScarecrowMacLibraryLocation.resolve()).standardizedFileURL
         _recordingsDirectory = State(initialValue: directory)

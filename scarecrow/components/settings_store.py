@@ -5,6 +5,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import stat
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -12,6 +13,19 @@ from pathlib import Path
 from ..atomic_io import atomic_write_bytes
 from .assets import Asset, LoadReceipt, inspect_asset
 from .gguf_metadata import GGUFMetadata
+
+
+def _loads(raw: bytes) -> object:
+    """Parse a settings file, reporting any parser failure as ``ValueError``.
+
+    Deeply nested JSON raises ``RecursionError`` inside the standard parser and
+    fits in the size limit, so every reader maps it to the invalid-settings error
+    its callers already handle.
+    """
+    try:
+        return json.loads(raw)
+    except RecursionError as exc:
+        raise ValueError("Settings are nested too deeply") from exc
 
 
 @dataclass(frozen=True)
@@ -65,7 +79,7 @@ class SettingsStore:
             raw = stream.read(65537)
         if len(raw) > 65536:
             raise ValueError("Settings exceed capacity")
-        value = json.loads(raw)
+        value = _loads(raw)
         if (
             not isinstance(value, dict)
             or set(value) != {"schema", "revision", "asset", "receipt", "invalidated"}
@@ -209,7 +223,7 @@ class SettingsStore:
             return 0, None
         if len(raw) > 65536:
             raise ValueError("Template settings exceed capacity")
-        data = json.loads(raw)
+        data = _loads(raw)
         revision, template = data.get("revision"), data.get("template")
         if type(revision) is not int or revision < 0:
             raise ValueError("Invalid stored template revision")
@@ -258,7 +272,7 @@ class SettingsStore:
             return 0, None
         if len(raw) > 65536:
             raise ValueError("Connection settings exceed capacity")
-        data = json.loads(raw)
+        data = _loads(raw)
         revision, stored = data.get("revision"), data.get("connection")
         if type(revision) is not int or revision < 0:
             raise ValueError("Invalid stored connection revision")
@@ -287,6 +301,91 @@ class SettingsStore:
                 sort_keys=True,
             ).encode()
             atomic_write_bytes(self.connection_path, data, mode=0o600)
+            return revision + 1
+
+    @property
+    def transcription_model_path(self) -> Path:
+        return self.root / "transcription-model.json"
+
+    def transcription_model_snapshot(self, *, lock: bool = True) -> tuple[int, str]:
+        """Return ``(revision, key)``; unknown values resolve to Parakeet 1.1B.
+
+        Args:
+            lock: Take the store lock. ``False`` reads the atomically replaced
+                file without creating the state directory (used at startup).
+        """
+        if not lock:
+            revision, resolved, _raw = self._read_transcription_model()
+            return revision, resolved
+        with self._locked():
+            revision, resolved, _raw = self._read_transcription_model()
+            return revision, resolved
+
+    def _read_transcription_model(self) -> tuple[int, str, object]:
+        from scarecrow.transcription_models import (
+            DEFAULT_TRANSCRIPTION_MODEL_KEY,
+            resolve_transcription_model_key,
+        )
+
+        # O_NONBLOCK: opening a FIFO with no writer must not hang Start. The
+        # type check below rejects anything that is not a regular file, and the
+        # callers keep the last good selection when this raises.
+        try:
+            descriptor = os.open(
+                self.transcription_model_path,
+                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+            )
+        except FileNotFoundError:
+            return 0, DEFAULT_TRANSCRIPTION_MODEL_KEY, DEFAULT_TRANSCRIPTION_MODEL_KEY
+        with os.fdopen(descriptor, "rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise ValueError("Transcription model settings are not a regular file")
+            raw = stream.read(65537)
+        if len(raw) > 65536:
+            raise ValueError("Transcription model settings exceed capacity")
+        data = _loads(raw)
+        if not isinstance(data, dict) or data.get("schema") != 1:
+            raise ValueError("Unsupported transcription model settings schema")
+        revision = data.get("revision")
+        if type(revision) is not int or revision < 0:
+            raise ValueError("Invalid stored transcription model revision")
+        stored_key = data.get("key")
+        resolved = resolve_transcription_model_key(stored_key)
+        return revision, resolved, stored_key
+
+    def save_transcription_model(
+        self, key: str, *, expected_revision: int, publication=None
+    ) -> int:
+        """Persist a validated transcription model key under CAS.
+
+        ``publication`` is an optional context-manager factory called with
+        ``(key, new_revision)`` and held around the atomic rename only, so a
+        caller can fence the commit (deadline, generation, shutdown).
+        """
+        from scarecrow.transcription_models import is_known_transcription_model_key
+
+        if type(expected_revision) is not int or not 0 <= expected_revision < 2**53:
+            raise ValueError("Invalid expected revision")
+        if not is_known_transcription_model_key(key):
+            raise ValueError(f"Unknown transcription model key: {key!r}")
+        with self._locked():
+            revision, _resolved, raw_stored = self._read_transcription_model()
+            if revision != expected_revision:
+                raise ValueError("Stale settings revision")
+            if raw_stored == key:
+                return revision
+            data = json.dumps(
+                {"schema": 1, "revision": revision + 1, "key": key},
+                sort_keys=True,
+            ).encode()
+            atomic_write_bytes(
+                self.transcription_model_path,
+                data,
+                mode=0o600,
+                publish=(lambda: publication((key, revision + 1)))
+                if publication
+                else None,
+            )
             return revision + 1
 
 

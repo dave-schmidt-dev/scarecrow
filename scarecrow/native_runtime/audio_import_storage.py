@@ -15,6 +15,7 @@ from typing import Any
 
 from scarecrow.atomic_io import atomic_write_bytes
 from scarecrow.audio_import_receipt import MAX_AUDIO_BYTES, SAMPLE_RATE
+from scarecrow.transcription_models import is_not_ready_reason
 
 INBOX_NAME = ".audio_import_inbox"
 JOBS_NAME = ".audio_import_jobs"
@@ -179,11 +180,16 @@ def import_error_code(exc: Exception) -> str:
         "audio_import_wav_metadata_mismatch",
         "audio_import_free_space_floor",
         "transcription_unavailable",
+        "transcription_snapshot_invalid",
         "audio_import_transcription_cancelled",
         "audio_import_transcription_result_mismatch",
     }
     if name in known:
         return name
+    # A selected model that is not installed keeps its own recovery code.
+    code = name.split(":", 1)[0]
+    if code.startswith("cohere_") and is_not_ready_reason(code):
+        return code
     if "transcrib" in name.lower() or "speech" in name.lower():
         return "transcription_unavailable"
     return "audio_import_failed"

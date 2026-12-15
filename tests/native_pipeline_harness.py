@@ -190,6 +190,7 @@ async def native_pipeline(
     prepare_aggregate=True,
     aec_open_error=None,
     recordings_dir=None,
+    runtime_kwargs=None,
     session_name="2026-01-01_00-00-00",
     start=True,
     raw_only=False,
@@ -326,6 +327,7 @@ async def native_pipeline(
                         capture=owner,
                         recordings_root=root,
                         operation_scheduler=deadlines,
+                        **(runtime_kwargs or {}),
                     )
                     if start:
                         response = runtime.dispatch(

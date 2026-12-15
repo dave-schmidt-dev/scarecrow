@@ -67,6 +67,11 @@ from scarecrow.audio_import_speech import (
 from scarecrow.batch_policy.policies import BatchGatePolicy
 from scarecrow.config import Config
 from scarecrow.transcript_words import normalize_words
+from scarecrow.transcription_models import (
+    TranscriptionModelSnapshot,
+    load_session_transcription_model,
+    resolve_transcription_model,
+)
 
 log = logging.getLogger(__name__)
 
@@ -113,6 +118,7 @@ def transcribe_audio_import(
     *,
     transcribe_chunk: TranscribeChunk | None = None,
     cfg: Config | None = None,
+    model_snapshot: TranscriptionModelSnapshot | None = None,
 ) -> AudioImportTranscriptionResult:
     """Transcribe a staged canonical WAV into a private incomplete transcript.
 
@@ -155,7 +161,8 @@ def transcribe_audio_import(
 
     cfg = cfg or _config_module.config
     validate_audio_config(cfg)
-    processing_config = _processing_config(cfg)
+    resolved_snapshot = model_snapshot or load_session_transcription_model(stage, cfg)
+    processing_config = _processing_config(cfg, resolved_snapshot)
     config_digest = canonical_digest(processing_config)
     with sf.SoundFile(str(audio_path), mode="r") as audio:
         validate_audio_stream(audio)
@@ -174,7 +181,9 @@ def transcribe_audio_import(
             _validate_cached_event,
         )
         chunker = PauseAwareAudioChunker(cfg)
-        transcriber = transcribe_chunk or ResidentSpeechTranscriber(cfg)
+        transcriber = transcribe_chunk or ResidentSpeechTranscriber(
+            cfg, resolved_snapshot
+        )
         processed_frames = 0
         last_progress_frame = -SAMPLE_RATE
         chunk_index = 0
@@ -428,8 +437,12 @@ def _rebuild_incomplete_transcript(
     return len(output), digest.hexdigest(), len(events), transcript_segments
 
 
-def _processing_config(cfg: Config) -> dict[str, object]:
-    return {
+def _processing_config(
+    cfg: Config,
+    model_snapshot: TranscriptionModelSnapshot | None = None,
+) -> dict[str, object]:
+    resolved = model_snapshot or resolve_transcription_model(None, cfg)
+    config: dict[str, object] = {
         "version": IMPORT_TRANSCRIPTION_VERSION,
         "sample_rate": SAMPLE_RATE,
         "channels": CHANNELS,
@@ -445,13 +458,18 @@ def _processing_config(cfg: Config) -> dict[str, object]:
         "gate_absolute_silence_floor": BatchGatePolicy._SYS_ABSOLUTE_SILENCE_FLOOR,
         "gate_stationary_ratio": BatchGatePolicy._SYS_STATIONARY_RATIO,
         "gate_noise_multiplier": BatchGatePolicy._SYS_NOISE_MULTIPLIER,
-        "model": cfg.PARAKEET_MODEL,
+        "model": resolved.model,
         "stt_warmup_timeout_seconds": STT_WARMUP_DEADLINE,
         "stt_timeout_seconds": STT_DEADLINE,
         "with_tokens": True,
         "word_range_version": 1,
         "speaker_opt_in_note": True,
     }
+    # Only a pinned revision (Cohere) enters the digest, so a Parakeet import
+    # checkpoint written before model selection existed stays resumable.
+    if resolved.revision is not None:
+        config["model_revision"] = resolved.revision
+    return config
 
 
 def _check_cancelled(is_cancelled: CancelPredicate) -> None:

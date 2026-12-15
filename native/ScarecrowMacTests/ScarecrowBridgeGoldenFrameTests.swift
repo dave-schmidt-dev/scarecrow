@@ -183,6 +183,7 @@ final class ScarecrowBridgeGoldenFrameTests: XCTestCase {
         XCTAssertTrue(capabilities.isSuperset(of: ["capture_snapshot", "capture_preferences_update",
                                                    "capture_routing_details_v1", "recording_documents",
                                                    "component_settings_v1",
+                                                   ScarecrowBridgeTranscriptionModelClient.capability,
                                                    ScarecrowBridgeFrameParser.agendaCapability]), "\(capabilities)")
     }
 

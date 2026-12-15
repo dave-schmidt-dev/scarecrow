@@ -14,6 +14,7 @@ from scarecrow.session import (
     session_is_live,
 )
 from scarecrow.session_layout import STT_GAPS
+from scarecrow.transcription_models import is_not_ready_reason
 
 _SAFE_FAILURE_REASON = re.compile(r"[A-Za-z0-9_.-]{1,64}\Z")
 
@@ -126,6 +127,14 @@ def recover_gaps_before_summary(
             )
         cause = _retry_exhaustion_cause(session.session_dir)
         if cause is not None:
+            if all(map(is_not_ready_reason, cause.split(", "))):
+                # Nothing was attempted and nothing was spent: the owner must
+                # install the model (or repair the snapshot), then recovery
+                # resumes from the retained audio.
+                raise RuntimeError(
+                    f"Speech recovery is waiting for the speech model ({cause}); "
+                    "transcript gaps remain."
+                )
             raise RuntimeError(
                 "Speech recovery exhausted three attempts after "
                 f"{cause}; transcript gaps remain."
@@ -190,10 +199,19 @@ def _retry_exhaustion_cause(session_dir: Path) -> str | None:
             row.get("reason")
             for row in rows
             if row.get("gaps_sha256") == digest
-            and row.get("status") == gap_fills.FAILED
-            and row.get("provenance", {}).get("retry_exhausted") is True
             and isinstance(row.get("reason"), str)
             and _SAFE_FAILURE_REASON.fullmatch(row["reason"])
+            and (
+                (
+                    row.get("status") == gap_fills.FAILED
+                    and row.get("provenance", {}).get("retry_exhausted") is True
+                )
+                # Deferred, not exhausted: the owner has a recovery action.
+                or (
+                    row.get("status") == gap_fills.NOT_ATTEMPTED
+                    and is_not_ready_reason(row["reason"])
+                )
+            )
         }
     )
     return ", ".join(causes) or None

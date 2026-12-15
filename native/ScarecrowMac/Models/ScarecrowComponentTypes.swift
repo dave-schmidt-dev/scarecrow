@@ -5,7 +5,7 @@ enum ScarecrowComponentRole: String, CaseIterable, Identifiable, Sendable {
     var id: String { rawValue }
     var title: String {
         switch self {
-        case .transcription: return "Transcription · Parakeet STT"
+        case .transcription: return "Transcription · Parakeet 1.1B"
         case .diarization: return "Diarization · pyannote"
         case .voiceIdentification: return "Voice identification · WeSpeaker"
         case .summarization: return "Summarization · Qwen4 GGUF"

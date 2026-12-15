@@ -124,6 +124,7 @@ class ConnectionMixin:
                 "capabilities": [
                     "commands",
                     "component_settings_v1",
+                    "transcription_model_v1",
                     "events",
                     "decisions",
                     "audio_controls",

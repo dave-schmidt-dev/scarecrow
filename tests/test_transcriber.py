@@ -143,7 +143,7 @@ def test_transcribe_batch_concurrent_calls_dont_crash() -> None:
     results: list[str | None] = []
     release = threading.Event()
 
-    def slow_transcribe(audio, *, with_tokens=False):
+    def slow_transcribe(audio, *, with_tokens=False, **_ctx):
         release.wait(timeout=1)
         return "done"
 
@@ -177,7 +177,7 @@ def test_transcribe_batch_retries_on_failure() -> None:
     """transcribe_batch must retry up to 3 times before giving up."""
     call_count = 0
 
-    def failing_then_success(audio, *, with_tokens=False):
+    def failing_then_success(audio, *, with_tokens=False, **_ctx):
         nonlocal call_count
         call_count += 1
         if call_count < 3:
@@ -326,7 +326,7 @@ def test_transcribe_batch_respects_max_retries_zero() -> None:
     """When max_retries=0, transcribe_batch must attempt exactly once and not retry."""
     call_count = 0
 
-    def always_fail(audio, *, with_tokens=False):
+    def always_fail(audio, *, with_tokens=False, **_ctx):
         nonlocal call_count
         call_count += 1
         raise RuntimeError("permanent failure")
@@ -459,7 +459,7 @@ def test_batch_passes_audio_directly_at_16khz() -> None:
     t._ready = True
     t._model_manager = MagicMock()
 
-    def fake_transcribe_parakeet(audio, *, with_tokens=False):
+    def fake_transcribe_parakeet(audio, *, with_tokens=False, **_ctx):
         captured.append(audio)
         return "hello world"
 

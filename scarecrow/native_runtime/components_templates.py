@@ -16,6 +16,8 @@ def template_request_fields(command) -> set[str]:
     revision = payload.get("expected_template_revision")
     if (
         payload["template_action"] not in ("read", "save")
+        or "connection_action" in payload
+        or "transcription_action" in payload
         or (template is not None and type(template) is not str)
         or (isinstance(template, str) and len(template) > 32768)
         or (

@@ -5,7 +5,19 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 
 ## [Unreleased]
 
+### Added
+
+- Mac 0.15.0 adds a Transcription choice in Settings > Models: Parakeet 1.1B (default) or Cohere Nano Q4 (about 366 MB). Scarecrow does not download it: install it from Terminal with `~/.venvs/speech/bin/python -m speech_stack.model_assets install cohere-transcribe-2.0-nano-q4`, then choose Recheck. Until the speech daemon reports the files installed, the card shows the state (not installed, partly installed, invalid, or speech worker update required) with that command as selectable text, and Cohere cannot be selected. Details lists the measured word error rates (30.34% and 14.40%) and median short-turn times (81 ms and 76 ms). A change applies to the next recording.
+- Each recording and file import now keeps the transcription model chosen when it started. Live transcription, recovery after a failure, gap fill and import resume all use that model. A recording without a record is treated as Parakeet 1.1B.
+- A failed or mismatched Cohere reply is never retried with Parakeet. Capture continues, the missed audio is recovered after Stop with the same model, and selecting Cohere is refused with a named recovery step (update the speech worker or install the model files) when it cannot run. If a Cohere load fails although the files looked installed, Settings shows the failure code and the install command and does not change your selection. While recording, Active names the recording's model and your saved choice is labelled Next recording.
+
 ### Fixed
+
+- Record no longer waits for a Transcription model save that is still writing, and a damaged or deeply nested preference file keeps your last good choice.
+- A transcription batch queued before Stop keeps its own model and receives its own result after the next Start, even if the next recording uses a different model.
+- A speech worker that cannot serve Cohere (unknown model, failed worker, or a reply from a different model or revision) no longer uses up recovery attempts. Missed audio is recovered once the worker is restored.
+- A Transcription model save reply shows the newest selection even when another save landed first, a damaged recording model record (including deeply nested JSON) is reported as invalid instead of stopping recovery, a very short audio reply no longer hides a failed Cohere file check, and Active shows a model only for the recording in progress, not for a file import being processed.
+- Settings > Models refreshes after a recording starts or stops even if a request was in flight, and a reply with a wrong-typed field (for example a numeric install command) is rejected instead of hiding the command.
 
 - An iPhone retry can no longer send a recording to a different Mac. The phone can recover if preparation stops before the first send. If it cannot confirm a previous upload's destination, the recording stays on the phone with Share Audio available.
 - After verifying the Mac's receipt, the phone saves delivery status in the outbox and recording library before removing the transfer copy. An interrupted cleanup can finish on retry.

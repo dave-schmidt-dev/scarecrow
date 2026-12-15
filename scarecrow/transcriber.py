@@ -21,6 +21,13 @@ from scarecrow import config as _config_module
 from scarecrow.config import Config
 from scarecrow.runtime import ModelManager
 from scarecrow.runtime_protocol import RuntimeErrorCode
+from scarecrow.transcription_models import (
+    TranscriptionModelSnapshot,
+    is_cohere_nonretryable_error,
+    note_cohere_failure,
+    resolve_transcription_model,
+    validate_stt_response,
+)
 
 from .transcript_words import (
     WordSpan,
@@ -87,6 +94,8 @@ _ERROR_POLICY: tuple[tuple[type[BaseException], int, bool, str], ...] = (
 
 def _policy_for(exc: BaseException) -> tuple[int, bool, str]:
     """Return (retries, counts_toward_breaker, loss_bucket) for *exc*."""
+    if isinstance(exc, client.WorkerError) and is_cohere_nonretryable_error(exc):
+        return 0, True, "worker_drops"
     for kind, retries, counts, bucket in _ERROR_POLICY:
         if isinstance(exc, kind):
             return retries, counts, bucket
@@ -191,6 +200,9 @@ class TranscriberBindings:
     # it replaces on_error for that failure so the code is not dropped and
     # the warning is not emitted twice.
     on_coded_error: CodedErrorCallback | None = None
+    # Fired once, with the final exception, before ``on_loss`` for a batch the
+    # policy gave up on. Lets a caller tell "not installed yet" from a failure.
+    on_failure: Callable[[str, BaseException], None] | None = None
 
 
 class Transcriber:
@@ -202,18 +214,24 @@ class Transcriber:
         *,
         model_manager: ModelManager | None = None,
         cfg: Config | None = None,
+        model_snapshot: TranscriptionModelSnapshot | None = None,
     ) -> None:
         self._bindings = bindings or TranscriberBindings()
         self._model_manager = model_manager or ModelManager()
         self._cfg = cfg or _config_module.config
+        self._model_snapshot = model_snapshot or resolve_transcription_model(
+            None, self._cfg
+        )
         self._ready = False
         self._consecutive_failures = 0
         # In-flight batch counter read by the live summary's admission poll.
         self._pending_batches = 0
         self._pending_lock = threading.Lock()
-        # False until a daemon call has completed, so the first call may
-        # include a model load and gets STT_WARMUP_DEADLINE.
-        self._warmed = False
+        # Models a daemon call has completed for, so the first call to each
+        # may include a model load and gets STT_WARMUP_DEADLINE. Keyed by the
+        # snapshot so a late reply from another session's model never marks
+        # this session's model warm.
+        self._warmed_models: set[tuple[str, str | None]] = set()
         # Monotonic instant before which submissions should not re-probe after
         # a DaemonUnavailable. Read by BatchCoordinator; never a hard gate here.
         self.unavailable_until: float = 0.0
@@ -228,30 +246,66 @@ class Transcriber:
         """Attach UI/runtime callbacks."""
         self._bindings = bindings
 
+    def for_session(self, snapshot: TranscriptionModelSnapshot) -> Transcriber:
+        """Return a transcriber owned by one capture session.
+
+        A batch queued by a session runs on the transcriber that session was
+        built with, so its model and callbacks never come from a later
+        session's Start. The model manager, config and warm-model record are
+        shared; the snapshot, bindings and failure counter are the session's.
+        """
+        child = Transcriber(
+            model_manager=self._model_manager,
+            cfg=self._cfg,
+            model_snapshot=snapshot,
+        )
+        child._ready = self._ready
+        child._warmed_models = self._warmed_models
+        return child
+
     def prepare(self) -> None:
         """Load runtime prerequisites."""
         self._model_manager.prepare()
         self._ready = True
         self._split_warning_emitted = False
 
+    @property
+    def _warmed(self) -> bool:
+        """Whether the currently bound model has completed a daemon call."""
+        return self._warm_key(self._model_snapshot) in self._warmed_models
+
+    @staticmethod
+    def _warm_key(snapshot: TranscriptionModelSnapshot) -> tuple[str, str | None]:
+        return (snapshot.model, snapshot.revision)
+
+    @property
+    def model_snapshot(self) -> TranscriptionModelSnapshot:
+        """Frozen transcription model binding active on this transcriber."""
+        return self._model_snapshot
+
+    def set_model_snapshot(self, snapshot: TranscriptionModelSnapshot | None) -> None:
+        """Bind a session's frozen transcription model snapshot."""
+        self._model_snapshot = snapshot or resolve_transcription_model(None, self._cfg)
+
     def preload_batch_model(self) -> None:
-        """Warm the daemon-resident Parakeet model before the first real batch.
+        """Warm the daemon-resident STT model before the first real batch.
 
         Sends a single warm-ping through the daemon (a short silence buffer) so
-        the daemon-side parakeet is resident before the first real utterance —
+        the daemon-side model is resident before the first real utterance —
         this process never loads a model itself. This IS scarecrow's startup
         readiness probe (CR-4): if no daemon is listening the ping raises
         loudly, and the caller in ``__main__`` surfaces it and exits rather
         than silently degrading.
         """
         try:
-            client.stt_pcm(
+            response = client.stt_pcm(
                 np.zeros(self._cfg.SAMPLE_RATE, dtype=np.float32),
                 sample_rate=self._cfg.SAMPLE_RATE,
-                model=self._cfg.PARAKEET_MODEL,
+                model=self._model_snapshot.model,
                 timeout=STT_WARMUP_DEADLINE,
             )
-            self._warmed = True
+            validate_stt_response(response, self._model_snapshot)
+            self._warmed_models.add(self._warm_key(self._model_snapshot))
         except client.DaemonUnavailable as exc:
             raise RuntimeError(
                 "The speech daemon is not running. Install/start it "
@@ -264,7 +318,12 @@ class Transcriber:
         self._ready = False
 
     def _transcribe_parakeet(
-        self, audio: np.ndarray, *, with_tokens: bool = False
+        self,
+        audio: np.ndarray,
+        *,
+        with_tokens: bool = False,
+        snapshot: TranscriptionModelSnapshot | None = None,
+        bindings: TranscriberBindings | None = None,
     ) -> str | TranscriptionResult:
         """Run Parakeet TDT via the resident speech daemon (M1: daemon-only).
 
@@ -280,11 +339,15 @@ class Transcriber:
         word spans carried on a :class:`TranscriptionResult`; a daemon that
         does not report ``tokens`` yields a one-per-recording warning.
         """
-        timeout = STT_DEADLINE if self._warmed else STT_WARMUP_DEADLINE
+        snapshot = snapshot or self._model_snapshot
+        warm_key = self._warm_key(snapshot)
+        timeout = (
+            STT_DEADLINE if warm_key in self._warmed_models else STT_WARMUP_DEADLINE
+        )
         started = time.monotonic()
         request = {
             "sample_rate": self._cfg.SAMPLE_RATE,
-            "model": self._cfg.PARAKEET_MODEL,
+            "model": snapshot.model,
             "timeout": timeout,
         }
         if with_tokens:
@@ -299,30 +362,33 @@ class Transcriber:
                     duration,
                     len(audio) / max(1, int(self._cfg.SAMPLE_RATE)),
                 )
+        validate_stt_response(
+            response,
+            snapshot,
+            audio_seconds=len(audio) / max(1, int(self._cfg.SAMPLE_RATE)),
+        )
         # Only a completed call proves the model is resident; a failure may
         # well have been the load itself, so the allowance must not be spent.
-        self._warmed = True
+        self._warmed_models.add(warm_key)
         text = response.get("text", "") if isinstance(response, dict) else ""
         if not with_tokens:
             return text
         if "tokens" not in response:
-            self._warn_split_unavailable()
+            self._warn_split_unavailable(bindings or self._bindings)
             return TranscriptionResult(text, None)
         words = normalize_words(aggregate_words(text, response.get("tokens")))
         return TranscriptionResult(text, words)
 
-    def _warn_split_unavailable(self) -> None:
+    def _warn_split_unavailable(self, bindings: TranscriberBindings) -> None:
         """Warn once per recording that word timings are unavailable."""
         if self._split_warning_emitted:
             return
         self._split_warning_emitted = True
         log.warning("%s: %s", _SPLIT_UNAVAILABLE, _SPLIT_UNAVAILABLE_MESSAGE)
-        if self._bindings.on_warning is not None:
-            self._bindings.on_warning(
-                f"{_SPLIT_UNAVAILABLE}: {_SPLIT_UNAVAILABLE_MESSAGE}"
-            )
-        elif self._bindings.on_error is not None:
-            self._bindings.on_error(_SPLIT_UNAVAILABLE, _SPLIT_UNAVAILABLE_MESSAGE)
+        if bindings.on_warning is not None:
+            bindings.on_warning(f"{_SPLIT_UNAVAILABLE}: {_SPLIT_UNAVAILABLE_MESSAGE}")
+        elif bindings.on_error is not None:
+            bindings.on_error(_SPLIT_UNAVAILABLE, _SPLIT_UNAVAILABLE_MESSAGE)
 
     def _set_last_words(self, words: tuple[WordSpan, ...] | None) -> None:
         self._result_words.value = words
@@ -449,17 +515,27 @@ class Transcriber:
         # (contract §3.2) may allow fewer. An explicit max_retries=0 (shutdown)
         # still means zero. A Timeout no longer costs three full deadlines.
         ceiling = max_retries if max_retries is not None else _MAX_RETRIES
+        # Everything this call needs from its session is read once, here. The
+        # owner re-binds this transcriber for the next session, so a reply that
+        # arrives after Stop must be validated against the model it was asked
+        # for and delivered through the callbacks of the session that asked.
+        bindings = self._bindings
+        snapshot = self._model_snapshot
+        last_exc: BaseException | None = None
         attempt = 0
         counts_toward_breaker = True
         bucket = "failed_drops"
         while True:
             try:
                 self._set_last_words(None)
-                raw = self._transcribe_parakeet(audio, with_tokens=with_tokens)
+                raw = self._transcribe_parakeet(
+                    audio, with_tokens=with_tokens, snapshot=snapshot, bindings=bindings
+                )
                 text, words = split_transcription(raw)
                 text = text or ""
                 # Success — reset failure tracking
-                self._consecutive_failures = 0
+                if bindings is self._bindings:
+                    self._consecutive_failures = 0
                 hallucination = bool(text) and self._is_hallucination(text)
                 tiny = (
                     bool(text)
@@ -489,12 +565,12 @@ class Transcriber:
                 self._set_last_words(words)
                 if text and emit_callback:
                     callback = (
-                        self._bindings.on_sys_batch_result
+                        bindings.on_sys_batch_result
                         if source == "sys"
-                        else self._bindings.on_batch_result
+                        else bindings.on_batch_result
                     )
                     if callback is None and source == "sys":
-                        callback = self._bindings.on_batch_result
+                        callback = bindings.on_batch_result
                     if callback is not None:
                         started = time.monotonic()
                         try:
@@ -520,14 +596,15 @@ class Transcriber:
                     source,
                     batch_elapsed,
                 )
-                if self._bindings.on_busy is not None:
-                    self._bindings.on_busy(source)
+                if bindings.on_busy is not None:
+                    bindings.on_busy(source)
                 # The window was already drained from the recorder, so a
                 # skipped tick is lost audio and must be counted (INV-1).
-                if self._bindings.on_loss is not None:
-                    self._bindings.on_loss(source, "busy_skips", len(audio))
+                if bindings.on_loss is not None:
+                    bindings.on_loss(source, "busy_skips", len(audio))
                 return TranscriptionResult("")
             except Exception as exc:
+                last_exc = exc
                 policy_retries, counts_toward_breaker, bucket = _policy_for(exc)
                 allowed = min(policy_retries, ceiling)
                 log.exception(
@@ -544,15 +621,21 @@ class Transcriber:
                 time.sleep(_RETRY_DELAY)
 
         # Retries exhausted (or the policy allowed none).
-        if counts_toward_breaker:
+        if counts_toward_breaker and bindings is self._bindings:
+            # A reply that outlived its session must not trip the next one.
             self._consecutive_failures += 1
-        if self._bindings.on_loss is not None:
-            self._bindings.on_loss(source, bucket, len(audio))
+        if last_exc is not None:
+            note_cohere_failure(last_exc)
+        if bindings.on_failure is not None and last_exc is not None:
+            bindings.on_failure(source, last_exc)
+        if bindings.on_loss is not None:
+            bindings.on_loss(source, bucket, len(audio))
         self._emit_error(
             "batch",
             "Live transcription missed some audio. Recording continues; "
             "missed audio is retried after Stop.",
             code=RuntimeErrorCode.TRANSCRIPTION_GAP.value,
+            bindings=bindings,
         )
         return None
 
@@ -566,12 +649,18 @@ class Transcriber:
         return self._consecutive_failures
 
     def _emit_error(
-        self, source: str, message: str, *, code: str | None = None
+        self,
+        source: str,
+        message: str,
+        *,
+        code: str | None = None,
+        bindings: TranscriberBindings | None = None,
     ) -> None:
+        bindings = bindings or self._bindings
         log.error("%s: %s", source, message)
-        coded = self._bindings.on_coded_error
+        coded = bindings.on_coded_error
         if code is not None and coded is not None:
             coded(source, message, code)
             return
-        if self._bindings.on_error is not None:
-            self._bindings.on_error(source, message)
+        if bindings.on_error is not None:
+            bindings.on_error(source, message)

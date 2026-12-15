@@ -204,7 +204,10 @@ def test_speaker_chip_truncates_long_names_and_keeps_the_full_name() -> None:
     ]
     assert '.help(showsSpeakerLabel ? turn.speakerName : "")' in turn_row
     assert ".accessibilityLabel(turn.speakerName)" in turn_row
-    block_row = source[source.index("struct ScarecrowSpeakerBlockRow") :]
+    block_start = source.index("struct ScarecrowSpeakerBlockRow")
+    # Bound the slice to this struct; later files in the source are not the row.
+    block_end = source.find("\nstruct ", block_start + 1)
+    block_row = source[block_start : block_end if block_end != -1 else len(source)]
     assert (
         '.help("\\(block.first.speakerName). Edit speaker or original turns")'
         in block_row

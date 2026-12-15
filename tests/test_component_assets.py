@@ -315,8 +315,10 @@ def test_native_selection_regressions_execute(tmp_path):
         "native/ScarecrowMac/Services/ScarecrowComponentClient.swift",
         "native/ScarecrowMac/Services/ScarecrowBridgeSummaryTemplateClient.swift",
         "native/ScarecrowMac/Services/ScarecrowBridgeConnectionClient.swift",
+        "native/ScarecrowMac/Services/ScarecrowBridgeTranscriptionModelClient.swift",
         "native/ScarecrowMac/ViewModels/ScarecrowSummaryTemplateViewModel.swift",
         "native/ScarecrowMac/ViewModels/ScarecrowModelConnectionViewModel.swift",
+        "native/ScarecrowMac/ViewModels/ScarecrowTranscriptionModelViewModel.swift",
         "native/ScarecrowMac/ViewModels/ScarecrowModelsViewModel.swift",
         "native/ScarecrowMacTests/ScarecrowComponentSelectionTests.swift",
     ]
@@ -364,7 +366,7 @@ print("Synthetic Swift selection regressions executed")
     path.write_text(source)
     binary = tmp_path / "selection-tests"
     platform = subprocess.run(
-        ["/usr/bin/xcrun", "--show-sdk-platform-path"],
+        ["/usr/bin/xcrun", "--sdk", "macosx", "--show-sdk-platform-path"],
         capture_output=True,
         text=True,
         timeout=10,

@@ -443,6 +443,15 @@ class RuntimeAudioImportMixin(
                 directory.mkdir(mode=0o700)
                 session_dir = directory / _STAGED_SESSION_NAME
                 session_dir.mkdir(mode=0o700)
+                from scarecrow.transcription_models import (
+                    resolve_transcription_model,
+                    write_session_transcription_model,
+                )
+
+                snapshot_fn = getattr(
+                    self, "transcription_model_snapshot", resolve_transcription_model
+                )
+                write_session_transcription_model(session_dir, snapshot_fn())
                 claim = {
                     "schema_version": 1,
                     "stage_id": stage_id,

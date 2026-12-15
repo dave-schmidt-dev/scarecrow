@@ -545,7 +545,10 @@ def test_transcriber_pending_batches_counts_in_flight(monkeypatch) -> None:
     gate = threading.Event()
     transcriber = Transcriber()
 
-    def blocked(audio):
+    entered = threading.Event()
+
+    def blocked(audio, **_kwargs):
+        entered.set()
         assert gate.wait(5), "transcription gate never released"
         return "text"
 
@@ -557,7 +560,8 @@ def test_transcriber_pending_batches_counts_in_flight(monkeypatch) -> None:
     )
     thread.start()
     try:
-        wait_for(lambda: transcriber.pending_batches() == 1)
+        assert entered.wait(5), "the stub was never reached"
+        assert transcriber.pending_batches() == 1
     finally:
         gate.set()
         thread.join(5)

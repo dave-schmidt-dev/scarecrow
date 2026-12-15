@@ -81,6 +81,7 @@ MIXED_ALIGNMENT = StateFile("mixed_alignment.json")
 
 # Capture-time signal metadata.
 CAPTURE_GAIN = StateFile("capture_gain.json")
+TRANSCRIPTION_MODEL = StateFile("transcription_model.json")
 STT_GAPS = StateFile("stt_gaps.json")
 STT_GAP_FILLS = StateFile("stt_gap_fills.jsonl")
 
@@ -138,6 +139,7 @@ ALL_STATE_FILES: tuple[StateFile, ...] = (
     ARCHIVE_JOBS,
     MIXED_ALIGNMENT,
     CAPTURE_GAIN,
+    TRANSCRIPTION_MODEL,
     STT_GAPS,
     STT_GAP_FILLS,
     LIVE_SUMMARY,
