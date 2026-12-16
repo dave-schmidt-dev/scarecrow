@@ -16,6 +16,7 @@ from scarecrow.enrichment.validation import (
     EnrichmentCapacityError,
     EnrichmentConflictError,
     EnrichmentError,
+    EnrichmentTranscriptChangedError,
     is_exportable,
     validate_digest,
     validate_identifier,
@@ -145,6 +146,9 @@ def dispatch(runtime, command):
     except (EnrichmentCapacityError, DocumentCapacityError) as exc:
         code = RuntimeErrorCode.DOCUMENT_CAPACITY
         error = str(exc)
+    except EnrichmentTranscriptChangedError as exc:
+        code = RuntimeErrorCode.TRANSCRIPT_CHANGED
+        error = str(exc)
     except (EnrichmentConflictError, DocumentConflictError) as exc:
         code = RuntimeErrorCode.STALE
         error = str(exc)
@@ -241,7 +245,7 @@ def _target(runtime, p, action):
                 "projection_digest",
             ):
                 if p.get("expected_" + key) != binding[key]:
-                    raise EnrichmentConflictError(
+                    raise EnrichmentTranscriptChangedError(
                         "enrichment transcript identity changed"
                     )
             replay = (

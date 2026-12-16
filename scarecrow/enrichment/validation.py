@@ -79,6 +79,10 @@ class EnrichmentConflictError(EnrichmentError):
     """The requested recording, catalog or revision identity is stale."""
 
 
+class EnrichmentTranscriptChangedError(EnrichmentConflictError):
+    """The transcript changed since the client's read (normal while recording)."""
+
+
 class EnrichmentCapacityError(EnrichmentError):
     """A documented file, item or work limit would be exceeded."""
 

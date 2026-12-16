@@ -1143,6 +1143,10 @@
               "transcription_gap"
             ],
             [
+              "TRANSCRIPT_CHANGED",
+              "transcript_changed"
+            ],
+            [
               "UNAVAILABLE",
               "unavailable"
             ]

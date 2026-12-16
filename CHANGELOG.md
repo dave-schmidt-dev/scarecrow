@@ -18,6 +18,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 - A speech worker that cannot serve Cohere (unknown model, failed worker, or a reply from a different model or revision) no longer uses up recovery attempts. Missed audio is recovered once the worker is restored.
 - A Transcription model save reply shows the newest selection even when another save landed first, a damaged recording model record (including deeply nested JSON) is reported as invalid instead of stopping recovery, a very short audio reply no longer hides a failed Cohere file check, and Active shows a model only for the recording in progress, not for a file import being processed.
 - Settings > Models refreshes after a recording starts or stops even if a request was in flight, and a reply with a wrong-typed field (for example a numeric install command) is rejected instead of hiding the command.
+- References no longer show an internal error while a recording's transcript is still growing.
 
 - An iPhone retry can no longer send a recording to a different Mac. The phone can recover if preparation stops before the first send. If it cannot confirm a previous upload's destination, the recording stays on the phone with Share Audio available.
 - After verifying the Mac's receipt, the phone saves delivery status in the outbox and recording library before removing the transfer copy. An interrupted cleanup can finish on retry.

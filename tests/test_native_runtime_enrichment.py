@@ -139,7 +139,9 @@ def test_document_edit_marks_snapshot_stale_and_refuses_decision_until_rebind(tm
         expected_decision_revision=0,
         command_id="late-accept",
     )
-    assert not response.ok and response.error_code.value == "stale"
+    # A transcript edit since the client's read has its own code, so the Mac
+    # client can reread instead of showing the refusal text.
+    assert not response.ok and response.error_code.value == "transcript_changed"
     queued = _call(runtime, "reconcile", **_bindings(stale), command_id="reconcile-1")
     assert queued.ok, queued.error
     executor.run()

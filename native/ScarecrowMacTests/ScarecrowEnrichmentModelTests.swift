@@ -158,6 +158,95 @@ final class ScarecrowEnrichmentModelTests: XCTestCase {
         await settle { !model.isBusy }
         XCTAssertEqual(ids.count, 2); XCTAssertEqual(ids[0], ids[1])
     }
+    private static let staleRefusal = ScarecrowBridgeClientError.commandFailed("enrichment transcript identity changed", code: "transcript_changed")
+    func testStaleReconcileRereadsBindingAndRetriesOnceWithSameID() async throws {
+        let bridge = EnrichmentTestBridge()
+        var reconciles: [[String: Any]] = []
+        var transcriptRevision = 0
+        bridge.handler = { fields in
+            switch fields["action"] as? String {
+            case "resolve": return ["recording_id": "recording", "address": "recording", "status": "current"]
+            case "snapshot":
+                var raw = EnrichmentFixture.snapshot(); raw["transcript_revision"] = transcriptRevision; return raw
+            case "reconcile":
+                reconciles.append(fields)
+                if reconciles.count == 1 { transcriptRevision = 7; throw Self.staleRefusal }
+                return ["operation_id": fields["command_id"]!, "generation": 4]
+            default: return EnrichmentFixture.configuration()
+            }
+        }
+        let model = ScarecrowEnrichmentModel(); model.configure(bridge: bridge); model.select(address: "recording")
+        await settle { model.snapshot != nil && !model.isBusy }
+        await model.reconcile()
+        await settle { !model.isBusy }
+        XCTAssertNil(model.errorMessage)
+        XCTAssertEqual(reconciles.count, 2)
+        XCTAssertEqual(reconciles.first?["command_id"] as? String, reconciles.last?["command_id"] as? String)
+        XCTAssertEqual(reconciles.first?["expected_transcript_revision"] as? Int, 0)
+        XCTAssertEqual(reconciles.last?["expected_transcript_revision"] as? Int, 7)
+    }
+    func testRepeatedStaleReconcileReloadsWithoutRawError() async throws {
+        let bridge = EnrichmentTestBridge()
+        var reconciles = 0
+        var snapshots = 0
+        bridge.handler = { fields in
+            switch fields["action"] as? String {
+            case "resolve": return ["recording_id": "recording", "address": "recording", "status": "current"]
+            case "snapshot": snapshots += 1; return EnrichmentFixture.snapshot()
+            case "reconcile": reconciles += 1; throw Self.staleRefusal
+            default: return EnrichmentFixture.configuration()
+            }
+        }
+        let model = ScarecrowEnrichmentModel(); model.configure(bridge: bridge); model.select(address: "recording")
+        await settle { model.snapshot != nil && !model.isBusy }
+        let before = snapshots
+        await model.reconcile()
+        // One reread for the retry, then one reload after the second refusal.
+        await settle { snapshots >= before + 2 && !model.isBusy }
+        XCTAssertEqual(reconciles, 2)
+        XCTAssertEqual(model.errorMessage, "The transcript is still changing. Try Refresh references again in a moment.")
+        XCTAssertNotNil(model.snapshot)
+    }
+    func testOtherStaleReconcileRefusalStaysVisible() async throws {
+        let bridge = EnrichmentTestBridge()
+        var reconciles = 0
+        bridge.handler = { fields in
+            switch fields["action"] as? String {
+            case "resolve": return ["recording_id": "recording", "address": "recording", "status": "current"]
+            case "snapshot": return EnrichmentFixture.snapshot()
+            case "reconcile":
+                reconciles += 1
+                throw ScarecrowBridgeClientError.commandFailed("reconciliation waits for capture marker release", code: "stale")
+            default: return EnrichmentFixture.configuration()
+            }
+        }
+        let model = ScarecrowEnrichmentModel(); model.configure(bridge: bridge); model.select(address: "recording")
+        await settle { model.snapshot != nil && !model.isBusy }
+        await model.reconcile()
+        await settle { !model.isBusy }
+        XCTAssertEqual(reconciles, 1)
+        XCTAssertNotNil(model.errorMessage)
+    }
+    func testStaleLoadMoreReloadsWithoutRawError() async throws {
+        let bridge = EnrichmentTestBridge()
+        var snapshots = 0
+        bridge.handler = { fields in
+            switch fields["action"] as? String {
+            case "resolve": return ["recording_id": "recording", "address": "recording", "status": "current"]
+            case "snapshot":
+                snapshots += 1
+                var raw = EnrichmentFixture.snapshot(); raw["next_cursor"] = 1; raw["total"] = 2; return raw
+            case "read": throw Self.staleRefusal
+            default: return EnrichmentFixture.configuration()
+            }
+        }
+        let model = ScarecrowEnrichmentModel(); model.configure(bridge: bridge); model.select(address: "recording")
+        await settle { model.hasMore && !model.isBusy }
+        let before = snapshots
+        await model.loadMore()
+        await settle { snapshots > before && !model.isBusy }
+        XCTAssertNil(model.errorMessage)
+    }
     func testUnknownDecisionRecoversReceiptWithoutDuplicateApply() async throws {
         let bridge = EnrichmentTestBridge()
         var applied = false

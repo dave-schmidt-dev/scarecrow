@@ -114,7 +114,10 @@ public final class ScarecrowEnrichmentModel: ObservableObject {
                   page.nextCursor.map({ $0 > cursor }) ?? true,
                   Set(items.map(\.id)).isDisjoint(with: page.items.map(\.id)) else { throw ScarecrowBridgeClientError.invalidFrame }
             items += page.items; snapshot = page
-        } catch { if token == generation { errorMessage = error.localizedDescription } }
+        } catch {
+            guard token == generation else { return }
+            if Self.isTranscriptChanged(error) { needsReload = true } else { errorMessage = error.localizedDescription }
+        }
     }
     public func decide(_ item: ScarecrowReference, action: String) async {
         guard let client, let page = snapshot, !isBusy, ["accept", "reject", "undo"].contains(action) else { return }
@@ -169,12 +172,32 @@ public final class ScarecrowEnrichmentModel: ObservableObject {
         let id = reconciliationID ?? UUID().uuidString
         reconciliationID = id; isBusy = true; errorMessage = nil
         do {
-            let raw = try await client.request("reconcile", fields: snapshot.binding.guards.merging(["command_id": id]) { _, new in new })
+            let raw: [String: Any]
+            do {
+                raw = try await client.request("reconcile", fields: snapshot.binding.guards.merging(["command_id": id]) { _, new in new })
+            } catch where Self.isTranscriptChanged(error) && generation == token {
+                // The transcript grew since this snapshot: reread the binding and retry once, same command_id.
+                let binding = snapshot.binding
+                let fresh = try await client.references(recordingID: binding.recordingID, address: binding.address)
+                guard generation == token, fresh.binding.recordingID == binding.recordingID else { throw ScarecrowBridgeClientError.invalidFrame }
+                raw = try await client.request("reconcile", fields: fresh.binding.guards.merging(["command_id": id]) { _, new in new })
+            }
             guard generation == token, raw["operation_id"] as? String == id,
                   let operationGeneration = ScarecrowEnrichmentWire.integer(raw["generation"]) else { throw ScarecrowBridgeClientError.invalidFrame }
             lastOperationID = id; lastOperationGeneration = operationGeneration
             reconciliationID = nil; isBusy = false; workStatus = "reconciling"; reload()
-        } catch { if generation == token { isBusy = false; errorMessage = error.localizedDescription } }
+        } catch {
+            guard generation == token else { return }
+            isBusy = false
+            if Self.isTranscriptChanged(error) {
+                reload()
+                errorMessage = "The transcript is still changing. Try Refresh references again in a moment."
+            } else { errorMessage = error.localizedDescription }
+        }
+    }
+    private static func isTranscriptChanged(_ error: Error) -> Bool {
+        if case .commandFailed(_, let code)? = error as? ScarecrowBridgeClientError { return code == "transcript_changed" }
+        return false
     }
     public func restorePending(_ archive: String) {
         guard pending.isEmpty, let data = Data(base64Encoded: archive), data.count <= 2*1024*1024,

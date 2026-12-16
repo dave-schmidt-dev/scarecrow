@@ -148,6 +148,7 @@ class RuntimeErrorCode(StrEnum):
     SHUTTING_DOWN = "shutting_down"
     UNAVAILABLE = "unavailable"
     STALE = "stale"
+    TRANSCRIPT_CHANGED = "transcript_changed"
     TRANSCRIPTION_GAP = "transcription_gap"
 
 
