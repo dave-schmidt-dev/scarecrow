@@ -263,6 +263,25 @@
           }
         ],
         [
+          "live_speaker_op_recall_organization.json",
+          {
+            "exchanges": [
+              {
+                "reply": {
+                  "decoded_sha256": "784cdf23ce7d85783cdc68466e622fcd2d7568a1d48818ad5867ffbdf6aaffac",
+                  "encoded_bytes": 361,
+                  "encoded_sha256": "16e42756b1a139fbf8d172f4e49a23ff2b1c71d90174c1a53341ce75257db1da"
+                },
+                "request": {
+                  "decoded_sha256": "3a43b0ae6fb4753ac9dbe56181c8332afdaf9a3b868af4a37feef74905256322",
+                  "encoded_bytes": 200,
+                  "encoded_sha256": "1b798c389d9b456bba061b85a8d824133d1135fe7b8211fa0a1f7f7caaeaaa11"
+                }
+              }
+            ]
+          }
+        ],
+        [
           "recording_document_read.json",
           {
             "exchanges": [

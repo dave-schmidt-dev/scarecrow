@@ -51,7 +51,9 @@ extension ScarecrowMacContentView {
                                                     onAddPerson: sessionBoundAddPerson(
                                                         sessionID: model.annotationSessionID, epoch: model.annotationEpoch),
                                                     onEditSpeaker: presentSpeakerEditor,
-                                                    onRemoveLine: { id in Task { await model.removeLine(id) } })
+                                                    onRemoveLine: { id in Task { await model.removeLine(id) } },
+                                                    isQuickAddEligible: { model.isQuickAddEligible($0) },
+                                                    onQuickAdd: { turn in Task { await model.quickAddParticipant(from: turn) } })
                                                 .disabled(model.speakerEditsUnavailableReason != nil)
                                             case .annotation(let annotation):
                                                 // Same row layout and elapsed-only time as the turns
@@ -158,6 +160,7 @@ extension ScarecrowMacContentView {
                     }
                 }
             }
+            .scarecrowToast(model.toasts)
         }
         .padding(.horizontal, ScarecrowDesign.Spacing.m)
         .frame(maxWidth: .infinity, maxHeight: .infinity)

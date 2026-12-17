@@ -31,14 +31,18 @@ from .archive_requests import record_failure
 from .primitives import log
 from .report_jobs import REPORT_COMMANDS, dispatch_report_command
 
+#: ``live_speaker_op`` ops that only read and so skip the lifecycle lane.
+READ_ONLY_SPEAKER_OPS = ("snapshot", "recall_organization")
+
 
 def is_read_only_snapshot(parsed) -> bool:
     """Return True for snapshot reads that never mutate or need the capture lease.
 
     ``live_summary_snapshot`` and ``agenda_snapshot`` re-emit persisted
-    sidecars. ``live_speaker_op`` qualifies only for ``op == "snapshot"``:
-    every other op appends to the speaker journal and stays on the exclusive
-    lifecycle lane.
+    sidecars. ``live_speaker_op`` qualifies only for ``op == "snapshot"`` and
+    the read-only ``recall_organization`` scan (which must not hold the
+    lifecycle lane while it reads earlier recordings): every other op appends
+    to the speaker journal and stays on the exclusive lifecycle lane.
     """
     if parsed.name in {
         CommandName.LIVE_SUMMARY_SNAPSHOT,
@@ -47,7 +51,7 @@ def is_read_only_snapshot(parsed) -> bool:
         return True
     return (
         parsed.name is CommandName.LIVE_SPEAKER_OP
-        and parsed.payload.get("op") == "snapshot"
+        and parsed.payload.get("op") in READ_ONLY_SPEAKER_OPS
     )
 
 

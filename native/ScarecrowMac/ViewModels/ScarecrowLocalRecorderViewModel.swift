@@ -109,6 +109,10 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     var annotationNoticeClearTask: Task<Void, Never>?
     @Published public internal(set) var annotationNoticeIsError = false
     @Published public internal(set) var isAnnotationMutationInFlight = false
+    /// Short self-dismissing messages, shown over the live transcript.
+    public let toasts = ScarecrowToastCenter()
+    /// Names (by `ScarecrowParticipantRows.identity`) with a one-click add under way.
+    var quickAddInFlight: Set<String> = []
     @Published public internal(set) var annotationMutationLabel: String?
     /// Annotations saved since this session started, oldest first.
     @Published public internal(set) var savedAnnotations: [ScarecrowMacSavedAnnotation] = [] {

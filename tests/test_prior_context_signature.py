@@ -397,7 +397,7 @@ def test_signature_file_is_private_json(tmp_path):
     signature_for(store_for(tmp_path), related)
     path = related / signature.FILENAME
     assert oct(path.stat().st_mode & 0o777) == "0o600"
-    assert json.loads(path.read_text())["schema"] == 1
+    assert json.loads(path.read_text())["schema"] == signature.SCHEMA == 2
 
 
 def test_post_stop_hook_writes_signature_after_release(tmp_path):

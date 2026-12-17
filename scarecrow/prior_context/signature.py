@@ -42,7 +42,9 @@ from .title import read_events, recording_date, title_from_events
 log = logging.getLogger(__name__)
 
 FILENAME = PRIOR_SIGNATURE.name
-SCHEMA = 1
+SCHEMA = 2
+MAX_ORGANIZATION_CHARS = 80
+ORGANIZATION_ROLES = frozenset({"absent", "internal", "external"})
 MAX_BYTES = 64 * 1024
 MAX_PARTICIPANTS = 24
 MAX_CONTEXT_KEYWORDS = 20
@@ -100,7 +102,12 @@ class Signature:
             "title": self.title,
             "date": self.date,
             "participants": [
-                {"name": p.name, "person_id": p.person_id}
+                {
+                    "name": p.name,
+                    "person_id": p.person_id,
+                    "organization": p.organization,
+                    "organization_role": p.organization_role,
+                }
                 for p in self.profile.participants
             ],
             "title_tokens": list(self.profile.title_tokens),
@@ -165,10 +172,34 @@ def _owner_names(events) -> set[str]:
     return set()
 
 
+def _organization(row: Mapping) -> tuple[str, str]:
+    """Return a metadata row's bounded ``(organization, role)``, else the empty pair."""
+    return _clean_organization(row.get("organization"), row.get("organizationRole"))
+
+
+def _clean_organization(organization: object, role: object) -> tuple[str, str]:
+    """Bound one organization pair; any malformed part falls back to its default."""
+    text = (
+        organization.strip()
+        if isinstance(organization, str)
+        and "\n" not in organization
+        and "\r" not in organization
+        else ""
+    )
+    if len(text) > MAX_ORGANIZATION_CHARS:
+        text = ""
+    valid = isinstance(role, str) and role in ORGANIZATION_ROLES
+    return text, role if valid else "absent"
+
+
 def participants_from_snapshot(
     snapshot: Mapping, owners: set[str]
 ) -> list[Participant]:
-    """Participants rows and named speakers, owners and placeholders removed."""
+    """Participants rows and named speakers, owners and placeholders removed.
+
+    Rows from ``participant_metadata`` carry the organization the owner gave;
+    names found only in the transcript carry none.
+    """
     found: dict[str, Participant] = {}
     metadata = snapshot.get("participant_metadata")
     rows = metadata.get("participants", []) if isinstance(metadata, Mapping) else []
@@ -178,7 +209,8 @@ def participants_from_snapshot(
         name = normalize_name(str(row.get("name") or ""))
         person = str(row.get("member_id") or "")
         if name and name not in owners and not _PLACEHOLDER.match(name):
-            found.setdefault(name, Participant(name, person))
+            organization, role = _organization(row)
+            found.setdefault(name, Participant(name, person, organization, role))
     for entry in snapshot.get("effective_transcript", []) or []:
         speaker = entry.get("speaker") if isinstance(entry, Mapping) else None
         name = normalize_name(str(speaker or ""))
@@ -247,7 +279,7 @@ def _strings(value, limit: int) -> tuple[str, ...]:
 
 
 def parse(value: object) -> Signature | None:
-    """Parse a cached signature; ``None`` when it is not schema 1."""
+    """Parse a cached signature; ``None`` when it is not the current schema."""
     if not isinstance(value, dict) or value.get("schema") != SCHEMA:
         return None
     key = value.get("recording_key")
@@ -255,7 +287,11 @@ def parse(value: object) -> Signature | None:
         return None
     rows = value.get("participants")
     participants = tuple(
-        Participant(str(r.get("name") or ""), str(r.get("person_id") or ""))
+        Participant(
+            str(r.get("name") or ""),
+            str(r.get("person_id") or ""),
+            *_clean_organization(r.get("organization"), r.get("organization_role")),
+        )
         for r in (rows if isinstance(rows, list) else [])[:MAX_PARTICIPANTS]
         if isinstance(r, dict)
     )

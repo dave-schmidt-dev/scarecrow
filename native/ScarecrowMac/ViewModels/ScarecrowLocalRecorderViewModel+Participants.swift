@@ -126,8 +126,11 @@ extension ScarecrowLocalRecorderViewModel {
     }
 
     /// Adds a person through the live Participants note and waits for the roster acknowledgement.
+    ///
+    /// The popover add needs an active roster. `allowEmptyRoster` lets the one-click add start
+    /// the first Participants list; it still needs a live snapshot for the current session.
     func addParticipant(
-        name: String, source: String?, rosterTimeout: Duration = .seconds(10)
+        name: String, source: String?, rosterTimeout: Duration = .seconds(10), allowEmptyRoster: Bool = false
     ) async throws -> String {
         let value = ScarecrowParticipantRows.canonicalName(name)
         guard !value.isEmpty else {
@@ -136,7 +139,7 @@ extension ScarecrowLocalRecorderViewModel {
         guard canAnnotate, let session = annotationSessionID, !session.isEmpty,
               let initialSnapshot = liveSpeakers,
               initialSnapshot.sessionID == nil || initialSnapshot.sessionID == session,
-              initialSnapshot.isRosterActive else {
+              initialSnapshot.isRosterActive || allowEmptyRoster else {
             throw ScarecrowBridgeClientError.commandFailed(
                 Self.participantsRosterUnavailableCopy, code: "roster_unavailable")
         }

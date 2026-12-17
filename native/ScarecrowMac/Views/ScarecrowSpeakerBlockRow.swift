@@ -11,6 +11,8 @@ struct ScarecrowSpeakerBlockRow: View {
     var onAddPerson: ScarecrowSpeakerAddPersonHandler? = nil
     var onEditSpeaker: (@MainActor ([ScarecrowSpeakerTurn]) -> Void)? = nil
     var onRemoveLine: (@MainActor (String) -> Void)? = nil
+    var isQuickAddEligible: ((ScarecrowSpeakerTurn) -> Bool)? = nil
+    var onQuickAdd: (@MainActor (ScarecrowSpeakerTurn) -> Void)? = nil
     @State private var editsPresented = false
 
     var body: some View {
@@ -18,7 +20,8 @@ struct ScarecrowSpeakerBlockRow: View {
             ScarecrowSpeakerTurnRow(turn: block.first, otherSpeakers: otherSpeakers,
                                    lastHumanOpID: lastHumanOpID, newSpeakerID: newSpeakerID,
                                    onSpeakerOp: onSpeakerOp, onAddPerson: onAddPerson, onEditSpeaker: onEditSpeaker,
-                                   onRemoveLine: onRemoveLine)
+                                   onRemoveLine: onRemoveLine,
+                                   isQuickAddEligible: isQuickAddEligible, onQuickAdd: onQuickAdd)
         } else {
             paragraph
         }
@@ -31,13 +34,17 @@ struct ScarecrowSpeakerBlockRow: View {
                     .scarecrowFont(.caption.monospaced())
                     .foregroundStyle(Color.scarecrowTextSecondary)
                     .fixedSize()
-                Button { if let onEditSpeaker { onEditSpeaker(block.turns) } else { editsPresented = true } } label: {
+                Button { if quickAddsOnClick { onQuickAdd?(block.first) } else { openEditor() } } label: {
                     ScarecrowSpeakerChipLabel(
                         name: block.first.speakerName, color: ScarecrowSpeakerTurnRow.badgeColor(for: block.first))
                 }
                 .buttonStyle(.plain)
-                .help("\(block.first.speakerName). Edit speaker or original turns")
+                .help(quickAddsOnClick
+                      ? ScarecrowQuickAddParticipant.help(name: block.first.speakerName)
+                      : "\(block.first.speakerName). Edit speaker or original turns")
                 .accessibilityLabel(block.first.speakerName)
+                .accessibilityHint(quickAddsOnClick
+                                   ? ScarecrowQuickAddParticipant.help(name: block.first.speakerName) : "")
                 .accessibilityIdentifier("scarecrow.capture.speakerChip")
                 .popover(isPresented: $editsPresented) {
                     ScrollView {
@@ -65,6 +72,18 @@ struct ScarecrowSpeakerBlockRow: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .contextMenu {
+            if quickAddsOnClick {
+                Button { openEditor() } label: { Label("Edit speaker…", systemImage: "pencil") }
+            }
+        }
         .accessibilityIdentifier("scarecrow.capture.turn.\(block.id)")
+    }
+
+    private var quickAddsOnClick: Bool { onQuickAdd != nil && isQuickAddEligible?(block.first) == true }
+
+    /// What a chip click opened before quick add: the editor over every original turn.
+    private func openEditor() {
+        if let onEditSpeaker { onEditSpeaker(block.turns) } else { editsPresented = true }
     }
 }

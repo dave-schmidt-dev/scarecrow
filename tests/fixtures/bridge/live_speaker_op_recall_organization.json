@@ -1,0 +1,35 @@
+{
+  "exchanges": [
+    {
+      "reply": {
+        "command": "live_speaker_op",
+        "ok": true,
+        "payload": {
+          "complete": true,
+          "found": true,
+          "organization": "Example",
+          "organizationRole": "external",
+          "recording_key": "rk:d9ce1953e8bf0620a3a6dec790d9b171c39390c0cc2b37a37e824e6e64c2a938"
+        },
+        "protocol": "scarecrow.native.bridge",
+        "request_id": "00000000-0000-4000-8000-00000000B001",
+        "state": "recording",
+        "type": "response",
+        "version": 1
+      },
+      "request": {
+        "command": "live_speaker_op",
+        "payload": {
+          "name": "Bob",
+          "op": "recall_organization"
+        },
+        "protocol": "scarecrow.native.bridge",
+        "request_id": "00000000-0000-4000-8000-00000000B001",
+        "type": "command",
+        "version": 1
+      }
+    }
+  ],
+  "scenario": "live",
+  "schema": 1
+}

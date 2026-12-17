@@ -202,16 +202,19 @@ def test_speaker_chip_truncates_long_names_and_keeps_the_full_name() -> None:
             "struct ScarecrowTranscriptRowLayout"
         )
     ]
-    assert '.help(showsSpeakerLabel ? turn.speakerName : "")' in turn_row
+    # The tooltip keeps the full name; an eligible chip offers the one-click add.
+    assert '.help(showsSpeakerLabel ? chipHelp : "")' in turn_row
+    assert (
+        "quickAddsOnClick ? ScarecrowQuickAddParticipant.help(name: turn.speakerName)"
+        " : turn.speakerName" in turn_row
+    )
     assert ".accessibilityLabel(turn.speakerName)" in turn_row
     block_start = source.index("struct ScarecrowSpeakerBlockRow")
     # Bound the slice to this struct; later files in the source are not the row.
     block_end = source.find("\nstruct ", block_start + 1)
     block_row = source[block_start : block_end if block_end != -1 else len(source)]
-    assert (
-        '.help("\\(block.first.speakerName). Edit speaker or original turns")'
-        in block_row
-    )
+    block_help = ': "\\(block.first.speakerName). Edit speaker or original turns")'
+    assert block_help in block_row
     assert ".accessibilityLabel(block.first.speakerName)" in block_row
     # No fixed width on the chip: it would overflow the reading column.
     assert "fixedSize(horizontal: true, vertical: false)" not in turn_row

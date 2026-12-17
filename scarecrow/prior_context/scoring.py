@@ -24,10 +24,18 @@ MIN_FAMILIES = 2
 
 @dataclass(frozen=True)
 class Participant:
-    """A participant: a library person id when known, else a normalized name."""
+    """A participant: a library person id when known, else a normalized name.
+
+    ``organization`` and ``organization_role`` are what the owner recorded for
+    this person in that recording's Participants metadata. They never take part
+    in matching or scoring; names that only appear in the transcript carry an
+    empty organization and the ``"absent"`` role.
+    """
 
     name: str
     person_id: str = ""
+    organization: str = ""
+    organization_role: str = "absent"
 
     def matches(self, other: Participant) -> bool:
         """Same library person, else the same normalized name."""

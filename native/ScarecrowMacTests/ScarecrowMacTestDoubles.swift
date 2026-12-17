@@ -27,6 +27,10 @@ final class FakeBridge: ScarecrowBridgeServing {
     ]
     var beforeCommandReturns: ((String) -> Void)?
     var delaysCommands = false
+    /// Serves `sendDocumentCommand` when set; otherwise only the report-template read is answered.
+    var documentOperation: ((String, [String: Any], String) throws -> ScarecrowRecordingDocumentResponse)?
+    /// Never answers `recall_organization`, to exercise the caller's timeout.
+    var holdRecallOrganization = false
     var delaysDecisions = false
     var rejectsOverlappingCommands = false
     var holdReadCommands = false
@@ -79,6 +83,10 @@ final class FakeBridge: ScarecrowBridgeServing {
     func sendDocumentCommand(
         name: String, payload: [String: Any], requestID: String
     ) async throws -> ScarecrowRecordingDocumentResponse {
+        if holdRecallOrganization, payload["op"] as? String == "recall_organization" {
+            try await Task.sleep(for: .seconds(60))
+        }
+        if let documentOperation { return try documentOperation(name, payload, requestID) }
         guard name == "recording_report_templates" else {
             throw ScarecrowBridgeClientError.unsupportedDocuments
         }

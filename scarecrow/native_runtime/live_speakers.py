@@ -39,6 +39,10 @@ from scarecrow.live_speaker_suggestions import (
     SUGGESTION_DETECTION_UNAVAILABLE,
     SUGGESTION_LIBRARY_UNAVAILABLE,
 )
+from scarecrow.native_runtime.live_speaker_recall_op import (
+    RECALL_ORGANIZATION_OP,
+    recall_organization_reply,
+)
 from scarecrow.native_runtime.live_speaker_suggestion_ops import (
     _guarded_assignment,
     _validate_binding_payload,
@@ -238,7 +242,8 @@ def handle_live_speaker_op(
 
     Returns:
         Snapshot dictionary of the current speaker state, or the bounded
-        saved-name reply for a read-only ``suggestions`` query.
+        saved-name reply for a read-only ``suggestions`` query, or the
+        organization found by a read-only ``recall_organization`` query.
 
     Raises:
         RuntimeCommandError: If runtime state is invalid or command arguments fail
@@ -307,6 +312,9 @@ def handle_live_speaker_op(
             expected_cluster_key=expected_cluster_key,
             expected_library_fingerprint=expected_library_fingerprint,
         )
+
+    if op_type == RECALL_ORGANIZATION_OP:
+        return recall_organization_reply(coordinator, session_path, payload)
 
     appended_op_id: object = None
     warnings: list[str] = []

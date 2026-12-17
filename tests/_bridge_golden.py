@@ -77,6 +77,7 @@ FIXTURES = (
     "recording_edit",
     "recording_undo",
     "live_speaker_op_participant_metadata",
+    "live_speaker_op_recall_organization",
     "component_status",
     "agenda_set",
     "agenda_snapshot",
@@ -126,8 +127,18 @@ class _LiveCaptureOwner(NullCaptureOwner):
         self.session_id = str(session_dir)
 
 
+# The live recording sits after the earlier recording seeded below, so the
+# ``recall_organization`` op has something to find.
+LIVE_SESSION_NAME = "2026-12-10_10-00-00_golden-live"
+PRIOR_RECORDING_NAME = "2026-12-01_09-00-00_golden-prior"
+PRIOR_PEOPLE = {"Bob": ("Example", "external")}
+
+
 def _live_session(root: Path) -> Path:
-    session = root / "golden_live"
+    from tests._organization_recall_support import write_org_recording
+
+    write_org_recording(root, PRIOR_RECORDING_NAME, PRIOR_PEOPLE)
+    session = root / LIVE_SESSION_NAME
     session.mkdir()
     lines = [
         {"type": "note", "tag": "SPEAKERS", "text": LIVE_NOTE, "elapsed": 0.0},

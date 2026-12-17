@@ -131,6 +131,7 @@
     "allowed_sensitive_keys": [
       "recording_document_epoch",
       "recording_document_versions",
+      "recording_key",
       "session_id",
       "transcript_jsonl"
     ],

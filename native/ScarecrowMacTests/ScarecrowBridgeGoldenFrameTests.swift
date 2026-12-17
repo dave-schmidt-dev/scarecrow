@@ -274,6 +274,15 @@ final class ScarecrowBridgeGoldenFrameTests: XCTestCase {
         XCTAssertEqual(metadata.participants.first?.participantID, alice.participantID)
     }
 
+    func testRecallOrganizationThroughRecorderModelFromGoldenFrames() async throws {
+        let bridge = GoldenDocumentBridge(try GoldenFrames.exchanges("live_speaker_op_recall_organization"))
+        let model = ScarecrowLocalRecorderViewModel(bridge: bridge, microphonePermission: CaptureFakePermission())
+        addTeardownBlock { @MainActor in model.disconnect() }
+        let recalled = await model.recallOrganization(for: "Bob", timeout: .seconds(2))
+        XCTAssertEqual(recalled, ScarecrowRecalledOrganization(organization: "Example", role: .external))
+        XCTAssertEqual(bridge.served.count, 1)
+    }
+
     // MARK: Recording documents (read, edit, undo), synthetic two-speaker recording `golden_recording`.
 
     private static let documentID = "golden_recording"

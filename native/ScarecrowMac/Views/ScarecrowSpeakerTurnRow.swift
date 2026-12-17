@@ -14,6 +14,11 @@ public struct ScarecrowSpeakerTurnRow: View {
     public var onEditSpeaker: (@MainActor ([ScarecrowSpeakerTurn]) -> Void)?
     /// Removes this whole line from the transcript; nil hides the Remove line actions.
     public var onRemoveLine: (@MainActor (String) -> Void)?
+    /// True for a recognized speaker who is not a participant yet; the chip then adds them
+    /// on one click, and the editor moves to the context menu.
+    public var isQuickAddEligible: ((ScarecrowSpeakerTurn) -> Bool)?
+    /// Adds the turn's speaker to Participants.
+    public var onQuickAdd: (@MainActor (ScarecrowSpeakerTurn) -> Void)?
     /// A continuation line hides its chip and source tag (kept for alignment)
     /// until hovered, so a run of one speaker reads as one block.
     public var isContinuation: Bool
@@ -34,7 +39,9 @@ public struct ScarecrowSpeakerTurnRow: View {
         onSpeakerOp: ScarecrowSpeakerOpHandler? = nil,
         onAddPerson: ScarecrowSpeakerAddPersonHandler? = nil,
         onEditSpeaker: (@MainActor ([ScarecrowSpeakerTurn]) -> Void)? = nil,
-        onRemoveLine: (@MainActor (String) -> Void)? = nil
+        onRemoveLine: (@MainActor (String) -> Void)? = nil,
+        isQuickAddEligible: ((ScarecrowSpeakerTurn) -> Bool)? = nil,
+        onQuickAdd: (@MainActor (ScarecrowSpeakerTurn) -> Void)? = nil
     ) {
         self.turn = turn
         self.isContinuation = isContinuation
@@ -46,6 +53,17 @@ public struct ScarecrowSpeakerTurnRow: View {
         self.onAddPerson = onAddPerson
         self.onEditSpeaker = onEditSpeaker
         self.onRemoveLine = onRemoveLine
+        self.isQuickAddEligible = isQuickAddEligible
+        self.onQuickAdd = onQuickAdd
+    }
+
+    /// The chip adds the person in one click only while that is possible and wired.
+    private var quickAddsOnClick: Bool { onQuickAdd != nil && isQuickAddEligible?(turn) == true }
+
+    /// What a chip click opened before quick add: the editor for this turn.
+    private func openEditor() {
+        onChipTap()
+        if let onEditSpeaker { onEditSpeaker([turn]) } else { isPresented = true }
     }
 
     public var body: some View {
@@ -57,17 +75,17 @@ public struct ScarecrowSpeakerTurnRow: View {
                     .fixedSize()
 
                 Button(action: {
-                    onChipTap()
-                    if let onEditSpeaker { onEditSpeaker([turn]) } else { isPresented = true }
+                    if quickAddsOnClick { onQuickAdd?(turn) } else { openEditor() }
                 }) {
                     ScarecrowSpeakerChipLabel(name: turn.speakerName, color: Self.badgeColor(for: turn))
                 }
                 .buttonStyle(.plain)
                 .focused($chipFocused)
                 .opacity(showsSpeakerLabel ? 1 : 0)
-                .help(showsSpeakerLabel ? turn.speakerName : "")
+                .help(showsSpeakerLabel ? chipHelp : "")
                 .accessibilityHidden(!showsSpeakerLabel)
                 .accessibilityLabel(turn.speakerName)
+                .accessibilityHint(quickAddsOnClick ? ScarecrowQuickAddParticipant.help(name: turn.speakerName) : "")
                 .accessibilityIdentifier("scarecrow.capture.speakerChip")
                 .popover(isPresented: $isPresented, arrowEdge: .bottom) {
                     ScarecrowSpeakerPopover(
@@ -100,6 +118,9 @@ public struct ScarecrowSpeakerTurnRow: View {
         .onHover { isHovering = $0 }
         .overlay(alignment: .topTrailing) { removeLineButton }
         .contextMenu {
+            if quickAddsOnClick {
+                Button { openEditor() } label: { Label("Edit speaker…", systemImage: "pencil") }
+            }
             if let onRemoveLine {
                 Button { onRemoveLine(turn.id) } label: { Label("Remove line", systemImage: "minus.circle") }
                     .disabled(!turn.canRemoveLine)
@@ -107,6 +128,10 @@ public struct ScarecrowSpeakerTurnRow: View {
             }
         }
         .accessibilityIdentifier("scarecrow.capture.turn.\(turn.id)")
+    }
+
+    private var chipHelp: String {
+        quickAddsOnClick ? ScarecrowQuickAddParticipant.help(name: turn.speakerName) : turn.speakerName
     }
 
     /// Whether the Remove line control is drawn: under the pointer or holding keyboard focus.
