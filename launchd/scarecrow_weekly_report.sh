@@ -19,7 +19,7 @@ SCARECROW_ROOT="/Users/dave/Documents/Projects/scarecrow"
 SCARECROW_PY="${SCARECROW_ROOT}/.venv/bin/python"
 REPORT_SCRIPT="${SCARECROW_ROOT}/scripts/report.py"
 REPORT_DIR="/Users/dave/recordings"
-EMAIL_ALERT_BIN="/Users/dave/Documents/Projects/email-alerts/bin/email-alert"
+EMAIL_ALERT_BIN="/Users/dave/Developer/Projects/email-alerts/bin/email-alert"
 
 mkdir -p "${LOG_DIR}" "${STATE_DIR}" "${EMAIL_STATE_DIR}"
 
