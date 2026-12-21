@@ -15,7 +15,7 @@ STATE_DIR="${HOME}/Library/Application Support/scarecrow-weekly-report"
 STATE_FILE="${STATE_DIR}/last-sent-week.txt"
 EMAIL_STATE_DIR="${STATE_DIR}/email-alert-state"
 
-SCARECROW_ROOT="/Users/dave/Documents/Projects/scarecrow"
+SCARECROW_ROOT="/Users/dave/Developer/Projects/scarecrow"
 SCARECROW_PY="${SCARECROW_ROOT}/.venv/bin/python"
 REPORT_SCRIPT="${SCARECROW_ROOT}/scripts/report.py"
 REPORT_DIR="/Users/dave/recordings"

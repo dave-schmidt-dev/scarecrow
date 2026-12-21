@@ -32,7 +32,7 @@ def resolve_server_binary() -> Path:
     if found:
         candidates.append(Path(found))
     candidates.append(
-        Path.home() / "Documents/Projects/LLM/.build/llama.cpp/build/bin/llama-server"
+        Path.home() / "Developer/Projects/LLM/.build/llama.cpp/build/bin/llama-server"
     )
     for candidate in candidates:
         if candidate.is_file() and os.access(candidate, os.X_OK):
