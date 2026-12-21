@@ -27,6 +27,7 @@ from tests.native_pipeline_harness import (
     is_transcript,
     native_pipeline,
     wait_for_event,
+    wait_for_sys_archive_acks,
 )
 
 CHUNKS_LOUD, CHUNKS_QUIET = 10, 13
@@ -106,6 +107,10 @@ async def test_rotation_drop_and_mic_limit_on_the_real_pipeline(tmp_path):
         with patch("scarecrow.transcriber.client.stt_pcm", side_effect=_stt):
             feeder = _SysFeeder(owner)
             first = feeder.burst(10000)
+            # A poll drains the burst and freezes only the archive writes the
+            # sys writer has acknowledged by then. Synthetic input outruns the
+            # writer under load, so every burst waits for its acks first.
+            await wait_for_sys_archive_acks(owner)
             assert await wait_for_event(owner, _text_event(10000))
             inject_mic_burst(owner, amplitude=8000)
             # Synthetic input advances faster than real time. Let the separate
@@ -129,8 +134,10 @@ async def test_rotation_drop_and_mic_limit_on_the_real_pipeline(tmp_path):
 
             with patch.object(impl, "_reap_source_future", reap):
                 refused = feeder.burst(11000)
+                await wait_for_sys_archive_acks(owner)
                 assert await _until(owner, lambda: owner._batch.snapshot.dropped[0])
             third = feeder.burst(12000)
+            await wait_for_sys_archive_acks(owner)
             assert await wait_for_event(owner, _text_event(12000))
             session = owner.session.session_dir
             owner.stop()

@@ -18,13 +18,13 @@ from scarecrow.session.archive_spans import load_archive_spans
 from scarecrow.session.audio_compaction import compact_recording
 from scarecrow.session_layout import ARCHIVE_SPANS
 from scarecrow.turn_audio_map import build_turn_audio_map
-from tests.helpers import wait_until_async
 from tests.native_pipeline_harness import (
     inject_mic_burst,
     inject_sys_burst,
     is_transcript,
     native_pipeline,
     wait_for_event,
+    wait_for_sys_archive_acks,
 )
 
 
@@ -57,7 +57,7 @@ async def test_stopped_writer_compaction_and_seek_projection_stay_file_bound(tmp
     ) as owner:
         with patch("scarecrow.transcriber.client.stt_pcm", side_effect=_known_speech):
             inject_sys_burst(owner, amplitude=9000)
-            await _wait_for_sys_archive_acks(owner)
+            await wait_for_sys_archive_acks(owner)
             sys_event = await wait_for_event(owner, is_transcript("sys"))
             assert sys_event is not None
 
@@ -148,25 +148,6 @@ async def test_stopped_writer_compaction_and_seek_projection_stay_file_bound(tmp
         assert all(
             item["file"].startswith("aec_near_input") for item in quote["ranges"]
         )
-
-
-async def _wait_for_sys_archive_acks(owner, timeout: float = 10.0) -> None:
-    """Wait until the sys writer has acknowledged every queued archive chunk.
-
-    A drain freezes only acknowledged archive evidence; a chunk still in the
-    writer queue stays "archive write not acknowledged" and makes the turn
-    partial. On a loaded host the writer thread can lag the injected burst, so
-    the drain must not start until the writer has caught up.
-    """
-    clock = owner.sys_capture._clock
-
-    def acknowledged() -> bool:
-        with clock._lock:
-            return not clock._tickets
-
-    await wait_until_async(
-        acknowledged, timeout, message="sys archive writes were not acknowledged"
-    )
 
 
 async def _wait_for_support_writes(owner, support, timeout: float = 8.0) -> None:

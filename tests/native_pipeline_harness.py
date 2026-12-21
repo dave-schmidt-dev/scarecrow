@@ -23,7 +23,7 @@ from scarecrow.audio_tap import MicTapHandle
 from scarecrow.capture_executor import HeadlessCaptureExecutor
 from scarecrow.config import Config
 from tests._native_runtime_support import _fake_stt
-from tests.helpers import _read_jsonl, timeout_scale
+from tests.helpers import _read_jsonl, timeout_scale, wait_until_async
 
 
 class SyntheticInputStream:
@@ -141,6 +141,25 @@ async def wait_for_event(owner, predicate, *, timeout=2.0):
         if time.monotonic() >= deadline:
             return None
         await asyncio.sleep(0.01)
+
+
+async def wait_for_sys_archive_acks(owner, timeout: float = 10.0) -> None:
+    """Wait until the sys writer has acknowledged every queued archive chunk.
+
+    A drain freezes only acknowledged archive evidence; a chunk still in the
+    writer queue stays "archive write not acknowledged" and makes the turn
+    partial. On a loaded host the writer thread can lag the injected burst, so
+    the drain must not start until the writer has caught up.
+    """
+    clock = owner.sys_capture._clock
+
+    def acknowledged() -> bool:
+        with clock._lock:
+            return not clock._tickets
+
+    await wait_until_async(
+        acknowledged, timeout, message="sys archive writes were not acknowledged"
+    )
 
 
 def is_transcript(source=None):
