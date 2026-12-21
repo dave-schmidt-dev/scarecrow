@@ -748,3 +748,44 @@ def test_compose_does_not_repeat_an_echoed_overview_sentence():
     again = {"m": {"sections": {"overview": "Budget was approved."}}}
     assert compose(stored, again)["overview"] == stored["overview"]
     assert compose({"overview": ""}, again)["overview"] == "Budget was approved."
+
+
+def test_compose_drops_note_items_that_echo_shown_points():
+    """A note's pass B output can echo the summary it was shown (2026-12-21)."""
+    stored = {
+        "overview": "",
+        "key_points": [
+            {"text": "Final edits are due today.", "t": 0.0, "id": "a"},
+            {"text": "[S:ls:3]: Vendor replies are slow.", "t": 45.0, "id": "b"},
+        ],
+        "decisions": [],
+        "action_items": [],
+        "open_questions": [{"text": "Why is the case late?", "t": 0.0, "id": "q"}],
+    }
+    note = {
+        "n": {
+            "sections": {
+                "key_points": [
+                    {"text": "final edits are due today", "t": 29.0, "id": "n1"},
+                    {"text": "Vendor replies are slow.", "t": 29.0, "id": "n2"},
+                    {
+                        "text": "[S:ls:4]: Vendor replies are slow.",
+                        "t": 29.0,
+                        "id": "n3",
+                    },
+                    {"text": "The audit starts Monday.", "t": 29.0, "id": "n4"},
+                ],
+                "open_questions": [
+                    {"text": "Why is the case late?", "t": 29.0, "id": "n5"}
+                ],
+            }
+        },
+        "m": {
+            "sections": {
+                "key_points": [{"text": "The audit starts Monday.", "t": 40.0}]
+            }
+        },
+    }
+    shown = compose(stored, note)
+    assert [item["id"] for item in shown["key_points"]] == ["a", "b", "n3", "n4"]
+    assert [item["id"] for item in shown["open_questions"]] == ["q"]

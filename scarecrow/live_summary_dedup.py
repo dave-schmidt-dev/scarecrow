@@ -245,6 +245,26 @@ def is_duplicate_point(
     return False
 
 
+def repeats_shown_point(
+    candidate_text: str,
+    shown_items: Sequence[Mapping[str, object] | str],
+) -> bool:
+    """Whether a note-derived item only repeats a point already shown.
+
+    Pass B can echo the transcript summary it was shown. Beyond
+    ``is_duplicate_point``, an echo without speaker markers also repeats an
+    attributed row with the same text: dropping the markers adds nothing.
+    """
+    if is_duplicate_point(candidate_text, shown_items):
+        return True
+    if _extract_speaker_markers(candidate_text):
+        return False
+    key = _exact_key(candidate_text)
+    return key is not None and any(
+        _exact_key(_item_text(item)) == key for item in shown_items
+    )
+
+
 def _item_order_key(item: Mapping[str, object], source_index: int) -> tuple[float, int]:
     """Sort duplicate candidates by finite timestamp, then original order."""
     try:

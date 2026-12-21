@@ -15,6 +15,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 
 ### Fixed
 
+- Adding a note during a recording no longer repeats live-summary points that were already shown (in Key points, Action items or Open questions).
 - `scripts/setup.py` replaces a `vendor/speech-stack` link whose checkout has moved, instead of keeping the dead link (which stopped the recorder with "No module named 'speech_stack'").
 - Record no longer waits for a Transcription model save that is still writing, and a damaged or deeply nested preference file keeps your last good choice.
 - A transcription batch queued before Stop keeps its own model and receives its own result after the next Start, even if the next recording uses a different model.

@@ -25,6 +25,7 @@ from scarecrow.live_summary_context import (
     split_overview,
     strip_leading_speaker_prefix,
 )
+from scarecrow.live_summary_dedup import repeats_shown_point
 from scarecrow.live_summary_requests import (
     CONTEXT_BYTES,
     MAX_CONTENT_ATTEMPTS,
@@ -108,7 +109,10 @@ def compose(stored: Mapping | None, overlays: Mapping) -> dict:
         if overview:
             result["overview"] = _append_overview(result["overview"], overview)
         for key in _LIST_KEYS:
-            result[key].extend(contribution.get(key, []) or [])
+            for item in contribution.get(key, []) or []:
+                text = str(item.get("text", "")) if isinstance(item, Mapping) else ""
+                if not repeats_shown_point(text, result[key]):
+                    result[key].append(item)
     return result
 
 
