@@ -145,8 +145,8 @@ def test_worker_reads_stdin_token_and_binds_server_to_app_pid(monkeypatch) -> No
         def serve_forever(self) -> None:
             return None
 
-        def close(self) -> None:
-            return None
+        def close(self, *, wait_timeout: float) -> None:
+            assert wait_timeout == supervisor.WORKER_EXIT_WAIT_TIMEOUT
 
     _stdin(monkeypatch, f"{_TOKEN}\n".encode())
     _quiet_startup(monkeypatch)

@@ -97,7 +97,7 @@ public struct ScarecrowMacShareExporter: Sendable {
         var urls: [URL] = []
         for segment in channel.segments {
             try admission.validate()
-            guard segment.url.deletingLastPathComponent().standardizedFileURL == session.standardizedFileURL,
+            guard segment.url.isDirectChild(of: session),
                   segment.isCurrent(), segment.byteCount > 0 else { throw ScarecrowMacShareExporterError.invalidSource }
             let ext = segment.url.pathExtension.lowercased()
             guard ["wav", "flac"].contains(ext) else { throw ScarecrowMacShareExporterError.invalidSource }
@@ -117,7 +117,7 @@ public struct ScarecrowMacShareExporter: Sendable {
 
     /// Only an unpublished request's exact owned directory may be removed.
     public func discardUnpresented(_ result: AudioExport) {
-        guard result.directory.deletingLastPathComponent().standardizedFileURL == exportDirectory.standardizedFileURL,
+        guard result.directory.isDirectChild(of: exportDirectory),
               result.directory.lastPathComponent == result.id.uuidString,
               ScarecrowMacRecordingAudioInventory.directory(exportDirectory),
               ScarecrowMacRecordingAudioInventory.directory(result.directory),

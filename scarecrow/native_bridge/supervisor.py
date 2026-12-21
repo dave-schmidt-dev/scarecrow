@@ -15,7 +15,11 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, BinaryIO
 
-from .framing import DEFAULT_RESTART_LIMIT, DEFAULT_RESTART_WINDOW, default_socket_path
+from .framing import (
+    DEFAULT_RESTART_LIMIT,
+    DEFAULT_RESTART_WINDOW,
+    default_socket_path,
+)
 from .logging_setup import (
     _configure_bridge_logging,
     _debug_requested,
@@ -26,6 +30,9 @@ from .server import NativeBridgeServer
 
 # Allow the existing capture terminal budget plus process-cleanup margin.
 _WORKER_STOP_GRACE = 32.0
+# The worker process exits after its last close, which would cut off a teardown
+# still running on another thread. Stays below the stop grace above.
+WORKER_EXIT_WAIT_TIMEOUT = 30.0
 
 
 def _restrict_recording_permissions(recordings_dir: Path) -> None:
@@ -298,7 +305,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             finally:
                 cleaning_up()
                 try:
-                    server.close()
+                    server.close(wait_timeout=WORKER_EXIT_WAIT_TIMEOUT)
                 except Exception:
                     failed = True
                     log.exception("bridge worker shutdown failed")

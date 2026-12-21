@@ -210,8 +210,12 @@ class NativeBridgeServer(ConnectionMixin):
             with contextlib.suppress(OSError):
                 server.close()
 
-    def close(self) -> None:
+    def close(self, *, wait_timeout: float | None = None) -> None:
         """Perform one serialized terminal teardown.
+
+        Args:
+            wait_timeout: Seconds to wait for a teardown another thread owns.
+                Defaults to ``framing.SHUTDOWN_WAIT_TIMEOUT``.
 
         A caller on the serving, writer, or owner-watchdog thread must never
         wait for a teardown it can itself unblock.  Those callers request the
@@ -221,7 +225,9 @@ class NativeBridgeServer(ConnectionMixin):
         caller = threading.get_ident()
         with self._shutdown_condition:
             observed_generation = self._shutdown_generation
-            wait_deadline = time.monotonic() + framing.SHUTDOWN_WAIT_TIMEOUT
+            if wait_timeout is None:
+                wait_timeout = framing.SHUTDOWN_WAIT_TIMEOUT
+            wait_deadline = time.monotonic() + wait_timeout
             while self._shutdown_in_progress:
                 if self._shutdown_owner == caller or self._is_lifecycle_thread_locked():
                     return

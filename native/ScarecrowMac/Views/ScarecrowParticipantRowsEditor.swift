@@ -116,7 +116,11 @@ struct ScarecrowParticipantRowsEditor: View {
                 Picker("Organization role", selection: Binding(get: { rows.rows.first { $0.id == row.id }?.organizationRole ?? .absent },
                                                                 set: { rows.setOrganizationRole($0, for: row.id) })) {
                     ForEach(ScarecrowOrganizationRole.allCases, id: \.self) { Text($0.title).tag($0) }
-                }.pickerStyle(.menu).accessibilityLabel("Participant \(number) organization role")
+                }
+                // The visible label squeezed the menu until its value could not be read.
+                .labelsHidden().pickerStyle(.menu).fixedSize().help("Organization role")
+                .accessibilityLabel("Participant \(number) organization role")
+                .accessibilityIdentifier("scarecrow.participants.role.\(number)")
             }
         }
         }

@@ -107,7 +107,7 @@ public final class ScarecrowRecordingPlayback: ObservableObject {
             let channel = await Task.detached(priority: .userInitiated) { () -> ScarecrowRecordingAudioChannel? in
                 let root = libraryRoot.standardizedFileURL
                 let session = root.appendingPathComponent(recordingID).standardizedFileURL
-                guard session.deletingLastPathComponent() == root,
+                guard session.isDirectChild(of: root),
                       ScarecrowMacRecordingAudioInventory.directory(root),
                       ScarecrowMacRecordingAudioInventory.directory(session),
                       Self.speakerReviewReadable(session: session, recordingID: recordingID, requestID: requestID) else { return nil }

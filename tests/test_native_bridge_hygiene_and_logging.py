@@ -367,7 +367,10 @@ def _fake_server(*, serve_error=None, close_error=None, owner_exited=False):
             if serve_error is not None:
                 raise serve_error
 
-        def close(self) -> None:
+        def close(self, *, wait_timeout: float) -> None:
+            assert (
+                wait_timeout == native_bridge_module.supervisor.WORKER_EXIT_WAIT_TIMEOUT
+            )
             if close_error is not None:
                 raise close_error
 

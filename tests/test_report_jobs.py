@@ -368,6 +368,29 @@ def test_automatic_report_missing_prerequisite_is_visible(
         runtime.shutdown()
 
 
+def test_automatic_report_runs_on_the_model_that_summarized_the_recording(tmp_path):
+    """With no Summarizer saved in Models, the report must still be scheduled."""
+    from scarecrow.components.settings_store import Selection
+    from scarecrow.native_runtime.report_jobs import maybe_schedule_automatic_report
+    from tests.test_archive_title_model import make_admission
+
+    runtime, _, session = fixture(tmp_path)
+    try:
+        enable_automatic_report(session)
+        make_admission(runtime, session)
+        runtime._component_selection = Selection()
+        runtime._archive_model_child_factory = lambda *_: Child(
+            output(runtime, session)
+        )
+
+        intent = maybe_schedule_automatic_report(
+            runtime, session.name, speaker_publication_completed=True
+        )
+        assert terminal(runtime, intent).payload["state"] == "completed"
+    finally:
+        runtime.shutdown()
+
+
 def test_automatic_report_deferral_survives_restart_and_resumes_after_publication(
     tmp_path,
 ):

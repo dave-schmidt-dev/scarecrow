@@ -282,15 +282,16 @@ def test_title_admitted_from_saved_eligible_summary_checkpoint(tmp_path):
         persisted = json.loads(intent_file.read_text())
         assert persisted["job"]["selection"]["asset"]["sha256"] == admitted_sha
 
-        report_intent = "report-without-loaded-model"
+        report_intent = "report-saved-checkpoint"
         report = command(
             runtime,
             "recording_report_submit",
             report_request(runtime, session, intent=report_intent),
         )
-        assert not report.ok
-        assert report.error == "qualified_existing_local_owner_required"
-        assert not (session / "archive_jobs" / report_intent).exists()
+        assert report.ok, report.error
+        report_file = session / "archive_jobs" / report_intent / "intent.json"
+        report_job = json.loads(report_file.read_text())["job"]
+        assert report_job["selection"]["asset"]["sha256"] == admitted_sha
     finally:
         runtime.shutdown()
 

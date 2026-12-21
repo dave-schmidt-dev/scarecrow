@@ -163,7 +163,7 @@ public struct ScarecrowMacRecordingAudioInventory: Equatable, Sendable {
                      frameReader: ScarecrowRecordingMixedAlignment.FrameReader,
                      verifiedAudioImportReceipt: ScarecrowMacAudioImportReceipt?) -> Self {
         let root = libraryRoot.standardizedFileURL; let session = session.standardizedFileURL
-        guard directory(root), directory(session), session.deletingLastPathComponent() == root else {
+        guard directory(root), directory(session), session.isDirectChild(of: root) else {
             return .init(unavailableReason: "Audio is outside this library.")
         }
         let entries: (root: [String], state: [String])

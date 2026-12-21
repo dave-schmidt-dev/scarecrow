@@ -13,6 +13,8 @@ from types import SimpleNamespace
 import pytest
 
 import scarecrow.native_bridge as native_bridge_module
+import scarecrow.native_bridge.framing as framing
+import scarecrow.native_bridge.supervisor as supervisor
 from scarecrow.native_bridge import (
     BRIDGE_PROTOCOL,
     BRIDGE_VERSION,
@@ -318,6 +320,34 @@ def test_concurrent_close_wait_is_bounded_and_eventually_retryable(
     server.close()
     assert not owner.is_alive()
     assert server.stopped
+
+
+def test_worker_exit_close_outwaits_a_slow_teardown(
+    short_socket_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The worker's last close must not abandon a teardown on another thread."""
+    entered = threading.Event()
+
+    class SlowShutdown:
+        def shutdown(self) -> None:
+            entered.set()
+            time.sleep(0.3)
+
+    server = NativeBridgeServer(  # type: ignore[arg-type]
+        short_socket_path, runtime=SlowShutdown()
+    )
+    server.start()
+    monkeypatch.setattr(native_bridge_module.framing, "SHUTDOWN_WAIT_TIMEOUT", 0.05)
+    owner = threading.Thread(target=server.close)
+    owner.start()
+    assert entered.wait(0.5)
+
+    server.close(wait_timeout=supervisor.WORKER_EXIT_WAIT_TIMEOUT)
+
+    assert server.stopped
+    owner.join(timeout=1.0)
+    assert framing.SHUTDOWN_WAIT_TIMEOUT < supervisor.WORKER_EXIT_WAIT_TIMEOUT
+    assert supervisor.WORKER_EXIT_WAIT_TIMEOUT < supervisor._WORKER_STOP_GRACE
 
 
 def test_failed_async_shutdown_thread_launch_resets_owner_state(

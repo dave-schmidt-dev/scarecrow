@@ -81,10 +81,10 @@ async def run():
         supervisor.NativeBridgeServer = lambda *args, **kwargs: server
         server_close = server.close
         server_close_calls = 0
-        def closed():
+        def closed(**kwargs):
             nonlocal server_close_calls
             server_close_calls += 1
-            server_close()
+            server_close(**kwargs)
         server.close = closed
         signal.signal(signal.SIGINT, signal.default_int_handler)
         start = server.start
@@ -337,7 +337,7 @@ def test_main_restores_handlers_and_preserves_primary_cleanup_failure(monkeypatc
         def serve_forever(self):
             signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
 
-        def close(self):
+        def close(self, *, wait_timeout):
             # Repeated terminal signal must not interrupt primary cleanup.
             signal.getsignal(signal.SIGHUP)(signal.SIGHUP, None)
             raise error
@@ -364,7 +364,7 @@ def test_main_non_main_thread_does_not_change_handlers(monkeypatch):
         def serve_forever(self):
             return
 
-        def close(self):
+        def close(self, *, wait_timeout):
             return
 
     before = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGHUP)}

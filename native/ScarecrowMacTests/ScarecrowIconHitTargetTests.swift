@@ -34,6 +34,28 @@ final class ScarecrowIconHitTargetTests: XCTestCase {
         XCTAssertFalse(first.intersects(second.insetBy(dx: 0, dy: 1)), "Rows \(first) and \(second) overlap")
     }
 
+    /// The Participants popover leaves about 348 points; every role title must fit beside the field.
+    func testOrganizationRoleShowsEveryTitleAtPopoverWidth() async throws {
+        ScarecrowHostingAccessibility.enable(for: self)
+        let font = NSFont.systemFont(ofSize: NSFont.systemFontSize)
+        for size in [ScarecrowMacTextSize.standard, .extraLarge] {
+            for role in ScarecrowOrganizationRole.allCases {
+                var rows = ScarecrowParticipantRows(rows: [.init(name: "Ada", side: .mic)])
+                rows.setOrganizationRole(role, for: rows.rows[0].id)
+                let host = mount(ScarecrowParticipantRowsEditor(rows: .constant(rows), enabled: true, organizationEnabled: true)
+                    .frame(width: 348)
+                    .environment(\.scarecrowTextScale, size.scaleFactor))
+                await ScarecrowHostingAccessibility.drain(host)
+
+                let picker = try await rect("scarecrow.participants.role.1", in: host)
+                let row = try await rect("scarecrow.participants.row.1", in: host)
+                let title = (role.title as NSString).size(withAttributes: [.font: font]).width
+                XCTAssertGreaterThanOrEqual(picker.width, title + 24, "\(size) \(role): \(picker) in \(row)")
+                XCTAssertTrue(row.insetBy(dx: -1, dy: -1).contains(picker), "\(size) \(role): \(picker) outside \(row)")
+            }
+        }
+    }
+
     func testReviewTaskRemovalHitArea() async throws {
         ScarecrowHostingAccessibility.enable(for: self)
         let bridge = LandingBridge()

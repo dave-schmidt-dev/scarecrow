@@ -46,8 +46,7 @@ enum ScarecrowMacResultOwnership {
         }
         let directory = recordingsDirectory.appendingPathComponent( // layout-ok: index directory passed plain-name validation above.
             entry.directory, isDirectory: true)
-        guard directory.standardizedFileURL.deletingLastPathComponent()
-                == recordingsDirectory.standardizedFileURL,
+        guard directory.isDirectChild(of: recordingsDirectory),
               isDirectory(directory) else {
             throw ScarecrowNearbyResultsProviderError.unavailable
         }

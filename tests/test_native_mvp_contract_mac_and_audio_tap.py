@@ -111,9 +111,8 @@ def test_mac_recording_library_identity_and_non_destructive_actions() -> None:
     assert (
         "root: recordingsDirectory, session: session, inventory: inventory" in exporter
     )
-    assert "segment.url.deletingLastPathComponent().standardizedFileURL" in archive
-    assert "== self.session" in archive
-    assert "self.session.deletingLastPathComponent() == self.root" in archive
+    assert "segment.url.isDirectChild(of: self.session)" in archive
+    assert "self.session.isDirectChild(of: self.root)" in archive
     assert "ScarecrowMacRecordingAudioInventory.directory(self.root)" in archive
     assert "ScarecrowMacRecordingAudioInventory.directory(self.session)" in archive
     assert "try admission.validateInventory()" in exporter

@@ -217,3 +217,11 @@ public enum ScarecrowSessionLayout {
             .appendingPathComponent(assetID + ".provenance.jsonl")
     }
 }
+
+extension URL {
+    /// Whether this item sits directly inside `folder`, compared by path. URL equality also
+    /// compares the trailing slash, which is missing when the folder did not exist at creation.
+    func isDirectChild(of folder: URL) -> Bool {
+        standardizedFileURL.deletingLastPathComponent().path == folder.standardizedFileURL.path
+    }
+}

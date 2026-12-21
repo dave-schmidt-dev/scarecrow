@@ -767,7 +767,7 @@ New system-audio archives are mono and use the aggregate's configured sample rat
 ## Saved recording tools on Mac
 
 - In a saved recording, choose **Assign speaker…**, preview the transcript lines and their audio sources, select the lines to rename, and apply the name. **Undo** reverts the whole assignment.
-- In **Settings → Recording defaults**, enable **Automatically generate Markdown reports** and choose a report template. New Mac captures use that choice. Open the finished report from the saved recording. Reports require a verified local summarizer.
+- In **Settings → Recording defaults**, enable **Automatically generate Markdown reports** and choose a report template. New Mac captures use that choice. Open the finished report from the saved recording. A report runs on the Summarizer saved in Models, or, when none is saved, on the model that summarized that recording. A recording without a finished summary needs a saved Summarizer.
 - In **Settings → Models**, choose a local GGUF file and select **Verify & Save**. Failed verification preserves the previously saved selection. A successful selection applies to subsequent jobs.
 
 ## Development

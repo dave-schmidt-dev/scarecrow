@@ -209,12 +209,12 @@ public enum ScarecrowRecordingArchiveOperations {
             guard segments.count <= 10_000 else { throw ScarecrowMacShareExporterError.invalidSource }
             var identities: [URL: Identity] = [:]
             for segment in segments {
-                guard segment.url.deletingLastPathComponent().standardizedFileURL == self.session,
+                guard segment.url.isDirectChild(of: self.session),
                       identities[segment.url] == nil else { throw ScarecrowMacShareExporterError.invalidSource }
                 identities[segment.url] = try Identity(path: segment.url)
             }
             segmentIdentities = identities
-            guard self.session.deletingLastPathComponent() == self.root,
+            guard self.session.isDirectChild(of: self.root),
                   ScarecrowMacRecordingAudioInventory.directory(self.root),
                   ScarecrowMacRecordingAudioInventory.directory(self.session) else {
                 throw ScarecrowMacShareExporterError.sourceOutsideRecordings

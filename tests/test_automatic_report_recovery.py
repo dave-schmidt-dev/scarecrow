@@ -265,6 +265,13 @@ def test_startup_retries_released_speaker_journal_before_auto_report(tmp_path):
         reports = list((session / "reports").glob("*/report.md"))
         assert len(reports) == 1
         assert source_text in reports[0].read_text()
+        # The queue entry is removed just after the completed status is visible.
+        deadline = time.monotonic() + 3
+        while (
+            read_pending_automatic_report(tmp_path, session.name) is not None
+            and time.monotonic() < deadline
+        ):
+            time.sleep(0.01)
         assert read_pending_automatic_report(tmp_path, session.name) is None
     finally:
         runtime.shutdown()

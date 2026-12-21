@@ -550,7 +550,7 @@ public final class ScarecrowRecordingDocumentClient {
         }
 
         let sessionDir = recordingsDirectory.appendingPathComponent(sessionID).standardizedFileURL // layout-ok: validated session id joined to the library root
-        guard sessionDir.deletingLastPathComponent() == recordingsDirectory.standardizedFileURL else {
+        guard sessionDir.isDirectChild(of: recordingsDirectory) else {
             throw ScarecrowBridgeClientError.commandFailed("Session address escapes recording root")
         }
 

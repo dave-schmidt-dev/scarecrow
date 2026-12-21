@@ -19,6 +19,23 @@ final class ScarecrowSessionLayoutTests: XCTestCase {
         return url
     }
 
+    /// A folder URL made before the folder exists has no trailing slash.
+    func testRecordingBelongsToARootWhoseURLPredatesTheFolder() throws {
+        let root = try temporaryDirectory(for: self).appendingPathComponent("library")
+        let session = root.appendingPathComponent("2026-12-21_10-00-00")
+        XCTAssertFalse(root.absoluteString.hasSuffix("/"))
+        try FileManager.default.createDirectory(at: session, withIntermediateDirectories: true)
+
+        XCTAssertTrue(session.isDirectChild(of: root))
+        XCTAssertTrue(session.isDirectChild(of: URL(fileURLWithPath: root.path, isDirectory: true)))
+        XCTAssertFalse(root.isDirectChild(of: root))
+        XCTAssertFalse(session.appendingPathComponent("nested").isDirectChild(of: root))
+        XCTAssertFalse(root.appendingPathComponent("../elsewhere").isDirectChild(of: root))
+        XCTAssertNotEqual(
+            ScarecrowMacRecordingAudioInventory.scan(session: session, libraryRoot: root).unavailableReason,
+            "Audio is outside this library.")
+    }
+
     func testFlatRecordingKeepsStateFilesInTheRecordingRoot() throws {
         XCTAssertEqual(try ScarecrowSessionLayout.stateDirectory(for: recording), recording)
         XCTAssertEqual(try ScarecrowSessionLayout.url(.speakers, in: recording),

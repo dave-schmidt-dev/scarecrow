@@ -15,6 +15,10 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 
 ### Fixed
 
+- Reports, automatic or requested, now run when no Summarizer is saved in Models, on the model that summarized that recording. They always failed with "The local summary model is unavailable" on that setup. A recording without a finished summary still needs a saved Summarizer.
+- Quitting while Scarecrow is still closing a recording or finishing model work no longer cuts that work off after one second. The background worker waits up to 30 seconds.
+- The organization role in Participants shows its full value at narrow window widths.
+- Recordings open and play when the recordings folder is created after Scarecrow starts.
 - The Mic and System gain menus on the Capture page open from anywhere on their label. They opened only from a small stray chevron drawn over the first letter, which is gone.
 - Adding people to Participants during a recording no longer repeats live-summary points that were already shown (in Key points, Action items or Open questions). The Participants list and the recording name are no longer summarized as notes, and a real note that repeats a shown point is not shown twice.
 - `scripts/setup.py` replaces a `vendor/speech-stack` link whose checkout has moved, instead of keeping the dead link (which stopped the recorder with "No module named 'speech_stack'").

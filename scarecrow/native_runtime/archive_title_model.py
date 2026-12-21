@@ -1,4 +1,4 @@
-"""Model selection recovery from immutable summary admission for titles."""
+"""Model selection recovery from immutable summary admission for titles and reports."""
 
 from __future__ import annotations
 
@@ -83,7 +83,7 @@ def admitted_summary_selection(
         RecordingDocumentError,
     ) as exc:
         log.warning(
-            "Title model fallback unavailable for %s: %s",
+            "Summary model fallback unavailable for %s: %s",
             recording_id,
             type(exc).__name__,
         )

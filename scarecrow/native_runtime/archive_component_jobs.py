@@ -54,8 +54,9 @@ class ArchiveComponentJobsMixin(ArchiveComponentJobRunnerMixin):
 
         selection = self.component_selection_snapshot()
         if (
-            kind == "title"
+            kind in {"title", "report"}
             and recording_id is not None
+            and selection is not None
             and selection.asset is None
             and not selection.invalidated
         ):

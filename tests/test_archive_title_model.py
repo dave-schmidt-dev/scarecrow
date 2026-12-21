@@ -177,11 +177,26 @@ def test_invalidated_saved_selection_refused(tmp_path):
         runtime.shutdown()
 
 
-def test_report_kind_with_empty_saved_selection_refused(tmp_path):
+def test_report_uses_admitted_model_when_nothing_is_saved(tmp_path):
     runtime, _capture, session = fixture(tmp_path)
     try:
-        make_admission(runtime, session)
+        admission, _job = make_admission(runtime, session)
         runtime._component_selection = Selection()
+        admit_report(runtime, session)
+        frozen = json.loads(runtime._archive_jobs["report1"]["raw"])
+        admitted = admission.to_dict()["job"]["selection"]["asset"]["sha256"]
+        assert frozen["job"]["selection"]["asset"]["sha256"] == admitted
+    finally:
+        runtime.shutdown()
+
+
+@pytest.mark.parametrize("case", ["no_summary", "invalidated"])
+def test_report_without_a_usable_model_refused(tmp_path, case):
+    runtime, _capture, session = fixture(tmp_path)
+    try:
+        if case == "invalidated":
+            make_admission(runtime, session)
+        runtime._component_selection = Selection(invalidated=case == "invalidated")
         with pytest.raises(ValueError, match="qualified_existing_local_owner_required"):
             admit_report(runtime, session)
     finally:
@@ -270,7 +285,7 @@ def test_admission_removed_before_run_fails_with_owner_required(
         status = terminal_job(runtime, "title1")
         assert status["state"] == "failed"
         assert status["error"] == "qualified_existing_local_owner_required"
-        assert "Title model fallback unavailable" in caplog.text
+        assert "Summary model fallback unavailable" in caplog.text
         assert not children
     finally:
         runtime.shutdown()
@@ -282,7 +297,7 @@ def test_missing_checkpoint_is_a_silent_miss(tmp_path, caplog):
         runtime._component_selection = Selection()
         with pytest.raises(ValueError, match="qualified_existing_local_owner_required"):
             admit_title(runtime, session)
-        assert "Title model fallback unavailable" not in caplog.text
+        assert "Summary model fallback unavailable" not in caplog.text
     finally:
         runtime.shutdown()
 
