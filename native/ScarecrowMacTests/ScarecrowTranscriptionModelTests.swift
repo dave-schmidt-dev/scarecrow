@@ -368,6 +368,30 @@ final class ScarecrowTranscriptionModelTests: XCTestCase {
         XCTAssertFalse((vm.statusNotice ?? "").isEmpty)
     }
 
+    func testCohereIsNotSelectableBeforeTheFirstAvailabilityResultArrives() {
+        final class DeferredService: ScarecrowTranscriptionModelServing {
+            var pending: [Completion] = []
+            func load(completion: @escaping Completion) { pending.append(completion) }
+            func recheck(completion: @escaping Completion) {}
+            func select(_ choice: ScarecrowTranscriptionModelChoice, expectedRevision: Int, completion: @escaping Completion) {
+                XCTFail("no save before availability is known")
+            }
+        }
+        let service = DeferredService()
+        let vm = ScarecrowTranscriptionModelViewModel(client: service)
+        XCTAssertFalse(vm.isLoaded)
+        XCTAssertFalse(vm.canSelect(.cohereNanoQ4), "before the first load")
+        XCTAssertTrue(vm.canSelect(.parakeet11B))
+
+        vm.load()  // the reply is still in flight, as right after launch
+        XCTAssertFalse(vm.canSelect(.cohereNanoQ4), "while the first load is in flight")
+        vm.select(.cohereNanoQ4)  // a click in that window saves nothing
+        XCTAssertEqual(vm.selected, .parakeet11B)
+
+        service.pending.removeFirst()(.success(modelState(revision: 1, cohere: .ready)))
+        XCTAssertTrue(vm.canSelect(.cohereNanoQ4), "enabled once availability says ready")
+    }
+
     func testCohereIsRefusedUntilInstalledAndRecheckEnablesIt() {
         let service = FakeTranscriptionModelService(state: modelState(revision: 2, cohere: .partial))
         let vm = ScarecrowTranscriptionModelViewModel(client: service)
