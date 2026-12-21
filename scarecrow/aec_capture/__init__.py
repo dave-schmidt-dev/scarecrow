@@ -4,7 +4,7 @@
 expects (``drain_to_silence``/``drain_buffer``/``buffer_seconds``) so it can
 stand in for ``AudioRecorder`` on the STT path with zero coordinator changes
 — see the Step 3.0 integration contract, §1
-(``~/Documents/Projects/.plans/scarecrow/signal-level-aec-2026-07-19-stepC-integration-contract.md``).
+(``~/Developer/Projects/.plans/scarecrow/signal-level-aec-2026-07-19-stepC-integration-contract.md``).
 
 Internally: a mic+tap CoreAudio aggregate
 (``scarecrow.audio_tap.create_mic_tap_aggregate``, Step 3.1) feeds one

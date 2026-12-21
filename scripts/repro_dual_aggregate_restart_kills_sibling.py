@@ -30,7 +30,7 @@ new ``sd.InputStream(...)`` -> ``.start()``) still silently kill a SIBLING
 aggregate's already-open stream in the same process? This is the suspected
 mechanism behind the intermittent BT-output-switch AEC-recovery flap — see
 ``TASKS.md`` and the
-``~/Documents/Projects/.plans/scarecrow/bt-switch-recovery-flap-diagnostics-2026-07-23.md``
+``~/Developer/Projects/.plans/scarecrow/bt-switch-recovery-flap-diagnostics-2026-07-23.md``
 plan, §3 Phase A. Both restart directions (sys -> AEC and AEC -> sys) are
 exercised and reported separately in one run, to answer the plan's symmetry
 question.
