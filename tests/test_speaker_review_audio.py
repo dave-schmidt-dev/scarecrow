@@ -123,8 +123,11 @@ def test_symlink_and_out_of_extent_are_unavailable(tmp_path):
 async def test_native_capture_quote_metadata_selects_exact_archived_pcm(tmp_path):
     from unittest.mock import patch
 
-    from tests.native_pipeline_harness import native_pipeline, wait_for_event
-    from tests.test_recording_audio_seek import _wait_for_sys_archive_acks
+    from tests.native_pipeline_harness import (
+        native_pipeline,
+        wait_for_event,
+        wait_for_sys_archive_acks,
+    )
     from tests.test_turn_audio_map import _stt, _SysFeeder, _text_event
 
     async with native_pipeline(
@@ -134,7 +137,7 @@ async def test_native_capture_quote_metadata_selects_exact_archived_pcm(tmp_path
             _SysFeeder(owner).burst(10000)
             # A loaded host can leave archive chunks unacknowledged, which
             # makes the turn partial and the quote sample absent.
-            await _wait_for_sys_archive_acks(owner)
+            await wait_for_sys_archive_acks(owner)
             assert await wait_for_event(owner, _text_event(10000))
             directory = owner.session.session_dir
             owner.stop()
