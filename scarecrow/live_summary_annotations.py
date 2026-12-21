@@ -72,6 +72,11 @@ def _context_revisions(current: Mapping[str, tuple[str, dict]]) -> dict:
     }
 
 
+# Tags that never get their own note pass: context rebases the summary, the
+# Participants roster reaches it through speaker names, and the recording name
+# is a title. Summarizing either of the last two only echoed shown points.
+_NOT_NOTE_TAGS = frozenset({"CONTEXT", "SPEAKERS", "NAME"})
+
 _SENTENCE_BREAK = re.compile(r"(?<=[.!?])\s+")
 
 
@@ -128,7 +133,7 @@ class LiveSummaryAnnotationMixin:
         current = {
             identity: value
             for identity, value in annotation_revisions(self._annotation_events).items()
-            if str(value[1].get("tag", "")).upper() != "CONTEXT"
+            if str(value[1].get("tag", "")).upper() not in _NOT_NOTE_TAGS
         }
         for identity in list(self._overlays):
             if (
