@@ -17,14 +17,14 @@ library. Nothing here opens the gate on `main`. M7 is a separate owner-authored 
 
 ## 1. Candidate build (local, never pushed)
 
-Run from the main checkout, `~/Documents/Projects/scarecrow`:
+Run from the main checkout, `~/Developer/Projects/scarecrow`:
 
 ```bash
 git worktree add -b real-route-m6-candidate .claude/worktrees/real-route-m6 main
 ```
 
 ```bash
-cd .claude/worktrees/real-route-m6 && mkdir -p vendor && ln -sfn ~/Documents/Projects/speech-stack vendor/speech-stack && uv sync
+cd .claude/worktrees/real-route-m6 && mkdir -p vendor && ln -sfn ~/Developer/Projects/speech-stack vendor/speech-stack && uv sync
 ```
 
 Flip the gate, which is the candidate's only difference from `main`:
@@ -118,7 +118,7 @@ is a fail. Step 16 is data for the M7 decision.
 
 1. Reinstall from the main checkout so the app and bridge shim point at `main` again,
    with the gate closed: `scripts/build_install_mac_app.sh` (run in
-   `~/Documents/Projects/scarecrow`).
+   `~/Developer/Projects/scarecrow`).
 2. Copy `owner-run.json` and the bridge logs to the main checkout's `.logs/real-route/`.
 3. Remove the candidate worktree: `git worktree remove .claude/worktrees/real-route-m6`
    and `git branch -D real-route-m6-candidate`.

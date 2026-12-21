@@ -4,7 +4,7 @@
 THROWAWAY SPIKE. Not part of the scarecrow production package: does not
 modify `scarecrow/`, `pyproject.toml`, `uv.lock`, or `scripts/run_test_suite.sh`.
 Full context: TASKS.md's active-plan pointer ->
-~/Documents/Projects/.plans/scarecrow/signal-level-aec-2026-07-19-tasks.md
+~/Developer/Projects/.plans/scarecrow/signal-level-aec-2026-07-19-tasks.md
 and the companion plan doc (signal-level-aec-2026-07-19.md).
 
 Question this tool exists to answer, and ONLY this question: does enabling

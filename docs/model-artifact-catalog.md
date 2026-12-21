@@ -13,7 +13,7 @@ The JSON transcribes the supplied verified publisher fixtures, preserving all 22
 | `mlx-community/parakeet-tdt-1.1b` | [Revision `a48da3b2e1aa436c4077acb978bb3a2b65fd1b45`](https://huggingface.co/api/models/mlx-community/parakeet-tdt-1.1b/revision/a48da3b2e1aa436c4077acb978bb3a2b65fd1b45?blobs=true) | 2026-10-02 | 7 |
 | `google/gemma-4-26B-A4B-it-qat-q4_0-gguf` | [Revision `d1c082be9cf3c8a514acf63b8761f4b41935842e`](https://huggingface.co/api/models/google/gemma-4-26B-A4B-it-qat-q4_0-gguf/revision/d1c082be9cf3c8a514acf63b8761f4b41935842e?blobs=true) | 2026-10-02 | 4 |
 
-Scope and unresolved local-derivative facts come from Main's supplied metadata binding dated 2026-10-02, citing `/Users/dave/Documents/Projects/scarecrow/.logs/parallel-slices-2026-10-02/models.task16.0.research-preparation.json` with source SHA256 `8907ec6b53069393d48124fe63562093ba1b74bf82f61cef569dee4cf974e654`. That receipt was supplied as evidence context, not read or changed here. Public publisher URLs above do not establish the local derivative's identity or provenance.
+Scope and unresolved local-derivative facts come from Main's supplied metadata binding dated 2026-10-02, citing `/Users/dave/Developer/Projects/scarecrow/.logs/parallel-slices-2026-10-02/models.task16.0.research-preparation.json` with source SHA256 `8907ec6b53069393d48124fe63562093ba1b74bf82f61cef569dee4cf974e654`. That receipt was supplied as evidence context, not read or changed here. Public publisher URLs above do not establish the local derivative's identity or provenance.
 
 ## File classification and limits
 

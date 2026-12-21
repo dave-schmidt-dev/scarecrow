@@ -13,7 +13,7 @@ models, contact a network, install dependencies, or change the daemon.
 From the candidate checkout, use the existing shared interpreter:
 
 ```sh
-SCARECROW_TEST_PYTHON=/Users/dave/Documents/Projects/scarecrow/.venv/bin/python \
+SCARECROW_TEST_PYTHON=/Users/dave/Developer/Projects/scarecrow/.venv/bin/python \
 SCARECROW_TEST_FILES=tests/test_pipeline_qualification_metrics.py,tests/test_pipeline_qualification_replay.py \
 bash scripts/run_test_suite.sh
 ```
@@ -22,7 +22,7 @@ To construct a fully fake corpus using the checked-in test fixture and run both
 commands (the temporary JSON is an explicit input, not a receipt):
 
 ```sh
-export SCARECROW_TEST_PYTHON=/Users/dave/Documents/Projects/scarecrow/.venv/bin/python
+export SCARECROW_TEST_PYTHON=/Users/dave/Developer/Projects/scarecrow/.venv/bin/python
 export PYTHONPATH="$PWD"
 qualification_scratch=$(mktemp -d "${TMPDIR:?}/pipeline-qualification.XXXXXX")
 trap 'rm -rf "$qualification_scratch"' EXIT
@@ -471,7 +471,7 @@ explicit `fake-pilot.json` like the request above and the existing shared venv;
 they do not authorize local neural or private execution:
 
 ```sh
-qualification_python=/Users/dave/Documents/Projects/scarecrow/.venv/bin/python
+qualification_python=/Users/dave/Developer/Projects/scarecrow/.venv/bin/python
 "$qualification_python" benchmarks/pipeline_qualification.py mock-replay fake-pilot.json --output pilot.json
 "$qualification_python" benchmarks/pipeline_qualification.py mock-replay fake-pilot.json --resume pilot.json --output resumed.json
 "$qualification_python" benchmarks/pipeline_qualification.py mock-replay fake-pilot.json --shard-index 0 --shard-count 2 --output shard-0.json
@@ -622,7 +622,7 @@ The runner adds identity/echo exactly once: 212 registrations become 213. Requir
 focused acceptance uses candidate ROOT and the existing shared venv:
 
 ```sh
-SCARECROW_TEST_PYTHON=/Users/dave/Documents/Projects/scarecrow/.venv/bin/python \
+SCARECROW_TEST_PYTHON=/Users/dave/Developer/Projects/scarecrow/.venv/bin/python \
 SCARECROW_TEST_FILES=tests/test_pipeline_qualification_identity_echo.py,tests/test_pipeline_qualification_metrics.py,tests/test_pipeline_qualification_replay.py \
 bash scripts/run_test_suite.sh
 ```
@@ -682,7 +682,7 @@ Standalone **future synthetic prep only** command from candidate ROOT with the
 existing shared venv (no install/sync/download implied):
 
 ```sh
-/Users/dave/Documents/Projects/scarecrow/.venv/bin/python -B -m benchmarks._pipeline_qualification.wire_smoke --sample-count 1440000 --sample-rate 48000 --channels 2
+/Users/dave/Developer/Projects/scarecrow/.venv/bin/python -B -m benchmarks._pipeline_qualification.wire_smoke --sample-count 1440000 --sample-rate 48000 --channels 2
 ```
 
 Combined preparation registers wire-smoke and schedule exactly once, preserving
@@ -690,7 +690,7 @@ all 226 ordered Main predecessor entries for 228 total. Permanent tests assert
 registration and uniqueness; the external guard proves the full ordered delta:
 
 ```sh
-SCARECROW_TEST_PYTHON=/Users/dave/Documents/Projects/scarecrow/.venv/bin/python \
+SCARECROW_TEST_PYTHON=/Users/dave/Developer/Projects/scarecrow/.venv/bin/python \
 SCARECROW_TEST_FILES=tests/test_pipeline_qualification_wire_smoke.py,tests/test_pipeline_qualification_schedule.py \
 bash scripts/run_test_suite.sh
 ```
@@ -817,7 +817,7 @@ canonical Task32.1 unfinished.
 Focused verification uses only the existing shared venv and candidate runner:
 
 ```sh
-SCARECROW_TEST_PYTHON=/Users/dave/Documents/Projects/scarecrow/.venv/bin/python \
+SCARECROW_TEST_PYTHON=/Users/dave/Developer/Projects/scarecrow/.venv/bin/python \
 SCARECROW_TEST_FILES=tests/test_pipeline_qualification_schedule.py \
 bash scripts/run_test_suite.sh
 ```

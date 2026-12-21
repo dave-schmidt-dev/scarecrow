@@ -15,6 +15,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 
 ### Fixed
 
+- `scripts/setup.py` replaces a `vendor/speech-stack` link whose checkout has moved, instead of keeping the dead link (which stopped the recorder with "No module named 'speech_stack'").
 - Record no longer waits for a Transcription model save that is still writing, and a damaged or deeply nested preference file keeps your last good choice.
 - A transcription batch queued before Stop keeps its own model and receives its own result after the next Start, even if the next recording uses a different model.
 - A speech worker that cannot serve Cohere (unknown model, failed worker, or a reply from a different model or revision) no longer uses up recovery attempts. Missed audio is recovered once the worker is restored.

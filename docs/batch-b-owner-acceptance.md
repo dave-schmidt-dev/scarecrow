@@ -24,7 +24,7 @@ acceptance remain captain-owned.
 | Real speaker accuracy | Unqualified; synthetic source evidence is not accuracy acceptance |
 
 Local authoritative provenance is under
-`~/Documents/Projects/scarecrow/.logs/imp-bce/reviews/`:
+`~/Developer/Projects/scarecrow/.logs/imp-bce/reviews/`:
 `B-phase-1-acceptance.json`, `B-phase-2-acceptance.json`,
 `B-phase-3-acceptance.json`, `B-phase-4-acceptance.json` and
 `B-phase-5-acceptance.json`.

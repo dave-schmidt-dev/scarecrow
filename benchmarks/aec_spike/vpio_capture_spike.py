@@ -4,7 +4,7 @@
 THROWAWAY SPIKE. Not part of the scarecrow production package: does not
 import from `scarecrow`, and is not touched by pyproject.toml / uv.lock.
 Full context: TASKS.md's active-plan pointer ->
-~/Documents/Projects/.plans/scarecrow/signal-level-aec-2026-07-19-tasks.md
+~/Developer/Projects/.plans/scarecrow/signal-level-aec-2026-07-19-tasks.md
 (Task 1.1) and the companion plan doc (signal-level-aec-2026-07-19.md).
 
 Question this harness exists to help answer: does Apple's voice-processing

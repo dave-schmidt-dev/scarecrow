@@ -112,7 +112,9 @@ def link_speech_stack(project_root=PROJECT_ROOT, target=None):
 
     ``pyproject.toml`` names the dependency by this repo-relative link instead
     of an absolute path, so the checkout can live anywhere. An existing link
-    or directory is kept: it is the owner's choice.
+    or directory is kept: it is the owner's choice. A link whose target is no
+    longer a speech-stack checkout (for example after the sibling checkout
+    moved) is stale and is replaced.
     """
     print("LINKING SPEECH-STACK")
     print("-" * 40)
@@ -120,7 +122,8 @@ def link_speech_stack(project_root=PROJECT_ROOT, target=None):
     target = (
         Path(target) if target is not None else default_speech_stack_root(project_root)
     )
-    if link.is_symlink() or link.exists():
+    stale = link.is_symlink() and not (link.resolve() / "pyproject.toml").is_file()
+    if (link.is_symlink() or link.exists()) and not stale:
         print(f"  ✓ {SPEECH_STACK_LINK} -> {link.resolve()}")
         print()
         return link.resolve().is_dir()
@@ -130,6 +133,9 @@ def link_speech_stack(project_root=PROJECT_ROOT, target=None):
         print()
         return False
     link.parent.mkdir(exist_ok=True)
+    if stale:
+        print(f"  ↻ replacing stale {SPEECH_STACK_LINK} -> {os.readlink(link)}")
+        link.unlink()
     link.symlink_to(target.resolve(), target_is_directory=True)
     print(f"  ✓ {SPEECH_STACK_LINK} -> {target.resolve()}")
     print()

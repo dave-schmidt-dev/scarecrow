@@ -3,7 +3,7 @@
 
 THROWAWAY SPIKE. Not part of the scarecrow production package. Full context:
 TASKS.md's active-plan pointer ->
-~/Documents/Projects/.plans/scarecrow/signal-level-aec-2026-07-19-tasks.md
+~/Developer/Projects/.plans/scarecrow/signal-level-aec-2026-07-19-tasks.md
 (Tasks 1.2/1.3) and the companion plan doc (signal-level-aec-2026-07-19.md,
 Sec.5 "1.2 Ducking measurement" / "1.3 Bleed attenuation protocol").
 

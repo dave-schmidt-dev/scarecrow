@@ -62,7 +62,7 @@ enum SpeechStackEndpoint {
     /// Resolve the daemon socket path, or throw with an actionable message.
     ///
     /// Order: UserDefaults override, then the build-time stamp. There is no
-    /// derived fallback on purpose — guessing `~/Documents/Projects/...` would
+    /// derived fallback on purpose — guessing `~/Developer/Projects/...` would
     /// reintroduce the silent divergence this whole mechanism exists to close.
     /// An unconfigured build should fail loudly, not dial a plausible path.
     static func resolve() throws -> String {

@@ -49,6 +49,22 @@ def test_setup_links_speech_stack_once_and_keeps_an_existing_link(
     assert link.resolve() == stack.resolve()
 
 
+def test_setup_replaces_a_link_whose_checkout_moved(tmp_path: Path) -> None:
+    project = tmp_path / "scarecrow"
+    (project / "vendor").mkdir(parents=True)
+    old = tmp_path / "old/speech-stack"
+    old.parent.mkdir()
+    old.write_text("")  # a placeholder file left where the checkout used to be
+    link = project / "vendor/speech-stack"
+    link.symlink_to(old)
+    stack = tmp_path / "new/speech-stack"
+    stack.mkdir(parents=True)
+    (stack / "pyproject.toml").write_text("[project]\nname = 'speech-stack'\n")
+
+    assert setup.link_speech_stack(project, stack)
+    assert link.is_symlink() and link.resolve() == stack.resolve()
+
+
 def test_setup_refuses_a_missing_speech_stack(tmp_path: Path) -> None:
     project = tmp_path / "scarecrow"
     project.mkdir()
