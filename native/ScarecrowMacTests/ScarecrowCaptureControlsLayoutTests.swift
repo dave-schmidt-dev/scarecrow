@@ -264,6 +264,12 @@ final class ScarecrowCaptureControlsLayoutTests: XCTestCase {
                     * ScarecrowMacLevelMeterBehavior.gaugeScale(textScale: textSize.scaleFactor)
                 XCTAssertGreaterThanOrEqual(mic.width, expectedGaugeWidth - 1)
                 XCTAssertGreaterThanOrEqual(system.width, expectedGaugeWidth - 1)
+                for id in ["meter-mic", "meter-system"] {
+                    let menu = try await controlFrame(id, in: mounted.host)
+                    XCTAssertGreaterThanOrEqual(menu.width, expectedGaugeWidth - 1,
+                                                "The gain menu must open from its whole label: \(id)")
+                    XCTAssertGreaterThanOrEqual(menu.height, ScarecrowDesign.Metrics.minimumHitTarget - 1)
+                }
                 let elapsed = try XCTUnwrap(frames["capture-elapsed"])
                 let words = try XCTUnwrap(frames["word-count"])
                 let name = try XCTUnwrap(frames["scarecrow.capture.name"])

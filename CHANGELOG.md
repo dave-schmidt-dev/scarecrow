@@ -15,6 +15,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 
 ### Fixed
 
+- The Mic and System gain menus on the Capture page open from anywhere on their label. They opened only from a small stray chevron drawn over the first letter, which is gone.
 - Adding people to Participants during a recording no longer repeats live-summary points that were already shown (in Key points, Action items or Open questions). The Participants list and the recording name are no longer summarized as notes, and a real note that repeats a shown point is not shown twice.
 - `scripts/setup.py` replaces a `vendor/speech-stack` link whose checkout has moved, instead of keeping the dead link (which stopped the recorder with "No module named 'speech_stack'").
 - Record no longer waits for a Transcription model save that is still writing, and a damaged or deeply nested preference file keeps your last good choice.

@@ -103,7 +103,12 @@ extension ScarecrowMacContentView {
                             .contentShape(Rectangle())
                     }
                     .disabled(!model.canSetGain)
-                    .menuStyle(.borderlessButton)
+                    // Borderless shrinks the click target to its own chevron,
+                    // which lands on the label's first letter. The plain button
+                    // style keeps the whole clear label clickable.
+                    .menuStyle(.button)
+                    .buttonStyle(.plain)
+                    .menuIndicator(.hidden)
                     .accessibilityLabel("\(label) gain")
                     .accessibilityValue("\(gain.capitalized), \(muted ? "muted" : "active")")
                     .accessibilityIdentifier(identifier)

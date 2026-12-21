@@ -784,3 +784,12 @@ def test_startup_focus_targets_remain_bound_to_real_controls() -> None:
             ".onKeyPress(.return)",
         )
     )
+
+
+def test_capture_gauge_menu_hides_the_system_chevron() -> None:
+    """The gauge draws its own chevron; the overlay menu must not add one."""
+    source = mac_source()
+    menu = source[source.index("Button(preset.capitalized) { model.setGain") :]
+    menu = menu[: menu.index('.accessibilityLabel("\\(label) gain")')]
+    assert ".menuStyle(.button)" in menu
+    assert ".menuIndicator(.hidden)" in menu
