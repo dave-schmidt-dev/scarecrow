@@ -184,7 +184,7 @@ def _eligibility_refusal(session):
     if any(
         name.endswith(UNFINISHED_SUFFIXES)
         # A recovered recording keeps its turn journal's marker for good.
-        and name != ARCHIVE_TURN_SPANS_INCOMPLETE.name
+        and name != ARCHIVE_TURN_SPANS_INCOMPLETE.name  # layout-ok: name: scans both
         and not (
             name.endswith(".wav.incomplete")
             and is_never_produced_stub(session / name[: -len(".incomplete")])

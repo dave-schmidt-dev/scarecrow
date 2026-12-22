@@ -607,9 +607,7 @@ def test_discard_refuses_staging_files(
     [
         pytest.param("flat", "audio.wav", id="flat-root"),
         pytest.param("hidden", "audio.wav", id="hidden-root"),
-        pytest.param(
-            "hidden", ".scarecrow/archive_turn_spans.jsonl", id="hidden-nested"
-        ),
+        pytest.param("hidden", ".scarecrow/archive_spans.json", id="hidden-nested"),
     ],
 )
 def test_unfinished_file_at_either_level_refuses_cleanup_compression_and_migration(
