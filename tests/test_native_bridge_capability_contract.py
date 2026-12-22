@@ -108,6 +108,7 @@ def test_hello_ack_advertises_every_swift_gated_capability() -> None:
     advertised = advertised_capabilities()
     assert "prior_context_v1" in advertised
     assert "recording_agenda_v1" in advertised
+    assert "recording_attachments_v1" in advertised
     missing = [sorted(group) for group in gates if not group & advertised]
     assert not missing, f"Swift gates on unadvertised capabilities: {missing}"
 

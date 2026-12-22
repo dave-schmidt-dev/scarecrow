@@ -37,6 +37,7 @@ _ROOT_EXACT_NAMES = (
     "summary.md",
     "reports",
     "exports",
+    "attachments",
     "phone_import.json",
     "iphone_events.jsonl",
     "transaction.lock",

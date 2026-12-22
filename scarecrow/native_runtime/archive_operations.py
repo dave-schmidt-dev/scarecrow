@@ -374,6 +374,12 @@ class ArchiveOperationsMixin:
         """Resolve one command against its frozen target before root admission."""
         if command.name.value.startswith("recording_trash_"):
             return None
+        if (
+            command.name is CommandName.RECORDING_ATTACHMENTS
+            and command.payload.get("action") == "list"
+        ):
+            # Listing attachments is strictly read-only and creates no ledger.
+            return None
         if command.name in {
             CommandName.LIVE_SUMMARY_SNAPSHOT,
             CommandName.AGENDA_SNAPSHOT,

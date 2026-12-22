@@ -14,6 +14,8 @@ from __future__ import annotations
 from pathlib import Path
 
 from scarecrow.session_layout import (
+    ATTACHMENTS,
+    ATTACHMENTS_DIR_NAME,
     NATIVE_DECISIONS,
     NATIVE_PIPELINE,
     NATIVE_PROCESSING_CONTROL,
@@ -32,6 +34,8 @@ _PROTECTED_NAMES = frozenset(
         NATIVE_DECISIONS.name,  # layout-ok: name: scans root and state dir
         "phone_import.json",
         "iphone_events.jsonl",
+        ATTACHMENTS.name,  # layout-ok: name: scans root and state dir
+        ATTACHMENTS_DIR_NAME,
     }
 )
 _AUDIO_SUFFIXES = (

@@ -75,6 +75,8 @@ public enum ScarecrowSessionLayout {
         case agenda = "agenda.json"
         /// The live agenda coverage sidecar.
         case agendaCoverage = "agenda_coverage.json"
+        /// The manifest of files attached to the recording.
+        case attachments = "attachments.json"
         /// The prior-recording context.
         case priorContext = "prior_context.json"
         /// The derived prior-context signature cache.

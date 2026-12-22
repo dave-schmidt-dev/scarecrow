@@ -106,6 +106,7 @@ _READ_ONLY_COMMANDS = frozenset(
         CommandName.RECORDING_SUMMARY_READ,
         CommandName.RECORDING_TRASH_STATUS,
         CommandName.RECORDING_VOICE_READ,
+        CommandName.RECORDING_ATTACHMENTS,
         CommandName.VOICE_INFERENCE_STATUS,
     }
 )

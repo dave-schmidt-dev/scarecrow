@@ -206,6 +206,7 @@ def test_canonical_voice_and_snapshot_commands_are_archive_operations():
         "prior_context",
         "recording_agenda",
         "recording_summary_regenerate",
+        "recording_attachments",
     ):
         command = RuntimeCommand.from_message({"command": name, "payload": {}})
         assert command.name in ARCHIVE_COMMANDS

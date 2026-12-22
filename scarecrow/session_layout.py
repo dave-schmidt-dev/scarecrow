@@ -95,6 +95,10 @@ LIVE_TRANSCRIPT_FORMAT = StateFile("live_transcript_format.json")
 AGENDA = StateFile("agenda.json")
 AGENDA_COVERAGE = StateFile("agenda_coverage.json")
 
+# Saved recording attachments manifest; attached files live at recording root.
+ATTACHMENTS = StateFile("attachments.json")
+ATTACHMENTS_DIR_NAME = "attachments"
+
 # Prior-recording context and its derived signature cache.
 PRIOR_CONTEXT = StateFile("prior_context.json")
 PRIOR_SIGNATURE = StateFile("prior_signature.json")
@@ -148,6 +152,7 @@ ALL_STATE_FILES: tuple[StateFile, ...] = (
     LIVE_TRANSCRIPT_FORMAT,
     AGENDA,
     AGENDA_COVERAGE,
+    ATTACHMENTS,
     PRIOR_CONTEXT,
     PRIOR_SIGNATURE,
     ENRICHMENT,
@@ -298,7 +303,7 @@ def is_within_recording(recording: Path, path: Path) -> bool:
 # the state directory itself. Everything else belongs in the state directory.
 ROOT_ALLOWED = re.compile(
     r"audio[a-z0-9_]*\.(?:wav|flac)(?:\.(?:incomplete|partial|tmp))?"
-    r"|transcript\.jsonl|summary\.md|reports|exports"
+    r"|transcript\.jsonl|summary\.md|reports|exports|attachments"
     r"|\.active|\.active\.claim\.lock|\.discarded|\.resume|\.incomplete"
     r"|\.scarecrow-trash-action\.json|\.scarecrow"
 )
@@ -307,6 +312,15 @@ ROOT_ALLOWED = re.compile(
 def is_root_allowed(name: str) -> bool:
     """Return True when a hidden recording may keep this name at its root."""
     return ROOT_ALLOWED.fullmatch(name) is not None
+
+
+def attachments_dir(recording: Path) -> Path:
+    """Return the directory that holds one recording's attached files.
+
+    Attached files are recording content and stay at the recording root in
+    both layouts; only the attachments manifest follows the state directory.
+    """
+    return Path(recording) / ATTACHMENTS_DIR_NAME
 
 
 # Exact allowlist of legacy root outputs that ``--tuck-legacy`` may move into

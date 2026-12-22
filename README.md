@@ -417,6 +417,7 @@ Per-item discussion time is **approximate** (displayed as `"about N min"`, round
 
 - **Caps:** At most **40 items**, **200 characters** per item text, **64 characters** per item ID, **64 KiB** per imported or pasted Markdown input, **256 KiB** for `agenda.json`, `agenda-staged.json` and `agenda` bridge events, **4 MiB** for `agenda_coverage.json`, **5 evidence citations** per item in events, and **8 wrap-up reasons**.
 - **Files:** Before Start, a prepared agenda is saved atomically (mode `0600`) in `~/Library/Application Support/Scarecrow/agenda-staged.json` (never `UserDefaults`) and deleted once `agenda_set` acknowledges it for the new recording (if sending fails, it stays staged with a notice). During a recording that has an agenda, two owner-only (`0600`) state files are written through `scarecrow/session_layout.py` (inside `<session>/.scarecrow/` in the hidden layout, or at `<session>/` in the flat layout): `agenda.json` (the owner's revisioned items, priority flags, manual marks and `planned_end`, written only by owner commands) and `agenda_coverage.json` (model citations, line ownership, processed IDs, `horizon_elapsed`, skipped count and fired wrap-up reasons). Neither file is created when no agenda is used, and neither modifies `transcript.jsonl`, summaries or `recording_document.json` (**INV-19**).
+- **On the saved recording:** The recording page shows the agenda read-only: each item's final state, approximate time, and the transcript lines behind it. A line that was deleted or moved since is marked as no longer in the transcript and does not count toward the state. A recording made without an agenda shows nothing.
 - **Limitation:** Speech from any participant can cause a wrong `"discussed"` state, because coverage matches spoken transcript lines without knowing which speaker has authority to settle a topic. Every matched item therefore shows an expandable **evidence** disclosure with its cited transcript timestamps and lines, and any item can be **reopened** so your manual mark overrides the model.
 
 ### Local catalog references
@@ -650,7 +651,7 @@ recordings/
     prior_signature.json # derived cache used to suggest and quote this recording
 ```
 
-New recordings use the **hidden** layout when the app's start command asks for it. The current Mac app does, so quit and reopen Scarecrow after updating before new recordings use it. The recording root then holds only capture audio (`audio*.wav` / `audio*.flac`), `transcript.jsonl`, a `summary.md` copy of the selected summary, the user-output folders `reports/` and `exports/`, and a few dot markers (`.active`, `.discarded`, `.resume`, `.incomplete`, `.scarecrow-trash-action.json`). Every other file listed above keeps its old name but lives in `<recording>/.scarecrow/`:
+New recordings use the **hidden** layout when the app's start command asks for it. The current Mac app does, so quit and reopen Scarecrow after updating before new recordings use it. The recording root then holds only capture audio (`audio*.wav` / `audio*.flac`), `transcript.jsonl`, a `summary.md` copy of the selected summary, the user-output folders `reports/` and `exports/`, the `attachments/` folder, and a few dot markers (`.active`, `.discarded`, `.resume`, `.incomplete`, `.scarecrow-trash-action.json`). Every other file listed above keeps its old name but lives in `<recording>/.scarecrow/`:
 
 ```
 recordings/
@@ -661,12 +662,17 @@ recordings/
     summary.md        # copy of the selected summary version (see below)
     reports/          # user output
     exports/
+    attachments/      # files you attached; their list is .scarecrow/attachments.json
     .scarecrow/       # every other state file, same names as in the flat listing
 ```
 
 A recording is hidden exactly when it has a real `.scarecrow/` directory. A `.scarecrow.moving` directory beside it means a conversion between layouts is in progress: the recording is locked (the app lists it with no actions) until the conversion finishes.
 
 In a flat recording, `summary.md` is the initial original-source summary, created only when absent. In a hidden recording it is a replaceable copy of the selected summary version, rewritten after each selection, undo and committed human edit. The copy's ownership is recorded by SHA-256 in `.scarecrow/root_summary.json`, and a root `summary.md` the app did not write (a legacy original, or one the owner edited) is never replaced or removed. The immutable summary is the version bundle under `summary_versions/<id>/`.
+
+### Attached files
+
+Attach documents and images (slides, screenshots, PDFs, notes) to a finished recording in the Attachments section of its page. Scarecrow copies each file into `<recording>/attachments/`, so the original can move or change without affecting it, and lists it in `attachments.json`. Limits: 50 files per recording, 100 MB each, document and image types only. You can open and edit an attached file in its own app. Moving one to the Trash keeps it restorable in Finder. No model reads attachments.
 
 ### Converting existing recordings
 

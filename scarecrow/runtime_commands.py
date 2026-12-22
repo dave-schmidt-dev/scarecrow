@@ -100,6 +100,7 @@ class CommandName(StrEnum):
     LIVE_SUMMARY_SNAPSHOT = "live_summary_snapshot"
     AGENDA_SET = "agenda_set"
     AGENDA_SNAPSHOT = "agenda_snapshot"
+    RECORDING_ATTACHMENTS = "recording_attachments"
 
 
 VOICE_CLIP_COMMANDS = frozenset(
@@ -164,5 +165,6 @@ ARCHIVE_COMMANDS = frozenset(
         CommandName.PRIOR_CONTEXT,
         CommandName.RECORDING_AGENDA,
         CommandName.RECORDING_ENRICHMENT,
+        CommandName.RECORDING_ATTACHMENTS,
     }
 )
