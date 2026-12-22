@@ -37,6 +37,17 @@ from .agenda_runtime import (
 ELAPSED_TOLERANCE_SECONDS = 0.5
 MAX_EVIDENCE_PER_ITEM = 50
 MAX_EVIDENCE_TEXT_CHARS = 500
+# Room for the response envelope (command, request id, state) around the payload.
+FRAME_ENVELOPE_BYTES = 4096
+# Evidence rows per item and characters per row, tried in order until a reply fits.
+_EVIDENCE_BUDGETS = (
+    (MAX_EVIDENCE_PER_ITEM, MAX_EVIDENCE_TEXT_CHARS),
+    (MAX_EVIDENCE_PER_ITEM, 200),
+    (MAX_EVIDENCE_PER_ITEM, 80),
+    (20, 80),
+    (5, 80),
+    (0, 0),
+)
 
 
 class _CommandError(Exception):
@@ -288,6 +299,35 @@ def project_recording_agenda(
     }
 
 
+def _fit_to_frame(result: dict[str, Any]) -> dict[str, Any]:
+    """Shorten evidence until the reply fits one bridge frame.
+
+    Topics, states, times and cited counts are never dropped.
+
+    Raises:
+        _CommandError: When the topics alone exceed the frame.
+    """
+    for rows, chars in _EVIDENCE_BUDGETS:
+        items = [
+            {
+                **item,
+                "evidence": [
+                    {**row, "text": row["text"] and row["text"][:chars]}
+                    for row in item["evidence"][:rows]
+                ],
+            }
+            for item in result["items"]
+        ]
+        candidate = {**result, "items": items}
+        encoded = json.dumps(candidate, ensure_ascii=False, separators=(",", ":"))
+        if len(encoded.encode("utf-8")) + FRAME_ENVELOPE_BYTES <= MAX_FRAME_BYTES:
+            return candidate
+    raise _CommandError(
+        RuntimeErrorCode.DOCUMENT_CAPACITY,
+        "recording agenda response exceeds bridge frame capacity",
+    )
+
+
 def dispatch_recording_agenda_command(runtime, command) -> RuntimeResponse:
     """Validate and execute a read-only ``recording_agenda`` archive command.
 
@@ -316,14 +356,7 @@ def dispatch_recording_agenda_command(runtime, command) -> RuntimeResponse:
                 else None
             )
             result = project_recording_agenda(doc, coverage, projection)
-        if (
-            len(json.dumps(result, ensure_ascii=False).encode("utf-8"))
-            > MAX_FRAME_BYTES
-        ):
-            raise _CommandError(
-                RuntimeErrorCode.DOCUMENT_CAPACITY,
-                "recording agenda response exceeds bridge frame capacity",
-            )
+        result = _fit_to_frame(result)
         return RuntimeResponse(
             command.request_id,
             True,

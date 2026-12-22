@@ -25,6 +25,13 @@ public struct ScarecrowMacRecordingCatalog: Sendable {
         "phone_import.json", "iphone_events.jsonl",
     ]
 
+    /// Attached files block moving an interrupted capture to the Trash, as the runtime does, but
+    /// not recovering or reprocessing it. An unresolvable layout counts as holding some.
+    private func holdsAttachments(_ directory: URL) -> Bool {
+        guard let manifest = try? ScarecrowSessionLayout.url(.attachments, in: directory) else { return true }
+        return pathExists(manifest) || pathExists(directory.appendingPathComponent("attachments"))
+    }
+
     private struct ImportIndexEntry: Decodable {
         let audioSHA256: String
         let audioBytes: Int64
@@ -485,7 +492,7 @@ public struct ScarecrowMacRecordingCatalog: Sendable {
         } else if active, markerOwner == "local-capture", markerPhase == nil {
             processingState = hasUnsafeAudio ? .interruptedRecordingManual : .interruptedRecording
             recoveryDisposition = .nativeResume
-            interruptedCaptureMayTrash = !protectedEvidence
+            interruptedCaptureMayTrash = !protectedEvidence && !holdsAttachments(directory)
                 && isRegularFile(directory.appendingPathComponent("transcript.jsonl"))
         } else if active, markerOwner == "local-capture", markerPhase == "recorded" {
             guard let pipelineURL = try? ScarecrowSessionLayout.url(.nativePipeline, in: directory),

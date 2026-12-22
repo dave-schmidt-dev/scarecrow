@@ -47,6 +47,22 @@ final class ScarecrowRecoveryCatalogTests: XCTestCase {
         XCTAssertEqual(row.displayTitle, "CS540", "A Stop that never finished must not lose the typed Name")
     }
 
+    func testAttachedFilesBlockTrashButNotRecovery() throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let session = root.appendingPathComponent("2026-10-22_18-44-55")
+        try makeCompleteLegacySession(
+            session, marker: Data(#"{"owner":"local-capture","pid":999999999}"#.utf8))
+        let catalog = ScarecrowMacRecordingCatalog(recordingsDirectory: root)
+        XCTAssertEqual(try XCTUnwrap(catalog.load().first).enabledActions.contains(.trash), true)
+
+        try FileManager.default.createDirectory(
+            at: session.appendingPathComponent("attachments"), withIntermediateDirectories: false)
+        let row = try XCTUnwrap(catalog.load().first)
+        XCTAssertFalse(row.enabledActions.contains(.trash))
+        XCTAssertTrue(row.enabledActions.contains(.recover))
+    }
+
     func testNativeLiveMalformedIncompleteAndProtectedRowsCannotUseLegacyRecovery() throws {
         let root = try makeRoot()
         defer { try? FileManager.default.removeItem(at: root) }

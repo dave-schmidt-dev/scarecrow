@@ -544,6 +544,28 @@ def test_bad_payload_returns_invalid_command(
         runtime.shutdown()
 
 
+def test_large_agenda_shortens_evidence_to_fit_the_frame() -> None:
+    def result(rows: int, chars: int) -> dict:
+        evidence = [_ev(f"line_{i}", float(i), True, "é" * chars) for i in range(rows)]
+        item = {"id": "a", "text": "Topic", "cited_count": rows, "evidence": evidence}
+        return {
+            "present": True,
+            "coverage_available": True,
+            "items": [{**item, "id": f"a{i}"} for i in range(40)],
+        }
+
+    small = result(2, 20)
+    assert recording_agenda_mod._fit_to_frame(small) == small
+
+    fitted = recording_agenda_mod._fit_to_frame(result(50, 500))
+    size = len(
+        json.dumps(fitted, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    )
+    assert size <= recording_agenda_mod.MAX_FRAME_BYTES - 4096
+    assert [item["cited_count"] for item in fitted["items"]] == [50] * 40
+    assert all(item["evidence"] for item in fitted["items"])
+
+
 def test_missing_address_frame_budget_and_unexpected_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

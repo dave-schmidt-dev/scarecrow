@@ -218,9 +218,9 @@
             "exchanges": [
               {
                 "reply": {
-                  "decoded_sha256": "19853d94208d0a339ff51018ff69c3e96cc9fb2c9370893e7682f2b8be9f5a07",
-                  "encoded_bytes": 808,
-                  "encoded_sha256": "1144207ba1150e25b6179587a212f7e512d7097eac30c93d60185b146340e3c2"
+                  "decoded_sha256": "536165d569e8e4f3bd4dcd7788af075aa8fa651050fd30f4f5ec79f63c9ef1cc",
+                  "encoded_bytes": 857,
+                  "encoded_sha256": "16351a947c8d81549e6d783f493250fdca45365f09cf41e275e1d1b5f7749a75"
                 },
                 "request": {
                   "decoded_sha256": "9b62db015460b7f7c4d8d0ac0fa5ba3e2cc1a4883006b6c0e710fd714ec232e0",
@@ -470,6 +470,8 @@
             "phone_import_status",
             "phone_result_snapshot",
             "prior_context",
+            "recording_agenda",
+            "recording_attachments",
             "recording_document",
             "recording_edit",
             "recording_enrichment",
@@ -767,6 +769,14 @@
             [
               "PRIOR_CONTEXT",
               "prior_context"
+            ],
+            [
+              "RECORDING_AGENDA",
+              "recording_agenda"
+            ],
+            [
+              "RECORDING_ATTACHMENTS",
+              "recording_attachments"
             ],
             [
               "RECORDING_DOCUMENT",

@@ -93,9 +93,15 @@ struct ScarecrowRecordingDetailView: View {
             if row.processingState == .complete {
                 ScarecrowSavedAgendaSection(address: row.canonicalDirectoryName, bridge: bridge) { id in
                     if !detail.isSideBySide { detail.selectedTab = "Transcript" }
-                    richTranscriptAnchor = id
-                    readingAnchor?.wrappedValue = id
+                    // A line split between speakers is shown under its parent's id.
+                    let line = ScarecrowSpeakerTurn.splitParentID(of: id) ?? id
+                    richTranscriptAnchor = line
+                    readingAnchor?.wrappedValue = line
                 }
+            }
+            if row.processingState == .complete, let audioLibraryRoot {
+                ScarecrowRecordingAttachmentsContainer(
+                    address: row.canonicalDirectoryName, bridge: bridge, libraryRoot: audioLibraryRoot)
             }
         }
     }
