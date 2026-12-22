@@ -226,7 +226,7 @@ public enum ScarecrowBridgeFrameParser {
         "phone_import_reconcile",
         "recording_trash_prepare", "recording_trash_status", "recording_trash_move",
         "recording_trash_result", "recording_trash_reconcile",
-        "recording_read",
+        "recording_read", "recording_agenda",
         "recording_edit",
         "recording_undo",
         "recording_search",

@@ -26,10 +26,11 @@ struct ScarecrowRecordingLinksContainer: View {
     }
 
     var body: some View {
-        ScarecrowRecordingLinksView(model: model)
-            .task(id: requestContext) {
-                model.contextChanged(isSupported: supported)
-                if supported { await model.load() }
-            }
+        ScarecrowLoadingSection(context: requestContext) {
+            model.contextChanged(isSupported: supported)
+            if supported { await model.load() }
+        } content: {
+            ScarecrowRecordingLinksView(model: model)
+        }
     }
 }

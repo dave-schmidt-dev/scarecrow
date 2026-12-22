@@ -13,6 +13,8 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 - Each recording and file import now keeps the transcription model chosen when it started. Live transcription, recovery after a failure, gap fill and import resume all use that model. A recording without a record is treated as Parakeet 1.1B.
 - A failed or mismatched Cohere reply is never retried with Parakeet. Capture continues, the missed audio is recovered after Stop with the same model, and selecting Cohere is refused with a named recovery step (update the speech worker or install the model files) when it cannot run. If a Cohere load fails although the files looked installed, Settings shows the failure code and the install command and does not change your selection. While recording, Active names the recording's model and your saved choice is labelled Next recording.
 
+- A saved recording's page shows its agenda, read-only: each item's final state, approximate time and the transcript lines behind it. Click a line to find it in the transcript. Lines deleted since are marked and no longer count.
+
 ### Changed
 
 - The microphone audio kept from before echo cancellation is now compressed to verified lossless FLAC after processing, like the main audio. It takes about 70% less space, and speaker names and playback stay the same.
@@ -26,6 +28,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 - The organization role in Participants shows its full value at narrow window widths.
 - Recordings open and play when the recordings folder is created after Scarecrow starts.
 - The Mic and System gain menus on the Capture page open from anywhere on their label. They opened only from a small stray chevron drawn over the first letter, which is gone.
+- A saved recording's page shows its connected recordings. The section never started loading, so confirmed links did not appear.
 - Adding people to Participants during a recording no longer repeats live-summary points that were already shown (in Key points, Action items or Open questions). The Participants list and the recording name are no longer summarized as notes, and a real note that repeats a shown point is not shown twice.
 - `scripts/setup.py` replaces a `vendor/speech-stack` link whose checkout has moved, instead of keeping the dead link (which stopped the recorder with "No module named 'speech_stack'").
 - Record no longer waits for a Transcription model save that is still writing, and a damaged or deeply nested preference file keeps your last good choice.

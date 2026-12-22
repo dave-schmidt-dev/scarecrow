@@ -83,6 +83,23 @@ struct ScarecrowRecordingDetailView: View {
         }
     }
 
+    /// Sections that load on their own and take no space while they have nothing to show.
+    private func contextSections(_ row: ScarecrowMacRecordingRow, bridge: ScarecrowBridgeClient) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if priorContextCapabilities.contains(ScarecrowBridgePriorContextService.capability) {
+                ScarecrowRecordingLinksContainer(
+                    address: row.canonicalDirectoryName, bridge: bridge, isSupported: true)
+            }
+            if row.processingState == .complete {
+                ScarecrowSavedAgendaSection(address: row.canonicalDirectoryName, bridge: bridge) { id in
+                    if !detail.isSideBySide { detail.selectedTab = "Transcript" }
+                    richTranscriptAnchor = id
+                    readingAnchor?.wrappedValue = id
+                }
+            }
+        }
+    }
+
     private var content: some View {
         VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.m) {
             ViewThatFits(in: .horizontal) {
@@ -110,11 +127,8 @@ struct ScarecrowRecordingDetailView: View {
                         row: row, playback: audioPlayback, libraryRoot: audioLibraryRoot,
                         selection: $selectedAudioChannel)
                 }
-                if priorContextCapabilities.contains(ScarecrowBridgePriorContextService.capability),
-                   let bridge = participantBridge as? ScarecrowBridgeClient {
-                    ScarecrowRecordingLinksContainer(
-                        address: row.canonicalDirectoryName, bridge: bridge, isSupported: true)
-                        .id(row.canonicalDirectoryName)
+                if let bridge = participantBridge as? ScarecrowBridgeClient {
+                    contextSections(row, bridge: bridge).id(row.canonicalDirectoryName)
                 }
                 if row.processingState != .complete {
                     Text(Self.recoveryContext(for: row))
