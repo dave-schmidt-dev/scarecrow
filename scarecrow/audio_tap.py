@@ -114,6 +114,11 @@ class MicTapHandle:
     # sounddevice. Defaulted for older direct/test constructions; factory-
     # created handles always carry the rate passed to set_device_sample_rate.
     sample_rate: float = 48000.0
+    # Stopped stream of the previous owner, carried across a transfer. Closing
+    # the only stream open on the aggregate leaves it delivering digital silence
+    # on every channel for good, although later streams still call back
+    # (measured 2026-12-21), so it stays open until the next owner has its own.
+    held_stream: object | None = None
 
 
 def existing_tap_binding(handle: MicTapHandle):
@@ -121,6 +126,22 @@ def existing_tap_binding(handle: MicTapHandle):
     from scarecrow.tap_routing_binding import ExistingTapBinding
 
     return ExistingTapBinding.from_handle(handle)
+
+
+def release_held_stream(handle: MicTapHandle) -> None:
+    """Close the previous owner's stopped stream, if the handle carries one.
+
+    Never raises: a stopped stream that will not close must not block a working
+    replacement or the aggregate's destruction. It is closed at most once.
+    """
+    held = getattr(handle, "held_stream", None)
+    if held is None:
+        return
+    handle.held_stream = None
+    try:
+        held.close()
+    except Exception:
+        log.exception("Transferred AEC stream did not close")
 
 
 def _find_device_by_uid(uid: str) -> int | None:
@@ -372,6 +393,7 @@ def destroy_mic_tap_aggregate(handle: MicTapHandle) -> None:
 
     from scarecrow._coreaudio import destroy_aggregate_device
 
+    release_held_stream(handle)
     # Destroy aggregate first, then tap.
     if not destroy_aggregate_device(handle.aggregate_id):
         raise RuntimeError(

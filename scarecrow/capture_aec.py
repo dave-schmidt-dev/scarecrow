@@ -7,6 +7,7 @@ import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from scarecrow.audio_tap import release_held_stream
 from scarecrow.capture_devices import DeviceRebuildTransaction
 
 log = logging.getLogger(__name__)
@@ -97,6 +98,7 @@ def prepare_aec_replacement(
         # The handle has already left the old object.  Give the old adapter a
         # chance to close any remaining stream state before the failed handoff
         # is reported; never leave a detached aggregate owner behind.
+        release_held_stream(handle)
         with contextlib.suppress(Exception):
             old_aec.stop()
         raise

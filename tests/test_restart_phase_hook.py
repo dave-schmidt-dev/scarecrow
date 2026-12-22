@@ -14,7 +14,7 @@ from scarecrow.config import Config
 # mock_sd/mock_sf keep SystemAudioCapture off real hardware and off disk.
 from tests._aec_capture_support import aec_env  # noqa: F401
 
-PHASES = ["pre_close", "closed", "opened", "started"]
+PHASES = ["pre_close", "opened", "closed", "started"]
 
 
 # ---------------------------------------------------------------------------
@@ -36,11 +36,10 @@ def test_aec_hook_fires_all_four_phases_in_order(aec_env) -> None:
 
 
 def test_aec_hook_boundaries_match_actual_stream_state(aec_env) -> None:
-    """The phases must bracket the real close/open, not merely bookend the
-    call. ``closed``/``opened`` are the ones the diagnostic depends on: the
-    unclaimed-tap window is measured between them, so if either fired on the
-    wrong side of the actual PortAudio work every timing collected in a
-    hardware session would be attributed to the wrong phase.
+    """The phases must bracket the real open/close, not merely bookend the call.
+
+    ``opened`` fires while the old stream is stopped but still open, because an
+    aggregate whose last stream closes delivers only silence afterwards.
     """
     from scarecrow.aec_capture import EchoCancelledCapture
 
@@ -50,16 +49,15 @@ def test_aec_hook_boundaries_match_actual_stream_state(aec_env) -> None:
     state: dict[str, object] = {}
 
     def record(phase: str) -> None:
-        state[phase] = cap._stream
+        state[phase] = (cap._stream, old_stream.started, old_stream.closed)
 
     cap.restart_stream(on_phase=record)
 
-    assert state["pre_close"] is old_stream, "old stream already gone at pre_close"
-    assert old_stream.closed is True
-    # Between these two the tap is unclaimed — nothing is assigned to _stream.
-    assert state["closed"] is None, "close() had not happened by the closed phase"
-    assert state["opened"] is None, "new stream was assigned before the opened phase"
-    assert state["started"] is cap._stream
+    assert state["pre_close"] == (old_stream, True, False)
+    assert state["opened"] == (old_stream, False, False)
+    assert state["closed"] == (old_stream, False, True)
+    assert state["started"] == (cap._stream, False, True)
+    assert cap._stream is not old_stream
     assert cap._stream.started is True
     cap.stop()
 

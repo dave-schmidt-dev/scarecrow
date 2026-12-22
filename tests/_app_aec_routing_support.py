@@ -70,30 +70,30 @@ def _native_aec_open_failures(*, all_opens=False):
 
 
 def _native_aec_handoff_failure():
-    """A failed hardware restart leaves a stream whose real close reports error."""
+    """A failed hardware restart leaves a stream whose stop reports an error."""
     from unittest.mock import patch
 
     import sounddevice as sd
 
     original = sd.InputStream
     streams = []
-    failure = OSError("synthetic handoff close failure")
+    failure = OSError("synthetic handoff stop failure")
 
     def open_stream(**kwargs):
         stream = original(**kwargs)
         if kwargs["dtype"] == "float32":
             streams.append(stream)
-            close = stream.close
+            stop = stream.stop
 
             def fail_start():
                 raise OSError("synthetic restarted stream start failure")
 
-            def fail_close():
-                close()
+            def fail_stop():
+                stop()
                 raise failure
 
             stream.start = fail_start
-            stream.close = fail_close
+            stream.stop = fail_stop
         return stream
 
     return patch("sounddevice.InputStream", side_effect=open_stream), streams, failure

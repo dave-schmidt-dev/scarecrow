@@ -125,7 +125,7 @@ class CallbackMonitor:
         with contextlib.suppress(Exception):
             del self.aec.__dict__["_callback_inner"]
 
-    def _wrapper(self, indata: np.ndarray, status: object) -> None:
+    def _wrapper(self, indata: np.ndarray, status: object, **kwargs: object) -> None:
         try:
             now = time.monotonic()
             with self.lock:
@@ -146,7 +146,7 @@ class CallbackMonitor:
                         peak = float(np.max(np.abs(indata[:, ch:])))
                         self.system_peak = max(self.system_peak, peak)
         finally:
-            self.orig_cb(indata, status)
+            self.orig_cb(indata, status, **kwargs)
 
 
 def check_mic_running(

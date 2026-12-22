@@ -11,6 +11,7 @@ from scarecrow.aec_recovery import (
     AECRecoveryDecision,
     AECRecoveryOutcome,
 )
+from scarecrow.audio_tap import release_held_stream
 from scarecrow.capture_aec import AECReplacementTransaction, prepare_aec_replacement
 from scarecrow.capture_lifecycle import OperationKind, OperationToken
 from scarecrow.capture_resources import ResourceState
@@ -435,6 +436,9 @@ class AecRecoveryMixin:
             with self._lock:
                 self._aec_capture = old_aec
         self._retain_terminal_failure(error)
+        if handle is not None:
+            # No later owner will start on this aggregate.
+            release_held_stream(handle)
         for label, resource in (
             ("transferred-handle", handle),
             ("old-aec", old_aec),

@@ -187,6 +187,8 @@ def test_destroy_mic_tap_aggregate_destroys_aggregate_then_tap() -> None:
     coreaudio.AudioHardwareDestroyProcessTap.return_value = 0
     destroy = MagicMock(return_value=True)
     order = []
+    held = handle.held_stream = MagicMock()
+    held.close.side_effect = lambda: order.append("held stream")
     destroy.side_effect = lambda _id: order.append("aggregate") or True
     coreaudio.AudioHardwareDestroyProcessTap.side_effect = lambda _id: (
         order.append("tap") or 0
@@ -198,7 +200,8 @@ def test_destroy_mic_tap_aggregate_destroys_aggregate_then_tap() -> None:
     ):
         assert scarecrow.audio_tap.destroy_mic_tap_aggregate(handle) is None
         assert scarecrow.audio_tap._active_mic_tap_handle is None
-    assert order == ["aggregate", "tap"]
+    assert order == ["held stream", "aggregate", "tap"]
+    assert handle.held_stream is None
     destroy.assert_called_once_with(99)
     coreaudio.AudioHardwareDestroyProcessTap.assert_called_once_with(42)
 

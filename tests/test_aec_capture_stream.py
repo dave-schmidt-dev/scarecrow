@@ -185,6 +185,137 @@ def test_restart_stream_start_failure_leaves_stream_assigned_for_cleanup(
 
 
 # ---------------------------------------------------------------------------
+# The aggregate must always have an open stream across a restart or a transfer:
+# once its last stream closes it delivers only silence (hardware, 2026-12-21).
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture()
+def open_streams(aec_env):
+    """Track open streams; ``lows`` records the count left by each close."""
+    live: list[FakeInputStream] = []
+    lows: list[int] = []
+
+    class Tracked(FakeInputStream):
+        def __init__(self, **kwargs) -> None:
+            super().__init__(**kwargs)
+            live.append(self)
+
+        def close(self) -> None:
+            super().close()
+            live.remove(self)
+            lows.append(len(live))
+
+    aec_env["fake_sd"].InputStream.side_effect = lambda **kwargs: Tracked(**kwargs)
+    return live, lows
+
+
+def test_restart_stream_never_leaves_the_aggregate_without_a_stream(
+    aec_env, open_streams
+) -> None:
+    live, lows = open_streams
+    cap = EchoCancelledCapture(cfg=Config(SAMPLE_RATE=16000))
+    cap.start()
+
+    for _ in range(3):
+        cap.restart_stream()
+
+    assert lows == [1, 1, 1]
+    assert live == [cap._stream]
+    cap.stop()
+    assert live == []
+
+
+def test_restart_open_failure_keeps_the_old_stream_for_the_rebuild(
+    aec_env, open_streams
+) -> None:
+    live, lows = open_streams
+    cap = EchoCancelledCapture(cfg=Config(SAMPLE_RATE=16000))
+    cap.start()
+    old = cap._stream
+    aec_env["fake_sd"].InputStream.side_effect = RuntimeError("device busy")
+
+    with pytest.raises(RuntimeError, match="device busy"):
+        cap.restart_stream()
+
+    assert cap._stream is old
+    assert live == [old]
+    assert lows == []
+    cap.stop()
+
+
+def test_transferred_aggregate_always_has_an_open_stream(aec_env, open_streams) -> None:
+    live, lows = open_streams
+    old = EchoCancelledCapture(cfg=Config(SAMPLE_RATE=16000))
+    old.start()
+    old_stream = old._stream
+
+    handle = old.detach_mic_tap_handle()
+
+    assert handle is aec_env["handle"]
+    assert live == [old_stream]
+    assert old_stream.started is False
+    fresh = EchoCancelledCapture(cfg=Config(SAMPLE_RATE=16000), mic_tap_handle=handle)
+    fresh.start()
+    assert handle.held_stream is None
+    assert live == [fresh._stream]
+    assert lows == [1]
+    assert aec_env["destroyed"] == []
+    fresh.stop()
+    assert live == []
+
+
+def test_failed_transfer_closes_the_stream_and_the_aggregate(
+    aec_env, open_streams
+) -> None:
+    from scarecrow.aec_capture.components import AECTerminalError
+
+    live, _lows = open_streams
+    cap = EchoCancelledCapture(cfg=Config(SAMPLE_RATE=16000))
+    cap.start()
+    cap._callback_errors.append("synthetic callback failure")
+
+    with pytest.raises(AECTerminalError):
+        cap.detach_mic_tap_handle()
+
+    assert live == []
+    assert aec_env["destroyed"] == [aec_env["handle"]]
+
+
+def test_held_stream_that_will_not_close_is_tried_once_and_does_not_raise() -> None:
+    from scarecrow.audio_tap import release_held_stream
+    from tests._aec_capture_support import _fake_handle
+
+    calls = []
+
+    class Stuck:
+        def close(self) -> None:
+            calls.append(True)
+            raise OSError("synthetic close failure")
+
+    handle = _fake_handle()
+    handle.held_stream = Stuck()
+
+    release_held_stream(handle)
+    release_held_stream(handle)
+
+    assert calls == [True]
+
+
+def test_held_stream_is_released_once() -> None:
+    from scarecrow.audio_tap import release_held_stream
+    from tests._aec_capture_support import _fake_handle
+
+    handle = _fake_handle()
+    held = handle.held_stream = FakeInputStream()
+
+    release_held_stream(handle)
+    release_held_stream(handle)
+
+    assert held.close_count == 1
+
+
+# ---------------------------------------------------------------------------
 # 10ms-frame guard + far-before-near ordering
 # ---------------------------------------------------------------------------
 

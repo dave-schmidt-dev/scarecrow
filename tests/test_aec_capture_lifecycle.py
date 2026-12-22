@@ -267,7 +267,9 @@ def test_concurrent_terminal_calls_have_one_owned_hardware_effect(
     cap.start()
     stream, handle = cap._stream, cap._handle
     entered, release = threading.Event(), threading.Event()
-    close = stream.close
+    # A transfer only stops the stream; its next owner closes it.
+    effect = "close" if first == "stop" else "stop"
+    close = getattr(stream, effect)
     closes, results, errors = [], [], []
 
     def delayed_close():
@@ -276,7 +278,7 @@ def test_concurrent_terminal_calls_have_one_owned_hardware_effect(
         assert release.wait(timeout=2.0)
         close()
 
-    stream.close = delayed_close
+    setattr(stream, effect, delayed_close)
 
     def terminate():
         try:
@@ -301,11 +303,13 @@ def test_concurrent_terminal_calls_have_one_owned_hardware_effect(
         release.set()
         worker.join(timeout=1.0)
     assert not worker.is_alive() and not errors and len(results) == 1
-    assert stream.closed and closes == [worker]
+    assert closes == [worker]
     if first == "stop":
+        assert stream.closed
         assert results[0].ok and aec_env["destroyed"] == [handle]
     else:
         assert results[0] is handle and aec_env["destroyed"] == []
+        assert handle.held_stream is stream and not stream.closed
     assert cap.stop().ok and closes == [worker]
 
 
@@ -389,7 +393,7 @@ def test_failed_restart_close_cannot_readmit_or_clear_terminal_failure(aec_env):
             cap.restart_stream()
         assert replay.value.outcome is failure.value.outcome
         assert cap._terminal_outcome is failure.value.outcome
-        assert closes == [True] and aec_env["fake_sd"].InputStream.call_count == 1
+        assert closes == [True] and aec_env["fake_sd"].InputStream.call_count == 2
         assert cap._stream is stream and cap._handle is handle and cap._apm is apm
         assert cap._processing_thread is worker and worker.is_alive()
         assert not cap._callback_admission and aec_env["destroyed"] == []

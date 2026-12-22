@@ -19,7 +19,11 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from scarecrow import config
-from scarecrow.audio_tap import create_mic_tap_aggregate, destroy_mic_tap_aggregate
+from scarecrow.audio_tap import (
+    create_mic_tap_aggregate,
+    destroy_mic_tap_aggregate,
+    release_held_stream,
+)
 from scarecrow.audio_tap_allocation import PartialTapAllocationError
 from scarecrow.audio_util import ChunkBuffer, ResidualEchoReference
 from scarecrow.config import Config
@@ -280,6 +284,7 @@ class EchoCancelledCapture(
                     callback=self._callback,
                 )
                 self._stream = stream
+                release_held_stream(handle)
                 with self._callback_condition:
                     if self._terminal_requested:
                         raise RuntimeError("AEC startup superseded by termination")
@@ -361,6 +366,7 @@ class EchoCancelledCapture(
                     residuals=residuals,
                     deadline=deadline,
                 )
+            hold = False
             stream_closed = self._stream is None and outcome.opens_terminated
             handle = self._handle
             if handle is None:
@@ -378,13 +384,30 @@ class EchoCancelledCapture(
                 stream = self._stream
                 if stream is not None:
                     stream_errors = []
-                    for action in (stream.stop, stream.close):
+                    try:
+                        stream.stop()
+                    except Exception as exc:
+                        stream_errors.append(f"stream close: {exc}")
+                    late = outcome.deadline_exceeded or time.monotonic() > deadline
+                    # A transferred aggregate must keep one stream open, so the
+                    # next owner closes this one (MicTapHandle.held_stream). A
+                    # transfer that is going to fail closes everything here.
+                    hold = (
+                        transfer
+                        and handle is not None
+                        and outcome.corpus_terminated
+                        and not (errors or stream_errors or late)
+                    )
+                    transfer = hold
+                    if not hold:
                         try:
-                            action()
+                            stream.close()
                         except Exception as exc:
                             stream_errors.append(f"stream close: {exc}")
                     errors.extend(stream_errors)
                     if not stream_errors:
+                        if hold:
+                            handle.held_stream = stream
                         self._stream = None
                         stream_closed = True
                 if stream_closed and outcome.corpus_terminated and handle is not None:
@@ -402,8 +425,9 @@ class EchoCancelledCapture(
                 outcome,
                 stream_closed=stream_closed,
                 aggregate_released=released,
+                # A completed hand-over stands; its deadline was checked above.
                 deadline_exceeded=outcome.deadline_exceeded
-                or time.monotonic() > deadline,
+                or (not hold and time.monotonic() > deadline),
                 errors=tuple(errors),
                 startup_error=str(partial_error.setup_error)
                 if partial_error is not None
@@ -421,7 +445,11 @@ class EchoCancelledCapture(
     def detach_mic_tap_handle(
         self, *, deadline: float | None = None
     ) -> MicTapHandle | None:
-        """Transfer the exact aggregate only after proven source termination."""
+        """Transfer the exact aggregate only after proven source termination.
+
+        The handle carries this capture's stopped stream; whoever starts on or
+        destroys the aggregate closes it.
+        """
         _, handle = self._terminate_source(deadline=deadline, transfer=True)
         return handle
 
@@ -507,12 +535,14 @@ class EchoCancelledCapture(
         Deliberately does NOT rebuild the mic+tap CoreAudio aggregate. A
         rebuild can force a PortAudio reinitialization while other streams are
         open, so this lightweight path stays on the existing aggregate and
-        only cycles its AEC input stream. The app accounts for the resulting
-        far-audio gap before tier-2 rebuilds; this tier-1 path is intentionally
-        kept small and does not create another tap.
+        only cycles its AEC input stream. The new stream is opened before the
+        old one is closed, because an aggregate whose last stream closes
+        delivers only silence afterwards (``MicTapHandle.held_stream``). The app
+        accounts for the resulting far-audio gap before tier-2 rebuilds; this
+        tier-1 path is intentionally kept small and does not create another tap.
 
         ``on_phase``, if given, is called with a phase name at each boundary
-        of the cycle -- ``"pre_close"``, ``"closed"``, ``"opened"``,
+        of the cycle -- ``"pre_close"``, ``"opened"``, ``"closed"``,
         ``"started"`` -- so the app watchdog can correlate the stream cycle
         with raw-mic callback freshness. Diagnostic only: exceptions from the
         hook are suppressed, and the restart proceeds identically whether or
@@ -554,27 +584,31 @@ class EchoCancelledCapture(
             self._terminal_outcome = outcome
             raise AECTerminalError(outcome)
         with self._open_admission():
-            if self._stream is not None:
-                stream = self._stream
-                errors = []
-                for action in (stream.stop, stream.close):
-                    try:
-                        action()
-                    except Exception as exc:
-                        errors.append(f"restart stream close: {exc}")
-                if errors or time.monotonic() > deadline:
-                    outcome = AECTerminalOutcome(
-                        True,
-                        False,
-                        False,
-                        errors=tuple(errors),
-                        deadline_exceeded=time.monotonic() > deadline,
-                    )
-                    self._terminal_outcome = outcome
-                    raise AECTerminalError(outcome)
-                self._stream = None
-            _phase("closed")
+            old = self._stream
 
+            def _fail(*errors: str) -> AECTerminalError:
+                outcome = AECTerminalOutcome(
+                    True,
+                    False,
+                    False,
+                    errors=errors,
+                    deadline_exceeded=time.monotonic() > deadline,
+                )
+                self._terminal_outcome = outcome
+                return AECTerminalError(outcome)
+
+            if old is not None:
+                try:
+                    old.stop()
+                except Exception as exc:
+                    raise _fail(f"restart stream close: {exc}") from exc
+                if time.monotonic() > deadline:
+                    raise _fail()
+            with self._callback_condition:
+                if self._terminal_requested:
+                    raise RuntimeError("AEC reopen superseded by termination")
+            # If this raises, the stopped old stream stays assigned, so the
+            # tier-2 rebuild still finds it and can hold the aggregate open.
             stream = sd.InputStream(
                 device=self._handle.device_index,
                 samplerate=self._handle.sample_rate,
@@ -583,12 +617,22 @@ class EchoCancelledCapture(
                 callback=self._callback,
             )
             _phase("opened")
+            if old is not None:
+                try:
+                    old.close()
+                except Exception as exc:
+                    # The old stream stays owned as unproven; drop the unused one.
+                    errors = [f"restart stream close: {exc}"]
+                    try:
+                        stream.close()
+                    except Exception as unused_exc:
+                        self._handle.held_stream = stream
+                        errors.append(f"replacement stream close: {unused_exc}")
+                    raise _fail(*errors) from exc
+            _phase("closed")
             # Assign BEFORE start(): if start() raises, self._stream must still
             # reference the constructed (if unstarted) stream so a subsequent
-            # stop() -- e.g. the tier-2 rebuild's old_aec.stop() teardown, when
-            # this raise sends the caller down that fallback path -- actually
-            # closes it instead of leaking the PortAudio handle in an orphaned
-            # local variable.
+            # stop() closes it instead of leaking the PortAudio handle.
             self._stream = stream
             self._first_callback_received = False
             self._first_callback_monotonic_ns = None
