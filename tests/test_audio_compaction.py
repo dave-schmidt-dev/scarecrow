@@ -248,19 +248,51 @@ def test_unregistered_asset_is_skipped(tmp_path):
     assert not (session / "audio.wav").exists()
 
 
-def test_support_asset_is_never_compacted(tmp_path):
-    """aec_near_input assets are outside the raw compaction namespace."""
+@pytest.mark.parametrize("hidden", [False, True])
+def test_support_asset_is_compacted_beside_its_wav(tmp_path, hidden):
+    """Support audio becomes a verified FLAC in the directory that held its WAV."""
     session = _make_session(tmp_path)
-    sf.write(
-        session / "aec_near_input.wav",
-        np.zeros((50, 1), np.int16),
-        16000,
-        subtype="PCM_16",
-    )
+    support = "aec_near_input"
+    home = session
+    if hidden:
+        home = session / ".scarecrow"
+        home.mkdir()
+        (session / "archive_spans.json").rename(home / "archive_spans.json")
+    samples = np.arange(50, dtype=np.int16).reshape(-1, 1)
+    sf.write(home / f"{support}.wav", samples, 16000, subtype="PCM_16")
+    (home / f"{support}.provenance.jsonl").write_text("ledger\n")
+    registry = home / "archive_spans.json"
+    document = json.loads(registry.read_text())
+    row = copy.deepcopy(document["assets"][0])
+    row.update(audio_asset_id=support, written_frames=50)
+    document["assets"].append(row)
+    before = json.dumps(document)
+    with pytest.MonkeyPatch.context() as patch:
+        # The registry validator's own support rules are covered elsewhere.
+        patch.setattr(ac, "_load_registry", lambda _session: document)
+        result = compact_recording(session)
+    assert result.compacted == (support, "audio")
+    assert not result.problems
+    assert not (home / f"{support}.wav").exists()
+    decoded = sf.read(home / f"{support}.flac", dtype="int16", always_2d=True)[0]
+    assert np.array_equal(decoded, samples)
+    if hidden:
+        assert not (session / f"{support}.flac").exists()
+    assert (home / f"{support}.provenance.jsonl").read_text() == "ledger\n"
+    record = json.loads((home / "audio_compaction.json").read_text())
+    assert set(record["assets"]) == {"audio", support}
+    assert json.dumps(document) == before
+
+
+def test_unregistered_support_asset_keeps_its_wav(tmp_path):
+    """Support audio the registry does not list is left alone."""
+    session = _make_session(tmp_path)
+    wav = session / "aec_near_input.wav"
+    sf.write(wav, np.zeros((50, 1), np.int16), 16000, subtype="PCM_16")
     result = compact_recording(session)
     assert result.compacted == ("audio",)
-    assert "aec_near_input" not in result.skipped
-    assert (session / "aec_near_input.wav").exists()
+    assert result.skipped == {"aec_near_input": "asset not complete in registry"}
+    assert wav.exists()
 
 
 def test_unsupported_subtype_is_skipped(tmp_path):

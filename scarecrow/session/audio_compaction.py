@@ -21,6 +21,7 @@ import soundfile as sf
 from scarecrow.atomic_io import fsync_directory, full_fsync, rename_noreplace
 from scarecrow.recording_document import RecordingDocumentError
 from scarecrow.recording_document_io import _identity, _read_file_safe
+from scarecrow.session.archive_asset_files import SUPPORT_ASSET_RE
 from scarecrow.session.archive_spans import (
     ASSET_RE,
     ArchiveSpanError,
@@ -34,6 +35,7 @@ from scarecrow.session_layout import (
     AUDIO_COMPACTION_DIR,
     NATIVE_DECISIONS,
     LayoutInTransitionError,
+    audio_asset_dir,
     recording_entries,
     state_dir,
 )
@@ -120,22 +122,32 @@ def _regular_file(path: Path) -> str | None:
 
 
 def _capture_file(session, asset: str, suffix: str) -> Path:
-    """Capture audio is recording content and stays in the recording root."""
-    return Path(session) / (asset + suffix)  # layout-ok: root: capture audio
+    """Path of one audio asset: capture audio in the root, support audio as state."""
+    return audio_asset_dir(Path(session), asset) / (asset + suffix)
 
 
 def _candidate_assets(session):
-    """Raw asset stems present in the session directory (WAV or FLAC file)."""
-    try:
-        names = os.listdir(session)
-    except OSError:
-        return []
-    stems = {
-        name[: -len(suffix)]
-        for name in names
-        for suffix in (".wav", ".flac")
-        if name.endswith(suffix) and ASSET_RE.fullmatch(name[: -len(suffix)])
-    }
+    """Capture and support asset stems present as a WAV or FLAC file.
+
+    Support audio (``aec_near_input*``, the microphone before echo cancellation)
+    lives in the state directory. It is left out while a layout migration is in
+    progress, which the eligibility check then refuses.
+    """
+    homes = [(session, ASSET_RE)]
+    with contextlib.suppress(LayoutInTransitionError):
+        homes.append((state_dir(session), SUPPORT_ASSET_RE))
+    stems = set()
+    for home, pattern in homes:
+        try:
+            names = os.listdir(home)
+        except OSError:
+            continue
+        stems.update(
+            name[: -len(suffix)]
+            for name in names
+            for suffix in (".wav", ".flac")
+            if name.endswith(suffix) and pattern.fullmatch(name[: -len(suffix)])
+        )
     return sorted(stems)
 
 
@@ -297,9 +309,10 @@ def _write_record(session, work, record):
 
 
 def _place_flac(session: Path, work: Path, asset: str) -> None:
-    """Rename the verified work FLAC into the session directory, exclusively."""
-    rename_noreplace(work / (asset + ".flac"), _capture_file(session, asset, ".flac"))
-    fsync_directory(session)
+    """Rename the verified work FLAC beside its original WAV, exclusively."""
+    flac = _capture_file(session, asset, ".flac")
+    rename_noreplace(work / (asset + ".flac"), flac)
+    fsync_directory(flac.parent)
 
 
 def _same_file(path: Path, descriptor, *, fields: int = 5) -> bool:
@@ -320,7 +333,7 @@ def _unlink_wav(session: Path, asset: str, descriptor) -> None:
     if not _same_file(wav, descriptor):
         raise OSError("wav changed before deletion")
     os.unlink(wav)
-    fsync_directory(session)
+    fsync_directory(wav.parent)
 
 
 def _remove_work_directory(work):
@@ -408,7 +421,7 @@ def _process_asset(session, work, asset, registry, record, check, status, no_reg
             status(f"Verifying {asset}")
         try:
             # The interrupted attempt may not have made the FLAC's entry durable.
-            fsync_directory(session)
+            fsync_directory(flac.parent)
             _unlink_wav(session, asset, wav_descriptor)
         except OSError as exc:
             return "problem", f"wav unlink failed: {exc}"

@@ -13,6 +13,10 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 - Each recording and file import now keeps the transcription model chosen when it started. Live transcription, recovery after a failure, gap fill and import resume all use that model. A recording without a record is treated as Parakeet 1.1B.
 - A failed or mismatched Cohere reply is never retried with Parakeet. Capture continues, the missed audio is recovered after Stop with the same model, and selecting Cohere is refused with a named recovery step (update the speech worker or install the model files) when it cannot run. If a Cohere load fails although the files looked installed, Settings shows the failure code and the install command and does not change your selection. While recording, Active names the recording's model and your saved choice is labelled Next recording.
 
+### Changed
+
+- The microphone audio kept from before echo cancellation is now compressed to verified lossless FLAC after processing, like the main audio. It takes about 70% less space, and speaker names and playback stay the same.
+
 ### Fixed
 
 - The microphone keeps recording after Scarecrow restarts a stalled echo-cancelled stream. It delivered silence for the rest of the recording, with no warning.
