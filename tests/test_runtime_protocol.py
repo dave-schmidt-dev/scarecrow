@@ -204,6 +204,7 @@ def test_canonical_voice_and_snapshot_commands_are_archive_operations():
         "recording_snapshot",
         "recording_summary_select",
         "prior_context",
+        "recording_agenda",
         "recording_summary_regenerate",
     ):
         command = RuntimeCommand.from_message({"command": name, "payload": {}})

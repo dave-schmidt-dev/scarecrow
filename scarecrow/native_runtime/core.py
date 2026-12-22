@@ -95,6 +95,7 @@ _READ_ONLY_COMMANDS = frozenset(
         CommandName.IMPORT_AUDIO_STATUS,
         CommandName.PHONE_IMPORT_STATUS,
         CommandName.PHONE_RESULT_SNAPSHOT,
+        CommandName.RECORDING_AGENDA,
         CommandName.RECORDING_DOCUMENT,
         CommandName.RECORDING_READ,
         CommandName.RECORDING_REPORT_STATUS,

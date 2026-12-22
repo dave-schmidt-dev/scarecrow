@@ -71,6 +71,7 @@ class CommandName(StrEnum):
     RECORDING_SUMMARY_LIST = "recording_summary_list"
     RECORDING_SUMMARY_READ = "recording_summary_read"
     RECORDING_ENRICHMENT = "recording_enrichment"
+    RECORDING_AGENDA = "recording_agenda"
     PRIOR_CONTEXT = "prior_context"
     ARCHIVE_JOB_ADMIT = "archive_job_admit"
     ARCHIVE_JOB_START = "archive_job_start"
@@ -161,6 +162,7 @@ ARCHIVE_COMMANDS = frozenset(
         CommandName.RECORDING_SUMMARY_LIST,
         CommandName.RECORDING_SUMMARY_READ,
         CommandName.PRIOR_CONTEXT,
+        CommandName.RECORDING_AGENDA,
         CommandName.RECORDING_ENRICHMENT,
     }
 )

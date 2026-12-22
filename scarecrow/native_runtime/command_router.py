@@ -61,6 +61,10 @@ class CommandRouterMixin(LiveSpeakersMixin, LiveSummaryMixin, AgendaMixin):
             from .prior_context import dispatch_prior_context_command
 
             return dispatch_prior_context_command(self, command)
+        if command.name is CommandName.RECORDING_AGENDA:
+            from .recording_agenda import dispatch_recording_agenda_command
+
+            return dispatch_recording_agenda_command(self, command)
         return super().dispatch_archive_command(command)
 
     def dispatch_capture_operation(

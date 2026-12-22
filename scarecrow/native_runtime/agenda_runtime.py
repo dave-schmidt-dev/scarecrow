@@ -20,6 +20,7 @@ from scarecrow.agenda import (
 )
 from scarecrow.live_speaker_labels import read_ops
 from scarecrow.live_transcript_projection import (
+    Projection,
     ProjectionDeferredError,
     project_document,
 )
@@ -180,6 +181,62 @@ def _compute_item_states(
         seconds = float(sum(row[3] for row in kept)) if kept else 0.0
         item_states[item.id] = agenda_coverage.item_state(seconds, cited_count)
     return item_states
+
+
+def load_visible_transcript_projection(
+    session_dir: Path,
+    document_store: object | None = None,
+    *,
+    require_transcript_entries: bool = False,
+) -> Projection | None:
+    """Load and project the visible transcript lines for ``session_dir``.
+
+    Args:
+        session_dir: Path to the recording directory.
+        document_store: Optional ``RecordingDocumentStore`` used when
+            ``session_dir`` is a direct child of its ``recordings_root`` so
+            owner text corrections and deletions are applied.
+        require_transcript_entries: When True, return ``None`` if the loaded
+            document contains no transcript entries yet.
+
+    Returns:
+        The projected transcript lines, speaker assignments, and split parent
+        map, or ``None`` when the transcript or document cannot be projected.
+    """
+    transcript_path = session_dir / "transcript.jsonl"
+    if not transcript_path.is_file():
+        return None
+    try:
+        if (
+            document_store is not None
+            and session_dir.parent.resolve() == document_store.recordings_root.resolve()
+        ):
+            doc = document_store.load_document(session_dir.name, _resolve_summary=False)
+        else:
+            source_sha256, entries = load_source_entries(session_dir)
+            doc = RecordingDocument(
+                session_id=session_dir.name,
+                source_sha256=source_sha256,
+                entries=list(entries),
+            )
+        if require_transcript_entries and not any(
+            entry.entry_type == "transcript" for entry in doc.entries
+        ):
+            return None
+        ops, _ = read_ops(session_dir)
+        return project_document(doc, ops, session_dir=session_dir)
+    except (ProjectionDeferredError, RecordingDocumentError, OSError, ValueError):
+        return None
+
+
+def visible_entry_ids(projection: Projection | None) -> frozenset[str] | None:
+    """Return visible transcript entry ids, including split parent ids."""
+    if projection is None:
+        return None
+    # Parent ids keep a processed line's citations after a speaker split.
+    return frozenset(
+        {line.entry_id for line in projection.lines} | set(projection.parents.values())
+    )
 
 
 class AgendaRuntime:
@@ -358,34 +415,12 @@ class AgendaRuntime:
         return _nonneg_float(raw)
 
     def _visible_entry_ids(self) -> frozenset[str] | None:
-        transcript_path = self.session_dir / "transcript.jsonl"
-        if not transcript_path.is_file():
-            return None
-        try:
-            store = getattr(self._coordinator, "document_store", None)
-            if (
-                store is not None
-                and self.session_dir.parent.resolve() == store.recordings_root.resolve()
-            ):
-                doc = store.load_document(self.session_dir.name, _resolve_summary=False)
-            else:
-                source_sha256, entries = load_source_entries(self.session_dir)
-                doc = RecordingDocument(
-                    session_id=self.session_dir.name,
-                    source_sha256=source_sha256,
-                    entries=list(entries),
-                )
-            if not any(entry.entry_type == "transcript" for entry in doc.entries):
-                return None
-            ops, _ = read_ops(self.session_dir)
-            projection = project_document(doc, ops, session_dir=self.session_dir)
-        except (ProjectionDeferredError, RecordingDocumentError, OSError, ValueError):
-            return None
-        # Parent ids keep a processed line's citations after a speaker split.
-        return frozenset(
-            {line.entry_id for line in projection.lines}
-            | set(projection.parents.values())
+        projection = load_visible_transcript_projection(
+            self.session_dir,
+            getattr(self._coordinator, "document_store", None),
+            require_transcript_entries=True,
         )
+        return visible_entry_ids(projection)
 
     def emit(self, *, now: float | None = None) -> dict[str, object] | None:
         """Build and emit one ``agenda`` event if ``agenda.json`` exists and active."""

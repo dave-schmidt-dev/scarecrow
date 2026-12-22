@@ -386,6 +386,11 @@ class ArchiveOperationsMixin:
                 session = Path(active).resolve()
                 if session.parent == store.recordings_root:
                     return session.name
+        if command.name is CommandName.RECORDING_AGENDA:
+            if set(command.payload) != {"address"}:
+                return None
+            value = command.payload.get("address")
+            return value if isinstance(value, str) and value.strip() else None
         for key in ("recording_id", "session_id", "address"):
             value = command.payload.get(key)
             if isinstance(value, str) and value:

@@ -145,6 +145,7 @@ class ConnectionMixin:
                     "rich_transcript_v1",
                     "prior_context_v1",
                     "agenda_v1",
+                    "recording_agenda_v1",
                     "prior_context_chain_v1",
                     "recording_enrichment_v1",
                     "voice_clip_transport_v1",
