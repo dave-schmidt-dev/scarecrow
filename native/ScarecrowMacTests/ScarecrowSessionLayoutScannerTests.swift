@@ -107,18 +107,31 @@ final class ScarecrowSessionLayoutScannerTests: XCTestCase {
                        hiddenRow.audioInventory.unavailableReason)
     }
 
-    func testCatalogHidesARecordingWithAnUnfinalizedJournalInTheStateDirectory() throws {
-        let flat = try makeCleanFixture("2026-11-11_15-00-00", hidden: false)
-        try Data("[]".utf8).write(to: flat.appendingPathComponent(
-            ScarecrowSessionLayout.StateFile.archiveTurnSpansIncomplete.rawValue))
-        let hidden = try makeCleanFixture("2026-11-11_15-00-01", hidden: true)
-        try Data("[]".utf8).write(to: stateTarget(for: hidden, hidden: true).appendingPathComponent(
-            ScarecrowSessionLayout.StateFile.archiveTurnSpansIncomplete.rawValue))
-        let rows = try ScarecrowMacRecordingCatalog(recordingsDirectory: root).load()
-        XCTAssertFalse(rows.contains { $0.id == flat.lastPathComponent },
-                       "A flat root journal marker hides the recording")
-        XCTAssertFalse(rows.contains { $0.id == hidden.lastPathComponent },
-                       "A state-directory journal marker hides the recording the same way")
+    /// A recovered recording keeps the turn journal's marker, which says nothing about its audio.
+    func testRecoveredRecordingWithAnUnfinalizedTurnJournalIsListedAndPlayable() throws {
+        for (name, hidden) in [("2026-11-11_15-00-00", false), ("2026-11-11_15-00-01", true)] {
+            let recording = try makeCleanFixture(name, hidden: hidden)
+            try Data("writer active\n".utf8).write(to: stateTarget(for: recording, hidden: hidden)
+                .appendingPathComponent(
+                    ScarecrowSessionLayout.StateFile.archiveTurnSpansIncomplete.rawValue))
+            let rows = try ScarecrowMacRecordingCatalog(recordingsDirectory: root).load()
+            let row = try XCTUnwrap(rows.first { $0.id == name })
+            XCTAssertEqual(row.processingState, .complete)
+            XCTAssertNil(row.audioInventory.unavailableReason)
+            let read = try ScarecrowRecordingArchiveOperations.AudioRead(
+                root: root, session: recording, inventory: row.audioInventory)
+            read.lease.close()
+        }
+    }
+
+    func testCatalogHidesARecordingWithAnUnfinishedAudioMarkerInEitherLayout() throws {
+        for (name, hidden) in [("2026-11-11_15-30-00", false), ("2026-11-11_15-30-01", true)] {
+            let recording = try makeCleanFixture(name, hidden: hidden)
+            try Data().write(to: stateTarget(for: recording, hidden: hidden)
+                .appendingPathComponent("audio.wav.incomplete"))
+            let rows = try ScarecrowMacRecordingCatalog(recordingsDirectory: root).load()
+            XCTAssertFalse(rows.contains { $0.id == name })
+        }
     }
 
     func testTransitionRecordingIsUnavailableInTheCatalog() throws {

@@ -187,8 +187,7 @@ public struct ScarecrowMacRecordingAudioInventory: Equatable, Sendable {
         }
         guard names.isDisjoint(with: [".active", ".incomplete", ".resume", ".discarded"]),
               !names.contains(where: {
-                  $0.hasSuffix(".incomplete") || $0.hasSuffix(".partial")
-                      || ($0.hasSuffix(".tmp") && !supportTemps.contains($0))
+                  ScarecrowSessionLayout.isUnfinishedName($0) && !supportTemps.contains($0)
               }) else {
             return .init(unavailableReason: "Recording audio is incomplete or still owned by processing.")
         }

@@ -19,6 +19,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 
 ### Fixed
 
+- A recording that was interrupted and then recovered shows in the library, plays, and has its audio compressed. A leftover marker for its turn journal was read as unfinished audio, which hid it.
 - The microphone keeps recording after Scarecrow restarts a stalled echo-cancelled stream. It delivered silence for the rest of the recording, with no warning.
 - Reports, automatic or requested, now run when no Summarizer is saved in Models, on the model that summarized that recording. They always failed with "The local summary model is unavailable" on that setup. A recording without a finished summary still needs a saved Summarizer.
 - Quitting while Scarecrow is still closing a recording or finishing model work no longer cuts that work off after one second. The background worker waits up to 30 seconds.

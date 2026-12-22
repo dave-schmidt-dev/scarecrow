@@ -177,6 +177,17 @@ public enum ScarecrowSessionLayout {
         return (root, state)
     }
 
+    /// Whether an entry name marks audio or a sidecar that is still being written.
+    ///
+    /// The turn-span journal's own marker is not one. A recording that was
+    /// interrupted and then recovered keeps it for good, because recovery never
+    /// finalizes that journal. It says the journal may miss turns, and nothing
+    /// about the audio, transcript or summary.
+    static func isUnfinishedName(_ name: String) -> Bool {
+        name != StateFile.archiveTurnSpansIncomplete.rawValue
+            && [".incomplete", ".partial", ".tmp"].contains { name.hasSuffix($0) }
+    }
+
     /// Returns the diarization sidecar URL for one channel and segment.
     public static func diarizationURL(for recording: URL, channel: String, segment: Int) throws -> URL {
         let stem = segmentedStem("diarization", channel, segment)

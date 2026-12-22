@@ -21,6 +21,13 @@ def test_tmp_marker_blocks_compaction(tmp_path, marker):
     assert not (recording / "audio.flac").exists()
 
 
+def test_turn_journal_marker_of_a_recovered_recording_does_not_block(tmp_path):
+    recording = _make_session(tmp_path)
+    (recording / "archive_turn_spans.jsonl.incomplete").write_text("writer active\n")
+
+    assert ac.compact_recording(recording).compacted == ("audio",)
+
+
 def test_recording_without_tmp_marker_compacts(tmp_path):
     recording = _make_session(tmp_path)
 

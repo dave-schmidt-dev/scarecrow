@@ -245,9 +245,7 @@ public enum ScarecrowRecordingArchiveOperations {
                   let entries = try? ScarecrowSessionLayout.entryNames(in: session),
                   entries.root.count + entries.state.count <= 10_000,
                   Set(entries.root + entries.state).isDisjoint(with: [".active", ".incomplete", ".resume", ".discarded"]),
-                  !(entries.root + entries.state).contains(where: {
-                      $0.hasSuffix(".incomplete") || $0.hasSuffix(".partial") || $0.hasSuffix(".tmp")
-                  }) else {
+                  !(entries.root + entries.state).contains(where: ScarecrowSessionLayout.isUnfinishedName) else {
                 throw ScarecrowMacShareExporterError.invalidSource
             }
         }

@@ -532,9 +532,10 @@ public struct ScarecrowMacRecordingCatalog: Sendable {
             let reason = "The recovery marker is not a recognized local recording owner."
             recoveryDisposition = markerOwnerIsLegacyReview
                 ? .legacyUnavailable(reason: reason) : .unavailable(reason: reason)
-        } else if files.contains(where: { $0.lastPathComponent.hasSuffix(".incomplete") })
-                    || entries.state.contains(where: { $0.hasSuffix(".incomplete") }) {
-            // The unfinalized marker hides the recording wherever the layout
+        } else if (files.map(\.lastPathComponent) + entries.state).contains(where: {
+            $0.hasSuffix(".incomplete") && ScarecrowSessionLayout.isUnfinishedName($0)
+        }) {
+            // An unfinished-audio marker hides the recording wherever the layout
             // keeps it, exactly as a flat root marker always has.
             return nil
         } else {
